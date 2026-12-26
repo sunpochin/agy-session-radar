@@ -719,7 +719,7 @@ class ResumePausedTests(unittest.TestCase):
             with open(os.path.join(anc, ".relays", f"relay-{skey_h}.json"), "w", encoding="utf-8") as f:
                 json.dump({"source_cid": "p-hybrid", "spawned_cid": "c-hybrid", "created_at": t1}, f)
 
-            def fake_rpc_ok(method: str, payload: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+            def fake_rpc_ok(method: str, payload: dict, **kwargs) -> dict:
                 cid_arg = payload.get("conversationId")
                 if method == "GetConversation":
                     if cid_arg == "c-hybrid":
