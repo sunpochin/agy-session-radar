@@ -27,7 +27,7 @@ Sessions can be superseded via two independent mechanisms:
 2. **Native Conversation Tags** (`resumed-from:<parent-cid>` and `lineage:<id>`).
 
 `audit_sessions()` and `find_superseded_conversations()` unify both graphs while enforcing two safety invariants:
-- **Reactivation Protection**: If a user explicitly sent a new message (`USER_EXPLICIT`) in a parent conversation *after* the relay timestamp, the parent is treated as reactivated and is neither hidden nor auto-archived.
+- **Reactivation Protection**: If a user explicitly sent a new message (`USER_EXPLICIT`) in a parent conversation *after* the effective supersession timestamp (`max(relay.created_at, child.last_user_epoch)`), the parent is treated as reactivated and is neither hidden nor auto-archived. Evaluating against `max(relay.created_at, child.last_user_epoch)` ensures idempotent re-handoffs where the user asked a follow-up in the parent before moving into the child session are still safely archived while genuine return-to-parent activity remains protected.
 - **Active Fork Protection**: In `collect_tag_lineage()`, if an earlier fork in a shared `lineage:<id>` is actively `RUN_STATE_RUNNING` while a higher-sequence leaf is `RUN_STATE_IDLE`, neither branch is discarded as superseded.
 
 ### 2.2 Safety-Gated 6-State Finite Classification

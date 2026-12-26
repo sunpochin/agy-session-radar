@@ -3,6 +3,7 @@
 檔案用途：驗證 resume_paused.py 的交棒鏈去重、六態確定性分類、安全閘門保護與無 Compaction Guard 降級能力。
 """
 
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -331,6 +332,75 @@ class ResumePausedTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(json.loads(start_out), {})
+
+    def test_child_newer_activity_supersedes_parent_follow_up_until_parent_reactivated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            t1 = datetime(2026, 12, 26, 13, 12, 48, tzinfo=timezone.utc).timestamp()
+            with open(os.path.join(anc, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "parent-1", "spawned_cid": "child-1", "created_at": t1}, f)
+
+            # T2 > T1: 使用者先在父對話補問一題；T3 > T2: 接著進入子對話繼續
+            _write_transcript(
+                brain,
+                "parent-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:37:16Z", "content": "follow up in parent"}],
+            )
+            _write_transcript(
+                brain,
+                "child-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:50:20Z", "content": "continue in child"}],
+            )
+
+            convs = [
+                {"id": "parent-1", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:44:27Z"}},
+                {"id": "child-1", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:51:00Z"}},
+            ]
+            sup = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual([x["cid"] for x in sup], ["parent-1"])
+
+            now = datetime(2026, 12, 26, 14, 0, 0, tzinfo=timezone.utc).timestamp()
+            items, stats = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual([it.cid for it in items], ["child-1"])
+            self.assertEqual(stats["superseded_skipped"], 1)
+
+            # T4 > T3 + 10s: 使用者又回到父對話發言，必須重新保護不可封存或跳過
+            _write_transcript(
+                brain,
+                "parent-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:55:00Z", "content": "back to parent"}],
+            )
+            sup_after = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual(sup_after, [])
+            items_after, stats_after = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual({it.cid for it in items_after}, {"parent-1", "child-1"})
+            self.assertEqual(stats_after["superseded_skipped"], 0)
 
     def test_custom_gate_regex_and_offline_demo(self) -> None:
         import subprocess
