@@ -1,7 +1,7 @@
 <!-- 檔案用途：公開專案入口、效能基準與快速開始；所在層：根目錄；主要關聯：README.zh-TW.md、TECHNICAL.md、plugin.json。 -->
-# AGY Session Radar
+# Antigravity Session Radar
 
-[![CI](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml)
+[![CI](https://github.com/sunpochin/antigravity-session-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sunpochin/antigravity-session-radar/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Sub-second deterministic discovery, safety-gated parallel resume, and `O(1)` auto-archiving for multi-window Antigravity sessions.**
@@ -12,9 +12,9 @@ When running parallel coding agents across multiple repositories and handoff cha
 
 In real multi-project workloads (80+ active/historical sessions across 6+ generations of context handoffs), an LLM-driven audit took **35 tool turns, 13.5 minutes of wall-clock latency, and ~5.12M cumulative input tokens**.
 
-**AGY Session Radar** replaces multi-turn LLM transcript hunting with a zero-dependency deterministic Python state machine and an `O(1)` detached lifecycle hook:
+**Antigravity Session Radar** replaces multi-turn LLM transcript hunting with a zero-dependency deterministic Python state machine and an `O(1)` detached lifecycle hook:
 
-| Metric | Naive Multi-Turn LLM Hunt | AGY Session Radar | Improvement |
+| Metric | Naive Multi-Turn LLM Hunt | Antigravity Session Radar | Improvement |
 | --- | --- | --- | --- |
 | Discovery latency | ~13.5 min (810 s) | **~0.1 s (102–295 ms)** | **~8,000× faster** |
 | LLM turns for discovery | ~35 turns | **1 tool call (0 LLM search turns)** | **35× fewer turns** |
@@ -26,8 +26,8 @@ In real multi-project workloads (80+ active/historical sessions across 6+ genera
 Requires Python 3.9+ (standard library only — **zero external dependencies**). No live Antigravity instance or credentials are needed for the synthetic benchmark and test suite:
 
 ```sh
-git clone https://github.com/sunpochin/agy-session-radar.git
-cd agy-session-radar
+git clone https://github.com/sunpochin/antigravity-session-radar.git
+cd antigravity-session-radar
 python3 scripts/demo.py
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
@@ -44,7 +44,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 | `PAUSED_INTERRUPTED` | Stopped mid-turn (tool result, error, or empty reply without final `PLANNER_RESPONSE:DONE`) | **Yes** |
 | `PAUSED_PENDING_RELAY` | Interrupted mid-transaction during context handoff | **Yes** |
 | `WAITING_USER` | Ended on an explicit user choice (`Option A / B`) or question | **Protected** (opt-in via `--include-waiting` or `--cid <prefix> --prompt "..."`) |
-| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."`, or positive unnegated `繼續修`/`再修`/`接著修`/`continue fix`/`keep fixing` in `--prompt`, attaches cross-vendor re-review + quota fallback) |
+| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."` attaches the opt-in continuation hint — see [ReviewLatch](https://github.com/sunpochin/reviewlatch) as the SSOT for PR delivery & cross-vendor review gates) |
 | `RUNNING` / `DONE` | Currently executing or cleanly completed | Skipped |
 
 ## Security & Operational Guardrails
@@ -62,7 +62,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 ./scripts/install.sh --plugin
 ```
 
-Installs `plugin.json`, `hooks.json` (`Stop` + `SessionStart` auto-archiver), `skills/resume-paused/SKILL.md`, and `scripts/` under `~/.gemini/config/plugins/agy-session-radar`.
+Installs `plugin.json`, `hooks.json` (`Stop` + `SessionStart` auto-archiver), `skills/resume-paused/SKILL.md`, and `scripts/` under `~/.gemini/config/plugins/agy-session-radar` *(directory name intentionally preserved for backward compatibility with existing installed hooks)*.
 
 ### Option B: Standalone Global Skill
 
@@ -86,13 +86,23 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --re
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid 9c15d883 --prompt "Proceed with Option A (SQLite WAL) and run unit tests."
 
-# 5. Resume a BLOCKED_GATE session when the user authorizes continuing fixes (attaches cross-vendor re-review + quota fallback)
+# 5. Resume a specific BLOCKED_GATE session with explicit human authorization (PR review & fallback rules live in sunpochin/reviewlatch)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid a1b2c3d4 --cross-vendor-review --prompt "繼續修並重審"
 
 # 6. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
 ```
+
+## Companion Ecosystem (3-Layer Agent Reliability Suite)
+
+`Antigravity Session Radar` handles session continuity and leaves behavioral playbooks and PR merge enforcement to dedicated companion repos (single source of truth per layer):
+
+| Layer | Repository | Focus |
+| --- | --- | --- |
+| 1. Behavioral Methodology | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Five portable verification playbooks (`awm-*`) for onboarding, debugging, review evidence, frontend checks, and skill safety |
+| 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving (this repo) |
+| 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
 
 Read [TECHNICAL.md](TECHNICAL.md) for the complexity analysis, transcript tail parser design, and hook protocol invariants.
 

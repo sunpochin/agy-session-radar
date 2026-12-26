@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 AGY Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -13,7 +13,7 @@ When an LLM agent manually audits $N$ conversations across projects by listing c
 - Each turn re-bills the full system prompt, tool schemas, and growing search log ($C_0 + \dots \approx 100\text{K}–200\text{K}$ tokens/turn), totaling **~5.12M cumulative input tokens** and **~13.5 minutes** of sequential round-trip latency.
 - Worse, naive transcript inspection often misclassifies superseded ancestor sessions in a handoff chain as "stalled" or blindly resumes a session intentionally parked at a human approval or code-review gate.
 
-**AGY Session Radar** collapses discovery into a single deterministic local execution ($T = 1$, $\Delta C < 2\text{ KB}$):
+**Antigravity Session Radar** collapses discovery into a single deterministic local execution ($T = 1$, $\Delta C < 2\text{ KB}$):
 - Queries `ConversationService/ListConversations` once over loopback HTTP (`MAX_RPC_BYTES = 256 KB`).
 - Resolves the handoff DAG in $O(N)$ memory to eliminate superseded ancestors.
 - Reads local `transcript.jsonl` event streams sequentially in pure Python without loading full `transcript_full.jsonl` payloads into any LLM context window.
@@ -54,9 +54,10 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
 - **Protojson Contract**: `Stop` hooks in Antigravity must emit valid protojson (`{"decision":"stop"}`); emitting non-protojson keys or `"continue"` causes hook parse errors or infinite continuation loops. `SessionStart` emits `{}`.
 - **Detached Idle-Wait Worker**: When a handoff edge is detected, `spawn_detached_archiver()` forks `resume_paused.py --archive-after-stop <parent> --verify-child <child>` with `start_new_session=True`. The background worker polls until the parent reaches `RUN_STATE_IDLE`, verifies the successor conversation exists via `GetConversation`, re-checks for post-handoff user reactivation, and only then sets `archived=true`.
 
-### 2.5 Opt-In Cross-Vendor Re-Review on User-Authorized `BLOCKED_GATE` Continuation
+### 2.5 SSOT Boundary for `BLOCKED_GATE` Continuation & Backward-Compatible Install Path
 
-By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. Only when the user explicitly targets a specific `BLOCKED_GATE` session with a continue-fixing instruction (or passes `--cross-vendor-review`), `build_effective_continue_prompt()` idempotently appends `[Cross-Vendor Re-Review Policy]` to require a read-only cross-vendor second opinion (e.g., OpenAI GPT -> Anthropic Claude) with automatic fallback down to a clean-context self model (`research` subagent with zero prior history) when external reviewers hit quota limits or are unavailable.
+- **PR Review SSOT**: `antigravity-session-radar` strictly owns deterministic session discovery, safety-gated parallel resume, and `O(1)` auto-archiving. By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. When the user explicitly targets a specific `BLOCKED_GATE` session with a continue-fixing instruction (or passes `--cross-vendor-review`), `build_effective_continue_prompt()` retains its idempotent runtime policy hook for compatibility, while [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) serves as the Single Source of Truth for PR delivery gates, cross-vendor review loops, receipt trust, and fallback rules.
+- **Backward-Compatible Plugin ID & Path**: The repository display name and URLs are `Antigravity Session Radar` (`sunpochin/antigravity-session-radar`), while the local install directory (`~/.gemini/config/plugins/agy-session-radar`), `plugin.json` `"name"`, and `hooks.json` key intentionally remain `agy-session-radar` so existing installed hooks never break.
 
 ## 3. Rejected Alternatives
 
@@ -66,3 +67,5 @@ By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. Only when the
    - *Rejected*: During `Stop`, the parent conversation has not yet transitioned to `RUN_STATE_IDLE`. Blocking inside `Stop` either races the state transition or hits the 5-second hook timeout. Spawning a detached worker plus double-checking on child `SessionStart` achieves both `< 5 ms` hook latency and eventual consistency.
 3. **Blindly Auto-Resuming All `RUN_STATE_IDLE` Conversations**:
    - *Rejected*: `RUN_STATE_IDLE` includes completed tasks, architectural option prompts waiting for human selection (`WAITING_USER`), and release/review safety gates (`BLOCKED_GATE`). Blind resumption causes unauthorized actions or wasted tokens.
+4. **Duplicating Cross-Vendor PR Review & Fallback Playbooks in Session-Radar Docs**:
+   - *Rejected*: Maintaining model CLI commands and quota fallback ladders across both this repository and `reviewlatch` creates drift. Session docs defer PR delivery and review-gate specifications to `sunpochin/reviewlatch` as the SSOT.

@@ -17,6 +17,7 @@ and stays well under any 8 KB output cutoff.
 Resolve the script path (supports both plugin and standalone skill installs):
 
 ```bash
+# 保留既有本機目錄 agy-session-radar，確保升級後已安裝的 plugin hook 仍能解析同一支腳本。
 RADAR_PY="${HOME}/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py"
 [ -f "$RADAR_PY" ] || RADAR_PY="${HOME}/.gemini/config/skills/resume-paused/scripts/resume_paused.py"
 ```
@@ -60,22 +61,17 @@ The scanner automatically:
   ```bash
   python3 "$RADAR_PY" --resume --cid <id-prefix> --prompt "<user decision or continuation instruction>"
   ```
-- **Resuming `BLOCKED_GATE` with "繼續修" (Cross-Vendor Re-Review + Quota Fallback)**:
-  <!-- 保持 BLOCKED_GATE 預設不自動喚醒；僅在使用者明確要求「繼續修」時附帶跨廠商複審與配額降級規範。 -->
-  `BLOCKED_GATE` sessions remain protected from blind bulk `--resume`. When the
-  user explicitly instructs **"繼續修"** (continue fixing) on a `BLOCKED_GATE`
-  session, dispatch with `--cid <id-prefix> --cross-vendor-review --prompt "<user instruction>"`
-  (any positive, unnegated `--prompt` on a `BLOCKED_GATE` containing 「繼續修」/「再修」/「接著修」 or `continue fix`/`keep fixing` also auto-attaches the policy):
-  1. **Cross-vendor primary**: After fixing, require an independent read-only
-     re-review from a different company's model first (e.g. Gemini → OpenAI GPT
-     via `codex exec --sandbox read-only --ephemeral` / `codex exec review`, then
-     Anthropic Claude via `claude -p --permission-mode plan`).
-  2. **Quota / availability fallback**: If the chosen reviewer hits a quota or
-     rate limit (`429`, `quota`, `rate limit`, `usage limit`, `capacity`) or is
-     unavailable, automatically fall back along: secondary cross-vendor model →
-     alternate model tier → clean-context self model (`research` subagent with
-     `Model: "inherit"`, zero prior history). Always report the actual reviewer
-     model and any fallback reason.
+- **Resuming `BLOCKED_GATE` with explicit user authorization**:
+  <!-- 保持 BLOCKED_GATE 預設不自動喚醒；PR 審查、跨廠商複審與降級規範以 sunpochin/reviewlatch 為單一真相來源，避免多處維護漂移。 -->
+  `BLOCKED_GATE` sessions remain protected from blind bulk `--resume`. Only when
+  the user explicitly instructs **"繼續修"** (continue fixing) on a specific
+  `BLOCKED_GATE` session, dispatch with
+  `--cid <id-prefix> --cross-vendor-review --prompt "<user instruction>"`
+  (positive, unnegated continue-fix wording in `--prompt` auto-attaches the
+  script's opt-in continuation hint). Follow
+  [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) as the
+  Single Source of Truth for PR delivery gates, cross-vendor re-review, and
+  quota-fallback rules.
 - **Preview payloads without creating conversations**: add `--dry-run`.
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash

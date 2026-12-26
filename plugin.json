@@ -1,6 +1,6 @@
 {
   "name": "agy-session-radar",
-  "displayName": "AGY Session Radar",
+  "displayName": "Antigravity Session Radar",
   "description": "Sub-second deterministic scanner, safety-gated parallel resumer, and O(1) background auto-archiver for multi-window Antigravity sessions. Cuts multi-session discovery from 13.5 min / 5.12M tokens down to ~0.1s / 0 discovery tokens.",
   "version": "0.1.0",
   "logo": "assets/logo.svg",
@@ -8,8 +8,8 @@
     "name": "sunpochin",
     "url": "https://github.com/sunpochin"
   },
-  "homepage": "https://github.com/sunpochin/agy-session-radar",
-  "repository": "https://github.com/sunpochin/agy-session-radar",
+  "homepage": "https://github.com/sunpochin/antigravity-session-radar",
+  "repository": "https://github.com/sunpochin/antigravity-session-radar",
   "suggestedPrompts": [
     "Scan all paused or interrupted Antigravity sessions across my projects",
     "Resume all safe paused Antigravity sessions in parallel",

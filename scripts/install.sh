@@ -1,16 +1,17 @@
 #!/usr/bin/env sh
-# 檔案用途：將 AGY Session Radar 安裝為 Antigravity 原生插件（預設）或獨立 Skill + Hook。
+# 檔案用途：將 Antigravity Session Radar 安裝為 Antigravity 原生插件（預設）或獨立 Skill + Hook。
 set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 MODE="${1:---plugin}"
 
 if [ "$MODE" = "--plugin" ]; then
+  # 保留既有本機路徑 agy-session-radar，避免既有已註冊的 Stop/SessionStart Hook 失效。
   DEST="${HOME}/.gemini/config/plugins/agy-session-radar"
   mkdir -p "$DEST"
   cp -R "$REPO_ROOT/plugin.json" "$REPO_ROOT/hooks.json" "$REPO_ROOT/assets" "$REPO_ROOT/scripts" "$REPO_ROOT/skills" "$DEST/"
   chmod +x "$DEST/scripts/"*.py
-  echo "Installed AGY Session Radar plugin to: $DEST"
+  echo "Installed Antigravity Session Radar plugin to: $DEST"
 elif [ "$MODE" = "--standalone" ]; then
   DEST="${HOME}/.gemini/config/skills/resume-paused"
   mkdir -p "$DEST/scripts"
