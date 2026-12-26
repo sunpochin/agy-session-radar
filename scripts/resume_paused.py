@@ -36,6 +36,46 @@ DEFAULT_CONTINUE_PROMPT = (
     "若遇到憲法安全閘門（如正式環境發布、破壞性操作或需擁有者決策之審查上限）則停下回報。"
 )
 
+CROSS_VENDOR_REVIEW_TAG = "[Cross-Vendor Re-Review Policy]"
+CROSS_VENDOR_REVIEW_POLICY_PROMPT = (
+    f"{CROSS_VENDOR_REVIEW_TAG}\n"
+    "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。完成修正與測試後，必須先進行「跨公司／跨廠商」的獨立唯讀複審，"
+    "禁止只在原本修 code 的同一脈絡下自己審自己：\n"
+    "1. **跨廠商優先**：若開發主力為 Gemini，優先使用 OpenAI GPT（本機唯讀 `codex exec --sandbox read-only --ephemeral` / `codex exec review`，"
+    "或於專案允許且有配額時由 GitHub `@codex review` 複審）；其次改用 Anthropic Claude（唯讀 `claude -p --permission-mode plan`）。"
+    "若開發主力為 Claude 或 GPT，則優先換用另一家公司模型。\n"
+    "2. **配額／速率限制降級（Quota Limit Fallback）**：若指定複審模型回報 quota limit / rate limit / 429 / usage limit / capacity 或 CLI 不可用，"
+    "立即依序改用：① 次順位跨廠商模型 → ② 目前廠商的其他層級模型 → ③ **乾淨上下文的自身模型**（全新零歷史的 `research` subagent，`Model: \"inherit\"`）。\n"
+    "3. **嚴格不變量與留痕**：外部複審僅限唯讀檢視，嚴禁改檔、commit 或於 `reviewlatch` payload／回覆夾帶 `@codex`；"
+    "最終回報必須註明實際複審的模型與（若有）配額降級原因。"
+)
+
+_CONTINUE_FIX_PATTERNS = re.compile(
+    r"(繼續修|再修|接著修|continue\s+fix|keep\s+fixing|cross-vendor|跨廠商|重審|re-review)",
+    re.IGNORECASE,
+)
+
+
+def build_effective_continue_prompt(
+    item: SessionAuditItem,
+    prompt: str,
+    *,
+    cross_vendor_review: bool = False,
+) -> Tuple[str, bool]:
+    """
+    為授權繼續修復的 BLOCKED_GATE 對話附加跨廠商複審與配額降級規範。
+    僅在使用者明確要求「繼續修」或顯式傳入 --cross-vendor-review 時注入，避免一般批次 --resume 誤改提示或繞過安全閘門。
+    """
+    base = prompt.strip() or DEFAULT_CONTINUE_PROMPT
+    should_attach = cross_vendor_review or (
+        item.category == "BLOCKED_GATE" and bool(_CONTINUE_FIX_PATTERNS.search(prompt))
+    )
+    if should_attach and CROSS_VENDOR_REVIEW_TAG not in base:
+        effective = f"{base}\n\n{CROSS_VENDOR_REVIEW_POLICY_PROMPT}"
+    else:
+        effective = base
+    return effective, (CROSS_VENDOR_REVIEW_TAG in effective)
+
 # 命中安全閘門或審查阻斷的關鍵字必須優先攔截，避免自動續跑誤觸未授權合併或無限重試配額已滿的 bot
 _GATE_PATTERNS = re.compile(
     r"(codex-review/current|codex-review-waived|待擁有者|交擁有者決定|Upon owner approval|"
@@ -1012,11 +1052,16 @@ def resume_single_session(
     model_override: str = "",
     dry_run: bool = False,
     archive_source: bool = True,
+    cross_vendor_review: bool = False,
     cg_scripts_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """優先透過 Compaction Guard execute_relay 保留完整 lineage，無安裝或跨目錄不符時自動降級為原生 CreateConversation。"""
     anchor_md = synthesize_five_section_anchor(item)
-    instruction = prompt.strip() or DEFAULT_CONTINUE_PROMPT
+    instruction, cross_vendor_attached = build_effective_continue_prompt(
+        item,
+        prompt,
+        cross_vendor_review=cross_vendor_review,
+    )
     chosen_model = model_override.strip() or item.model or ""
     cg_dir = os.path.expanduser(
         cg_scripts_dir or "~/.gemini/config/plugins/compaction-guard/scripts"
@@ -1056,6 +1101,7 @@ def resume_single_session(
                     "via": "compaction-guard",
                     "dry_run": dry_run,
                     "source_archived": source_archived,
+                    "cross_vendor_review": cross_vendor_attached,
                     "spawned_cid": res.get("spawned_cid", ""),
                     "spawned_title": res.get("spawned_title", item.title),
                 }
@@ -1090,6 +1136,7 @@ def resume_single_session(
             "project": item.project_name,
             "via": "conversation-service",
             "dry_run": True,
+            "cross_vendor_review": cross_vendor_attached,
             "spawned_cid": "(dry-run)",
             "spawned_title": new_title,
         }
@@ -1111,6 +1158,7 @@ def resume_single_session(
         "via": "conversation-service",
         "dry_run": False,
         "source_archived": source_archived,
+        "cross_vendor_review": cross_vendor_attached,
         "spawned_cid": spawned_id,
         "spawned_title": new_title,
     }
@@ -1192,6 +1240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--include-waiting", action="store_true", help="Also resume WAITING_USER sessions during bulk --resume.")
     parser.add_argument("--include-done", action="store_true", help="Include DONE sessions in --scan output.")
     parser.add_argument("--prompt", default="", help="Custom continuation prompt.")
+    parser.add_argument("--cross-vendor-review", action="store_true", help="Attach cross-vendor re-review and quota-limit fallback policy to continuation prompt.")
     parser.add_argument("--model", default="", help="Override model for spawned sessions.")
     parser.add_argument("--limit", type=int, default=80, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=72.0, help="Only inspect sessions updated within N hours (default: 72).")
@@ -1289,6 +1338,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model_override=args.model,
                 dry_run=args.dry_run,
                 archive_source=not args.no_archive_source,
+                cross_vendor_review=args.cross_vendor_review,
             ): it
             for it in targets
         }

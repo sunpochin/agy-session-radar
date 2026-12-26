@@ -351,6 +351,50 @@ class ResumePausedTests(unittest.TestCase):
         self.assertIn("PAUSED_INTERRUPTED", demo_out)
         self.assertIn("Protected from blind auto-resume", demo_out)
 
+    def test_blocked_gate_continue_fix_injects_cross_vendor_review_policy(self) -> None:
+        item = rp.SessionAuditItem(
+            cid="blocked-gate-0001",
+            title="Blocked Gate Test",
+            project_id="proj-1",
+            project_name="demo-app",
+            workspace_path="",
+            run_state="RUN_STATE_IDLE",
+            category="BLOCKED_GATE",
+            reason="停在審查／擁有者安全閘門，需人工確認",
+            update_epoch=1798280000.0,
+            step_count=10,
+            model="gemini-3.1-pro",
+        )
+
+        # 1. 「繼續修」應自動附加跨廠商複審規範，且重複呼叫保持冪等不重複貼上
+        eff1, attached1 = rp.build_effective_continue_prompt(item, "繼續修 PR #42")
+        self.assertTrue(attached1)
+        self.assertIn(rp.CROSS_VENDOR_REVIEW_TAG, eff1)
+        self.assertIn("OpenAI GPT", eff1)
+        self.assertIn("Quota Limit Fallback", eff1)
+        eff1_again, attached1_again = rp.build_effective_continue_prompt(item, eff1)
+        self.assertTrue(attached1_again)
+        self.assertEqual(eff1_again.count(rp.CROSS_VENDOR_REVIEW_TAG), 1)
+
+        # 2. 非修復指令預設不注入；顯式 cross_vendor_review=True 才強制注入
+        eff2, attached2 = rp.build_effective_continue_prompt(item, "只檢查狀態")
+        self.assertFalse(attached2)
+        self.assertNotIn(rp.CROSS_VENDOR_REVIEW_TAG, eff2)
+        eff3, attached3 = rp.build_effective_continue_prompt(item, "只檢查狀態", cross_vendor_review=True)
+        self.assertTrue(attached3)
+        self.assertIn(rp.CROSS_VENDOR_REVIEW_TAG, eff3)
+
+        # 3. dry-run 續跑應正常回傳 cross_vendor_review=True 且不觸發真實 RPC
+        res = rp.resume_single_session(
+            item,
+            prompt="繼續修",
+            dry_run=True,
+            archive_source=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["dry_run"])
+        self.assertTrue(res["cross_vendor_review"])
+
 
 if __name__ == "__main__":
     unittest.main()

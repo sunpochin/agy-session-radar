@@ -54,6 +54,10 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
 - **Protojson Contract**: `Stop` hooks in Antigravity must emit valid protojson (`{"decision":"stop"}`); emitting non-protojson keys or `"continue"` causes hook parse errors or infinite continuation loops. `SessionStart` emits `{}`.
 - **Detached Idle-Wait Worker**: When a handoff edge is detected, `spawn_detached_archiver()` forks `resume_paused.py --archive-after-stop <parent> --verify-child <child>` with `start_new_session=True`. The background worker polls until the parent reaches `RUN_STATE_IDLE`, verifies the successor conversation exists via `GetConversation`, re-checks for post-handoff user reactivation, and only then sets `archived=true`.
 
+### 2.5 Opt-In Cross-Vendor Re-Review on User-Authorized `BLOCKED_GATE` Continuation
+
+By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. Only when the user explicitly targets a specific `BLOCKED_GATE` session with a continue-fixing instruction (or passes `--cross-vendor-review`), `build_effective_continue_prompt()` idempotently appends `[Cross-Vendor Re-Review Policy]` to require a read-only cross-vendor second opinion (e.g., OpenAI GPT -> Anthropic Claude) with automatic fallback down to a clean-context self model (`research` subagent with zero prior history) when external reviewers hit quota limits or are unavailable.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:

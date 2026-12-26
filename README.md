@@ -44,7 +44,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 | `PAUSED_INTERRUPTED` | Stopped mid-turn (tool result, error, or empty reply without final `PLANNER_RESPONSE:DONE`) | **Yes** |
 | `PAUSED_PENDING_RELAY` | Interrupted mid-transaction during context handoff | **Yes** |
 | `WAITING_USER` | Ended on an explicit user choice (`Option A / B`) or question | **Protected** (opt-in via `--include-waiting` or `--cid <prefix> --prompt "..."`) |
-| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action) |
+| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."` attaches cross-vendor re-review + quota fallback) |
 | `RUNNING` / `DONE` | Currently executing or cleanly completed | Skipped |
 
 ## Security & Operational Guardrails
@@ -86,7 +86,11 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --re
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid 9c15d883 --prompt "Proceed with Option A (SQLite WAL) and run unit tests."
 
-# 5. Bulk-archive historical superseded IDLE parent conversations
+# 5. Resume a BLOCKED_GATE session when the user authorizes continuing fixes (attaches cross-vendor re-review + quota fallback)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --resume --cid a1b2c3d4 --cross-vendor-review --prompt "繼續修並重審"
+
+# 6. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
 ```
 
