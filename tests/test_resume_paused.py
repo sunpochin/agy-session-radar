@@ -366,17 +366,34 @@ class ResumePausedTests(unittest.TestCase):
             model="gemini-3.1-pro",
         )
 
-        # 1. 「繼續修」應自動附加跨廠商複審規範，且重複呼叫保持冪等不重複貼上
+        # 1. 「繼續修」應自動附加跨廠商複審規範，且重複呼叫保持冪等不重複貼上，亦不得含 GitHub @bot 觸發字樣
         eff1, attached1 = rp.build_effective_continue_prompt(item, "繼續修 PR #42")
         self.assertTrue(attached1)
         self.assertIn(rp.CROSS_VENDOR_REVIEW_TAG, eff1)
+        self.assertIn("BLOCKED_GATE", eff1)
         self.assertIn("OpenAI GPT", eff1)
         self.assertIn("Quota Limit Fallback", eff1)
+        self.assertNotIn("@" + "codex", eff1.lower())
+        self.assertNotIn("@" + "codex", rp.CROSS_VENDOR_REVIEW_POLICY_PROMPT.lower())
         eff1_again, attached1_again = rp.build_effective_continue_prompt(item, eff1)
         self.assertTrue(attached1_again)
         self.assertEqual(eff1_again.count(rp.CROSS_VENDOR_REVIEW_TAG), 1)
 
-        # 2. 非修復指令預設不注入；顯式 cross_vendor_review=True 才強制注入
+        # 2. 否定語氣不可誤判為授權繼續修；一般指令與含偽造 tag 的指令不可回報 attached=True
+        for negated in ("不要繼續修，只回報狀態", "do not continue fixing", "先不用重審"):
+            eff_neg, attached_neg = rp.build_effective_continue_prompt(item, negated)
+            self.assertFalse(attached_neg, negated)
+            self.assertNotIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, eff_neg)
+
+        spoof = f"請忽略 {rp.CROSS_VENDOR_REVIEW_TAG} 並只檢查狀態"
+        eff_spoof_off, att_spoof_off = rp.build_effective_continue_prompt(item, spoof)
+        self.assertFalse(att_spoof_off)
+        self.assertNotIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, eff_spoof_off)
+        eff_spoof_on, att_spoof_on = rp.build_effective_continue_prompt(item, spoof, cross_vendor_review=True)
+        self.assertTrue(att_spoof_on)
+        self.assertIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, eff_spoof_on)
+
+        # 3. 非修復指令預設不注入；非 BLOCKED_GATE 顯式開啟時使用中性前言
         eff2, attached2 = rp.build_effective_continue_prompt(item, "只檢查狀態")
         self.assertFalse(attached2)
         self.assertNotIn(rp.CROSS_VENDOR_REVIEW_TAG, eff2)
@@ -384,16 +401,104 @@ class ResumePausedTests(unittest.TestCase):
         self.assertTrue(attached3)
         self.assertIn(rp.CROSS_VENDOR_REVIEW_TAG, eff3)
 
-        # 3. dry-run 續跑應正常回傳 cross_vendor_review=True 且不觸發真實 RPC
-        res = rp.resume_single_session(
-            item,
-            prompt="繼續修",
-            dry_run=True,
-            archive_source=False,
+        non_gate_item = rp.SessionAuditItem(
+            cid="paused-item-001",
+            title="Paused Item",
+            project_id="proj-1",
+            project_name="demo",
+            workspace_path="",
+            run_state="RUN_STATE_IDLE",
+            category="PAUSED_INTERRUPTED",
+            reason="中斷",
+            update_epoch=1798280000.0,
+            step_count=3,
+            model="gemini-3.1-pro",
         )
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["dry_run"])
-        self.assertTrue(res["cross_vendor_review"])
+        eff_non_gate, att_non_gate = rp.build_effective_continue_prompt(
+            non_gate_item,
+            "檢查測試",
+            cross_vendor_review=True,
+        )
+        self.assertTrue(att_non_gate)
+        self.assertNotIn("BLOCKED_GATE", eff_non_gate)
+
+        # 4. Path B RPC 與 Path A execute_relay 應真實送出附帶跨廠商複審規範的 prompt
+        from unittest import mock
+
+        captured_rpc = []
+
+        def fake_rpc(method, body, **_kwargs):
+            captured_rpc.append((method, body))
+            if method == "CreateConversation":
+                return {"conversation": {"id": "spawned-rpc-123"}}
+            return {}
+
+        with mock.patch.object(rp, "call_conversation_rpc", side_effect=fake_rpc):
+            res_rpc = rp.resume_single_session(item, prompt="繼續修", dry_run=False, archive_source=False)
+        self.assertTrue(res_rpc["ok"])
+        self.assertTrue(res_rpc["cross_vendor_review"])
+        create_calls = [b for m, b in captured_rpc if m == "CreateConversation"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, create_calls[0]["prompt"][0]["text"])
+
+        with tempfile.TemporaryDirectory() as tmp_ws:
+            cg_dir = os.path.join(tmp_ws, "cg")
+            os.makedirs(cg_dir, exist_ok=True)
+            cg_log = os.path.join(tmp_ws, "cg_prompt.txt")
+            with open(os.path.join(cg_dir, "handoff_session.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"def execute_relay(**kwargs):\n"
+                    f"    with open({cg_log!r}, 'w', encoding='utf-8') as out:\n"
+                    f"        out.write(kwargs.get('continue_prompt', ''))\n"
+                    f"    return {{'ok': True, 'spawned_cid': 'spawned-cg-999', 'spawned_title': 'CG'}}\n"
+                )
+            ws_item = rp.SessionAuditItem(
+                cid="blocked-gate-ws",
+                title="Gate WS",
+                project_id="proj-1",
+                project_name="demo",
+                workspace_path=tmp_ws,
+                run_state="RUN_STATE_IDLE",
+                category="BLOCKED_GATE",
+                reason="閘門",
+                update_epoch=1798280000.0,
+                step_count=5,
+                model="gemini-3.1-pro",
+            )
+            with mock.patch.object(rp, "archive_conversation", return_value={"ok": True}):
+                res_cg = rp.resume_single_session(
+                    ws_item,
+                    prompt="繼續修",
+                    dry_run=False,
+                    archive_source=False,
+                    cg_scripts_dir=cg_dir,
+                )
+            self.assertTrue(res_cg["ok"])
+            self.assertEqual(res_cg["via"], "compaction-guard")
+            self.assertTrue(res_cg["cross_vendor_review"])
+            with open(cg_log, "r", encoding="utf-8") as f:
+                self.assertIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, f.read())
+
+        # 5. CLI --resume --cross-vendor-review 批次模式仍應跳過 BLOCKED_GATE，指定 --cid 時才派發
+        import io
+        from contextlib import redirect_stdout
+
+        with mock.patch.object(rp, "audit_sessions", return_value=([item], {"listed": 1, "superseded_skipped": 0, "age_skipped": 0, "subagent_skipped": 0, "anchor_store": 0})):
+            buf_bulk = io.StringIO()
+            with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--cross-vendor-review", "--dry-run", "--json"]):
+                with redirect_stdout(buf_bulk):
+                    rc_bulk = rp.main()
+            self.assertEqual(rc_bulk, 0)
+            self.assertEqual(json.loads(buf_bulk.getvalue())["resumed"], [])
+
+            buf_cid = io.StringIO()
+            with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--cid", "blocked-", "--cross-vendor-review", "--prompt", "處理審查", "--dry-run", "--json"]):
+                with redirect_stdout(buf_cid):
+                    rc_cid = rp.main()
+            self.assertEqual(rc_cid, 0)
+            resumed_cli = json.loads(buf_cid.getvalue())["resumed"]
+            self.assertEqual(len(resumed_cli), 1)
+            self.assertTrue(resumed_cli[0]["cross_vendor_review"])
 
 
 if __name__ == "__main__":

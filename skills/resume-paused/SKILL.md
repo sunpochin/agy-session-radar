@@ -65,8 +65,7 @@ The scanner automatically:
   `BLOCKED_GATE` sessions remain protected from blind bulk `--resume`. When the
   user explicitly instructs **"繼續修"** (continue fixing) on a `BLOCKED_GATE`
   session, dispatch with `--cid <id-prefix> --cross-vendor-review --prompt "<user instruction>"`
-  (any `--prompt` on a `BLOCKED_GATE` containing 「繼續修」 / `continue fix` also
-  auto-attaches the policy):
+  (any positive, unnegated `--prompt` on a `BLOCKED_GATE` containing 「繼續修」/「再修」/「接著修」/「重審」/「跨廠商」 or `continue fix`/`keep fixing`/`re-review`/`cross-vendor` also auto-attaches the policy):
   1. **Cross-vendor primary**: After fixing, require an independent read-only
      re-review from a different company's model first (e.g. Gemini → OpenAI GPT
      via `codex exec --sandbox read-only --ephemeral` / `codex exec review`, then

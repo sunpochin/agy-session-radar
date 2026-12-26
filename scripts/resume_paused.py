@@ -37,23 +37,51 @@ DEFAULT_CONTINUE_PROMPT = (
 )
 
 CROSS_VENDOR_REVIEW_TAG = "[Cross-Vendor Re-Review Policy]"
-CROSS_VENDOR_REVIEW_POLICY_PROMPT = (
-    f"{CROSS_VENDOR_REVIEW_TAG}\n"
-    "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。完成修正與測試後，必須先進行「跨公司／跨廠商」的獨立唯讀複審，"
-    "禁止只在原本修 code 的同一脈絡下自己審自己：\n"
-    "1. **跨廠商優先**：若開發主力為 Gemini，優先使用 OpenAI GPT（本機唯讀 `codex exec --sandbox read-only --ephemeral` / `codex exec review`，"
-    "或於專案允許且有配額時由 GitHub `@codex review` 複審）；其次改用 Anthropic Claude（唯讀 `claude -p --permission-mode plan`）。"
+CROSS_VENDOR_REVIEW_POLICY_BODY = (
+    "完成修正與測試後，必須先進行「跨公司／跨廠商」的獨立唯讀複審，禁止只在原本修 code 的同一脈絡下自己審自己：\n"
+    "1. **跨廠商優先**：若開發主力為 Gemini，優先使用 OpenAI GPT（本機唯讀 `codex exec --sandbox read-only --ephemeral` / `codex exec review`），"
+    "其次改用 Anthropic Claude（唯讀 `claude -p --permission-mode plan`）。"
     "若開發主力為 Claude 或 GPT，則優先換用另一家公司模型。\n"
     "2. **配額／速率限制降級（Quota Limit Fallback）**：若指定複審模型回報 quota limit / rate limit / 429 / usage limit / capacity 或 CLI 不可用，"
     "立即依序改用：① 次順位跨廠商模型 → ② 目前廠商的其他層級模型 → ③ **乾淨上下文的自身模型**（全新零歷史的 `research` subagent，`Model: \"inherit\"`）。\n"
-    "3. **嚴格不變量與留痕**：外部複審僅限唯讀檢視，嚴禁改檔、commit 或於 `reviewlatch` payload／回覆夾帶 `@codex`；"
+    "3. **嚴格不變量與留痕**：外部複審僅限唯讀檢視，嚴禁改檔、commit 或於自動化審查 payload／回覆夾帶外部 PR 審查機器人觸發字樣（external PR bot-trigger mentions）；"
     "最終回報必須註明實際複審的模型與（若有）配額降級原因。"
+)
+CROSS_VENDOR_REVIEW_POLICY_PROMPT = (
+    f"{CROSS_VENDOR_REVIEW_TAG}\n"
+    "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。"
+    f"{CROSS_VENDOR_REVIEW_POLICY_BODY}"
 )
 
 _CONTINUE_FIX_PATTERNS = re.compile(
-    r"(繼續修|再修|接著修|continue\s+fix|keep\s+fixing|cross-vendor|跨廠商|重審|re-review)",
+    r"(繼續修|再修|接著修|continue\s+fix(?:ing)?|keep\s+fixing|cross-vendor|跨廠商|重審|re-review)",
     re.IGNORECASE,
 )
+_CONTINUE_FIX_NEGATION_RE = re.compile(
+    r"(?:不要|不再|先不|別再|別|不用|無需|不需要|免|暫不|勿|停止|忽略|略過|do\s+not|don't|dont|not|no\s+need\s+to|skip|never|stop|avoid|without|ignore|disregard)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_continue_fix_intent(prompt: str) -> bool:
+    """檢查指令是否含未遭否定前綴修飾的繼續修復／複審意圖，避免將「不要繼續修」或標籤文字誤判為授權。"""
+    cleaned = (prompt or "").replace(CROSS_VENDOR_REVIEW_TAG, "")
+    for m in _CONTINUE_FIX_PATTERNS.finditer(cleaned):
+        prefix = cleaned[max(0, m.start() - 24):m.start()]
+        # 僅在同一子句窗格內檢查否定詞，避免跨句誤傷
+        clause_prefix = re.split(r"[，。；,.!?;\n]", prefix)[-1]
+        if not _CONTINUE_FIX_NEGATION_RE.search(clause_prefix):
+            return True
+    return False
+
+
+def build_cross_vendor_policy_text(category: str) -> str:
+    """依來源對話狀態產生精準前言，避免非 BLOCKED_GATE 對話誤收 `BLOCKED_GATE` 字樣。"""
+    if category == "BLOCKED_GATE":
+        lead = "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。"
+    else:
+        lead = "本對話已由使用者顯式啟用跨廠商獨立複審規範。"
+    return f"{CROSS_VENDOR_REVIEW_TAG}\n{lead}{CROSS_VENDOR_REVIEW_POLICY_BODY}"
 
 
 def build_effective_continue_prompt(
@@ -64,17 +92,20 @@ def build_effective_continue_prompt(
 ) -> Tuple[str, bool]:
     """
     為授權繼續修復的 BLOCKED_GATE 對話附加跨廠商複審與配額降級規範。
-    僅在使用者明確要求「繼續修」或顯式傳入 --cross-vendor-review 時注入，避免一般批次 --resume 誤改提示或繞過安全閘門。
+    僅在使用者明確要求「繼續修」（且未遭否定）或顯式傳入 --cross-vendor-review 時注入，避免一般批次 --resume 誤改提示或繞過安全閘門。
     """
     base = prompt.strip() or DEFAULT_CONTINUE_PROMPT
     should_attach = cross_vendor_review or (
-        item.category == "BLOCKED_GATE" and bool(_CONTINUE_FIX_PATTERNS.search(prompt))
+        item.category == "BLOCKED_GATE" and _has_positive_continue_fix_intent(prompt)
     )
-    if should_attach and CROSS_VENDOR_REVIEW_TAG not in base:
-        effective = f"{base}\n\n{CROSS_VENDOR_REVIEW_POLICY_PROMPT}"
+    already_has_policy = CROSS_VENDOR_REVIEW_POLICY_BODY in base
+    if should_attach and not already_has_policy:
+        policy_text = build_cross_vendor_policy_text(item.category)
+        effective = f"{base}\n\n{policy_text}"
     else:
         effective = base
-    return effective, (CROSS_VENDOR_REVIEW_TAG in effective)
+    attached = (CROSS_VENDOR_REVIEW_TAG in effective) and (CROSS_VENDOR_REVIEW_POLICY_BODY in effective)
+    return effective, attached
 
 # 命中安全閘門或審查阻斷的關鍵字必須優先攔截，避免自動續跑誤觸未授權合併或無限重試配額已滿的 bot
 _GATE_PATTERNS = re.compile(
@@ -1373,7 +1404,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             if r.get("ok"):
                 scid = r.get("spawned_cid", "")
                 link = f"[{r.get('spawned_title')}](conversation://{scid})" if scid and scid != "(dry-run)" else r.get("spawned_title")
-                print(f"- `{r['source_cid'][:8]}` → {link} (`{r['project']}`, via `{r['via']}`)")
+                cv_note = ", cross-vendor-review" if r.get("cross_vendor_review") else ""
+                print(f"- `{r['source_cid'][:8]}` → {link} (`{r['project']}`, via `{r['via']}`{cv_note})")
             else:
                 print(f"- `{r['source_cid'][:8]}` FAILED: {r.get('error')}")
     return 0 if all(r.get("ok") for r in results) else 1

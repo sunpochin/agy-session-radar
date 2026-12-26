@@ -49,7 +49,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 ## BLOCKED_GATE「繼續修」跨廠商複審與配額降級
 
 <!-- 保持 BLOCKED_GATE 預設不受批次 --resume 影響；只有在使用者明確下達「繼續修」或加掛 --cross-vendor-review 時才注入跨廠商複審與降級提示。 -->
-當對話停在 `BLOCKED_GATE`（例如審查輪數上限、待擁有者裁決）且使用者明確授權**「繼續修」**時，可加上 `--cross-vendor-review`（或於 `--prompt` 包含「繼續修」/`continue fix`）：
+當對話停在 `BLOCKED_GATE`（例如審查輪數上限、待擁有者裁決）且使用者明確授權**「繼續修」**時，可加上 `--cross-vendor-review`（或於 `--prompt` 包含正向未遭否定之 `繼續修` / `再修` / `接著修` / `continue fix` / `keep fixing` / `重審` / `re-review` / `跨廠商` / `cross-vendor`）：
 
 1. 修完後優先請**另一家公司**的模型做唯讀複審（例如預設 Gemini 開發時優先找 OpenAI GPT `codex exec`，其次 Anthropic Claude `claude -p --permission-mode plan`）。
 2. 若複審模型遇到配額或速率限制（`429` / `quota` / `rate limit`）或 CLI 不可用，自動依序降級為：次順位跨廠商模型 → 同廠商其他層級模型 → **乾淨上下文自身模型**（零歷史 `research` subagent）。
