@@ -44,7 +44,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 | `PAUSED_INTERRUPTED` | Stopped mid-turn (tool result, error, or empty reply without final `PLANNER_RESPONSE:DONE`) | **Yes** |
 | `PAUSED_PENDING_RELAY` | Interrupted mid-transaction during context handoff | **Yes** |
 | `WAITING_USER` | Ended on an explicit user choice (`Option A / B`) or question | **Protected** (opt-in via `--include-waiting` or `--cid <prefix> --prompt "..."`) |
-| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."` attaches cross-vendor re-review + quota fallback) |
+| `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."`, or positive unnegated `繼續修`/`再修`/`接著修`/`continue fix`/`keep fixing` in `--prompt`, attaches cross-vendor re-review + quota fallback) |
 | `RUNNING` / `DONE` | Currently executing or cleanly completed | Skipped |
 
 ## Security & Operational Guardrails

@@ -47,28 +47,25 @@ CROSS_VENDOR_REVIEW_POLICY_BODY = (
     "3. **嚴格不變量與留痕**：外部複審僅限唯讀檢視，嚴禁改檔、commit 或於自動化審查 payload／回覆夾帶外部 PR 審查機器人觸發字樣（external PR bot-trigger mentions）；"
     "最終回報必須註明實際複審的模型與（若有）配額降級原因。"
 )
-CROSS_VENDOR_REVIEW_POLICY_PROMPT = (
-    f"{CROSS_VENDOR_REVIEW_TAG}\n"
-    "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。"
-    f"{CROSS_VENDOR_REVIEW_POLICY_BODY}"
-)
 
+# 僅在無否定詞的明確繼續修復動作時自動附加政策；純提及 cross-vendor/重審 狀態須顯式加 --cross-vendor-review
 _CONTINUE_FIX_PATTERNS = re.compile(
-    r"(繼續修|再修|接著修|continue\s+fix(?:ing)?|keep\s+fixing|cross-vendor|跨廠商|重審|re-review)",
+    r"(繼續修|再修|接著修|continue\s+fix(?:ing)?|keep\s+fixing)",
     re.IGNORECASE,
 )
 _CONTINUE_FIX_NEGATION_RE = re.compile(
-    r"(?:不要|不再|先不|別再|別|不用|無需|不需要|免|暫不|勿|停止|忽略|略過|do\s+not|don't|dont|not|no\s+need\s+to|skip|never|stop|avoid|without|ignore|disregard)\s*$",
+    r"(?:不要|不再|先不|別再|別|不用|無需|不需要|免|暫不|勿|停止|禁止|不可|不得|不能|不打算|忽略|略過|不(?!錯)|"
+    r"\bdo\s+not\b|\bdon't\b|\bdont\b|\bnot\b|\bno\s+need\b|\bno\s+longer\b|\bskip\b|\bnever\b|\bstop\b|\bavoid\b|\bwithout\b|\bwon't\b|\bcannot\b|\bcan't\b|\bshould\s+not\b|\bshouldn't\b|\bmust\s+not\b|\bignore\b|\bdisregard\b)",
     re.IGNORECASE,
 )
 
 
 def _has_positive_continue_fix_intent(prompt: str) -> bool:
-    """檢查指令是否含未遭否定前綴修飾的繼續修復／複審意圖，避免將「不要繼續修」或標籤文字誤判為授權。"""
+    """檢查指令是否含未遭同子句否定詞修飾的明確繼續修復意圖，避免誤判「不再修」或純狀態查詢。"""
     cleaned = (prompt or "").replace(CROSS_VENDOR_REVIEW_TAG, "")
     for m in _CONTINUE_FIX_PATTERNS.finditer(cleaned):
-        prefix = cleaned[max(0, m.start() - 24):m.start()]
-        # 僅在同一子句窗格內檢查否定詞，避免跨句誤傷
+        # 回溯至同一子句起點（不限字數緊鄰），確保子句前段的否定詞「不要再／禁止／don't blindly／no longer」皆能攔截
+        prefix = cleaned[:m.start()]
         clause_prefix = re.split(r"[，。；,.!?;\n]", prefix)[-1]
         if not _CONTINUE_FIX_NEGATION_RE.search(clause_prefix):
             return True
@@ -82,6 +79,9 @@ def build_cross_vendor_policy_text(category: str) -> str:
     else:
         lead = "本對話已由使用者顯式啟用跨廠商獨立複審規範。"
     return f"{CROSS_VENDOR_REVIEW_TAG}\n{lead}{CROSS_VENDOR_REVIEW_POLICY_BODY}"
+
+
+CROSS_VENDOR_REVIEW_POLICY_PROMPT = build_cross_vendor_policy_text("BLOCKED_GATE")
 
 
 def build_effective_continue_prompt(

@@ -379,8 +379,24 @@ class ResumePausedTests(unittest.TestCase):
         self.assertTrue(attached1_again)
         self.assertEqual(eff1_again.count(rp.CROSS_VENDOR_REVIEW_TAG), 1)
 
-        # 2. 否定語氣不可誤判為授權繼續修；一般指令與含偽造 tag 的指令不可回報 attached=True
-        for negated in ("不要繼續修，只回報狀態", "do not continue fixing", "先不用重審"):
+        # 2. 否定語氣與純狀態提及不可誤判為授權繼續修；含偽造 tag 的指令不可回報 attached=True
+        for negated in (
+            "不要繼續修，只回報狀態",
+            "不再修",
+            "不要再繼續修，只回報狀態",
+            "不繼續修，先回報",
+            "禁止繼續修",
+            "不可繼續修",
+            "不得繼續修",
+            "暫不考慮繼續修",
+            "do not continue fixing",
+            "don't blindly keep fixing",
+            "no longer continue fixing",
+            "not ready to continue fixing",
+            "先不用重審",
+            "skip the re-review",
+            "先回報目前的 cross-vendor 結果",
+        ):
             eff_neg, attached_neg = rp.build_effective_continue_prompt(item, negated)
             self.assertFalse(attached_neg, negated)
             self.assertNotIn(rp.CROSS_VENDOR_REVIEW_POLICY_BODY, eff_neg)
