@@ -14,6 +14,7 @@ import glob
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -272,10 +273,23 @@ def archive_conversation(
     return {"ok": bool(ann.get("archived", True)), "cid": target, "archived": True, "dry_run": False}
 
 
+def _finite_epoch(value: Any) -> float:
+    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 NaN/Inf/負數以維持 fail-closed。"""
+    try:
+        num = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if math.isfinite(num) and num > 0 else 0.0
+
+
 def effective_supersession_epoch(
     brain_dir: str,
     relay_ts: float,
     child_cid: str = "",
+    *,
+    source_cid: str = "",
+    active_cids: Optional[Set[str]] = None,
+    transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
 ) -> float:
     """
     計算父對話被子對話接棒的有效時間點：取交棒時間與子對話最新使用者發言時間的較大值。
@@ -283,12 +297,20 @@ def effective_supersession_epoch(
     時不會改寫 created_at；納入子對話最新使用者發言時間可避免誤判為 REACTIVATED_BY_USER 而漏封存，
     同時若使用者後來又回到父對話發言（時間更新），仍安全保留不封存。
     """
-    eff = float(relay_ts or 0.0)
+    eff = _finite_epoch(relay_ts)
     dst = (child_cid or "").strip()
-    if dst and dst != "tag-successor":
-        child_info = inspect_transcript(brain_dir, dst)
-        if child_info.last_user_epoch > eff:
-            eff = child_info.last_user_epoch
+    src = (source_cid or "").strip()
+    # 阻擋自指接棒與已封存／不存在於活躍清單的子對話，避免誤讀過期磁碟紀錄而錯誤壓制父對話。
+    if dst and dst != "tag-successor" and dst != src and (active_cids is None or dst in active_cids):
+        if transcript_cache is not None and dst in transcript_cache:
+            child_info = transcript_cache[dst]
+        else:
+            child_info = inspect_transcript(brain_dir, dst)
+            if transcript_cache is not None:
+                transcript_cache[dst] = child_info
+        child_epoch = _finite_epoch(child_info.last_user_epoch)
+        if child_epoch > eff:
+            eff = child_epoch
     return eff
 
 
@@ -312,7 +334,7 @@ def archive_after_stop_worker(
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
 
-    # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查
+    # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；若 relay 指向不同子對話則不混用其 created_at。
     relay_ts = 0.0
     skey = session_key_for_cid(src)
     relay_fp = os.path.join(anc_dir, ".relays", f"relay-{skey}.json")
@@ -320,27 +342,33 @@ def archive_after_stop_worker(
         try:
             with open(relay_fp, "r", encoding="utf-8") as f:
                 rel = json.load(f)
+            rel_spawned = str(rel.get("spawned_cid") or "").strip()
             if not child:
-                child = str(rel.get("spawned_cid") or "").strip()
-            relay_ts = float(rel.get("created_at") or 0.0)
+                child = rel_spawned
+            if child and (not rel_spawned or rel_spawned == child):
+                relay_ts = _finite_epoch(rel.get("created_at"))
         except (OSError, ValueError):
             pass
 
-    if not child:
+    if not child or child == src:
         return {"ok": False, "reason": "NO_CHILD_TO_VERIFY"}
 
-    # 若父對話在交棒（含子對話最新活動）後又有新的使用者發言，代表使用者重新啟用原視窗，絕不可封存
+    # 若缺少有效交棒時間戳則 fail-closed 不封存；若父對話在交棒（含子對話最新活動）後又有新發言，代表使用者重新啟用原視窗
     ts_info = inspect_transcript(brain_dir, src)
-    eff_ts = effective_supersession_epoch(brain_dir, relay_ts, child)
-    if eff_ts > 0 and ts_info.last_user_epoch > (eff_ts + 10.0):
+    eff_ts = effective_supersession_epoch(brain_dir, relay_ts, child, source_cid=src)
+    if eff_ts <= 0:
+        return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
+    if ts_info.last_user_epoch > (eff_ts + 10.0):
         return {"ok": False, "reason": "REACTIVATED_BY_USER"}
 
-    # 確認新對話確實存在，防止交接中途失敗卻把唯一舊視窗藏起來
+    # 確認新對話確實存在且未封存，防止交接中途失敗或接棒目標已封存卻把唯一舊視窗藏起來
     try:
         child_resp = call_conversation_rpc("GetConversation", {"conversationId": child})
         child_conv = child_resp.get("conversation") or child_resp
         if not isinstance(child_conv, dict) or not child_conv.get("id"):
             return {"ok": False, "reason": "CHILD_NOT_FOUND"}
+        if (child_conv.get("annotations") or {}).get("archived"):
+            return {"ok": False, "reason": "CHILD_ARCHIVED"}
     except LoopbackRpcError as exc:
         return {"ok": False, "reason": f"CHILD_CHECK_FAILED:{exc.code}"}
 
@@ -531,17 +559,16 @@ class SessionAuditItem:
     last_reply_tail: str = ""
 
 
-def collect_tag_lineage(
+def _collect_tag_lineage_with_edges(
     conversations: List[Dict[str, Any]],
     anchor_store: Optional[AnchorLineageStore] = None,
-) -> Tuple[Dict[str, float], Set[str]]:
+) -> Tuple[Dict[str, float], Set[str], Dict[str, List[Tuple[float, str]]]]:
     """
-    從原生 tags 解析兩類去重關係：
-    1. resumed-from:<cid> 明確交棒時間；
-    2. lineage:<id> 同一任務鏈中較舊的分岔／舊序號兄弟節點（例如 续 #2 未用、改由父節點另開 续 #3..#8）。
+    從原生 tags 解析去重關係並保留真實子對話 CID 邊，供 audit 與 auto-archive 共用。
     """
     superseded_at: Dict[str, float] = {}
-    lineage_members: Dict[str, List[Tuple[int, int, float, str]]] = {}
+    tag_edges: Dict[str, List[Tuple[float, str]]] = {}
+    lineage_members: Dict[str, List[Tuple[int, int, float, float, str]]] = {}
 
     for conv in conversations:
         cid = str(conv.get("id") or "").strip()
@@ -551,8 +578,8 @@ def collect_tag_lineage(
         ann = conv.get("annotations") or {}
         state = conv.get("state") or {}
         tags = list(meta.get("tags") or []) + list(ann.get("tags") or [])
-        created_ts = parse_iso_epoch(str(meta.get("createTime") or ""))
-        updated_ts = parse_iso_epoch(str(state.get("updateTime") or "")) or created_ts
+        created_ts = _finite_epoch(parse_iso_epoch(str(meta.get("createTime") or "")))
+        updated_ts = _finite_epoch(parse_iso_epoch(str(state.get("updateTime") or ""))) or created_ts
         is_running = 1 if str(state.get("runState") or "") in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
 
         inc = (anchor_store.incoming_by_spawned.get(cid) if anchor_store else None) or {}
@@ -569,8 +596,12 @@ def collect_tag_lineage(
                 continue
             if tag.startswith(RESUMED_FROM_PREFIX):
                 parent_cid = tag[len(RESUMED_FROM_PREFIX) :].strip()
-                if parent_cid:
-                    superseded_at[parent_cid] = max(superseded_at.get(parent_cid, 0.0), created_ts or updated_ts)
+                # 排除自指標籤，並保留真實子對話 cid 以便計算子對話最新使用者活動時間
+                if parent_cid and parent_cid != cid:
+                    edge_ts = created_ts or updated_ts
+                    superseded_at[parent_cid] = max(superseded_at.get(parent_cid, 0.0), edge_ts)
+                    if edge_ts > 0:
+                        tag_edges.setdefault(parent_cid, []).append((edge_ts, cid))
             elif tag.startswith("lineage:") and not lineage_id:
                 lineage_id = tag.split(":", 1)[1].strip()
 
@@ -589,7 +620,68 @@ def collect_tag_lineage(
             if m_cid != tip_cid and not is_running:
                 older_lineage_siblings.add(m_cid)
 
+    return superseded_at, older_lineage_siblings, tag_edges
+
+
+def collect_tag_lineage(
+    conversations: List[Dict[str, Any]],
+    anchor_store: Optional[AnchorLineageStore] = None,
+) -> Tuple[Dict[str, float], Set[str]]:
+    """
+    從原生 tags 解析兩類去重關係：
+    1. resumed-from:<cid> 明確交棒時間；
+    2. lineage:<id> 同一任務鏈中較舊的分岔／舊序號兄弟節點（例如 续 #2 未用、改由父節點另開 续 #3..#8）。
+    """
+    superseded_at, older_lineage_siblings, _ = _collect_tag_lineage_with_edges(conversations, anchor_store)
     return superseded_at, older_lineage_siblings
+
+
+def _build_supersession_edges(
+    anchor_store: AnchorLineageStore,
+    tag_edges: Dict[str, List[Tuple[float, str]]],
+) -> Dict[str, List[Tuple[float, str]]]:
+    """整併原生標籤與 Compaction Guard relay 的有效出向交棒邊，過濾無效時間戳與自指循環。"""
+    edges: Dict[str, List[Tuple[float, str]]] = {}
+    for src_cid, edge_list in tag_edges.items():
+        for ts, dst in edge_list:
+            clean_ts = _finite_epoch(ts)
+            if dst and dst != src_cid and clean_ts > 0:
+                edges.setdefault(src_cid, []).append((clean_ts, dst))
+    for src_cid, rel_list in anchor_store.outgoing_by_source.items():
+        for rel in rel_list:
+            dst = str(rel.get("spawned_cid") or "").strip()
+            clean_ts = _finite_epoch(rel.get("created_at"))
+            if dst and dst != src_cid and clean_ts > 0:
+                edges.setdefault(src_cid, []).append((clean_ts, dst))
+    return edges
+
+
+def _best_supersession_target(
+    brain_dir: str,
+    src_cid: str,
+    edges: Dict[str, List[Tuple[float, str]]],
+    *,
+    active_cids: Set[str],
+    transcript_cache: Dict[str, TranscriptSummary],
+) -> Tuple[float, str]:
+    """在所有出向接棒邊中選出有效時間點最大的子對話（避免早期 relay 的較新子對話活動被後建邊覆蓋）。"""
+    best_eff = 0.0
+    best_sup = 0.0
+    best_dst = ""
+    for sup_ts, dst in edges.get(src_cid, ()):
+        eff = effective_supersession_epoch(
+            brain_dir,
+            sup_ts,
+            dst,
+            source_cid=src_cid,
+            active_cids=active_cids,
+            transcript_cache=transcript_cache,
+        )
+        if (eff, sup_ts, dst) > (best_eff, best_sup, best_dst):
+            best_eff = eff
+            best_sup = sup_ts
+            best_dst = dst
+    return best_eff, best_dst
 
 
 def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
@@ -871,20 +963,14 @@ def find_superseded_conversations(
 
     convs = conversations if conversations is not None else list_recent_conversations(limit)
     anchor_store = load_anchor_store(anc_dir)
-    tag_superseded, older_lineage_siblings = collect_tag_lineage(convs, anchor_store)
-
-    # 記錄每個被取代父對話對應的最新子對話 ID 與交棒時間
-    relay_superseded: Dict[str, Tuple[float, str]] = {
-        k: (ts, "tag-successor") for k, ts in tag_superseded.items()
+    _, older_lineage_siblings, tag_edges = _collect_tag_lineage_with_edges(convs, anchor_store)
+    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+    active_cids = {
+        str(conv.get("id") or "").strip()
+        for conv in convs
+        if str(conv.get("id") or "").strip() and not (conv.get("annotations") or {}).get("archived")
     }
-    for src_cid, rel_list in anchor_store.outgoing_by_source.items():
-        for rel in rel_list:
-            dst = str(rel.get("spawned_cid") or "").strip()
-            if dst:
-                ts = float(rel.get("created_at") or 0.0)
-                prev_ts, _ = relay_superseded.get(src_cid, (0.0, ""))
-                if ts >= prev_ts:
-                    relay_superseded[src_cid] = (ts, dst)
+    transcript_cache: Dict[str, TranscriptSummary] = {}
 
     candidates: List[Dict[str, Any]] = []
     for conv in convs:
@@ -911,10 +997,16 @@ def find_superseded_conversations(
             )
             continue
 
-        sup_ts, dst = relay_superseded.get(cid, (0.0, ""))
-        if sup_ts > 0:
-            ts_info = inspect_transcript(brain_dir, cid)
-            eff_ts = effective_supersession_epoch(brain_dir, sup_ts, dst)
+        eff_ts, dst = _best_supersession_target(
+            brain_dir,
+            cid,
+            supersession_edges,
+            active_cids=active_cids,
+            transcript_cache=transcript_cache,
+        )
+        if eff_ts > 0 and dst:
+            ts_info = transcript_cache.get(cid) or inspect_transcript(brain_dir, cid)
+            transcript_cache[cid] = ts_info
             if ts_info.last_user_epoch <= (eff_ts + 10.0):
                 candidates.append(
                     {
@@ -1008,20 +1100,14 @@ def audit_sessions(
     convs = conversations if conversations is not None else list_recent_conversations(limit)
     projects_map = load_projects_map(cfg_dir)
     anchor_store = load_anchor_store(anc_dir)
-    tag_superseded, older_lineage_siblings = collect_tag_lineage(convs, anchor_store)
-
-    # 計算每個父對話最後一次交棒給子對話的時間戳與子對話 ID
-    relay_superseded: Dict[str, Tuple[float, str]] = {
-        k: (ts, "tag-successor") for k, ts in tag_superseded.items()
+    _, older_lineage_siblings, tag_edges = _collect_tag_lineage_with_edges(convs, anchor_store)
+    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+    active_cids = {
+        str(conv.get("id") or "").strip()
+        for conv in convs
+        if str(conv.get("id") or "").strip() and not (conv.get("annotations") or {}).get("archived")
     }
-    for src_cid, rel_list in anchor_store.outgoing_by_source.items():
-        for rel in rel_list:
-            dst = str(rel.get("spawned_cid") or "").strip()
-            if dst:
-                ts = float(rel.get("created_at") or 0.0)
-                prev_ts, _ = relay_superseded.get(src_cid, (0.0, ""))
-                if ts >= prev_ts:
-                    relay_superseded[src_cid] = (ts, dst)
+    transcript_cache: Dict[str, TranscriptSummary] = {}
 
     cutoff_epoch = now - (max_age_hours * 3600.0) if max_age_hours > 0 else 0.0
     stats = {
@@ -1053,12 +1139,19 @@ def audit_sessions(
             stats["superseded_skipped"] += 1
             continue
 
-        ts_info = inspect_transcript(brain_dir, cid)
-        # 若父對話交棒後使用者又回到原視窗輸入新指令（>10 秒寬限），不可將其視為已淘汰的舊節點
-        sup_ts, dst = relay_superseded.get(cid, (0.0, ""))
-        if sup_ts > 0:
-            eff_ts = effective_supersession_epoch(brain_dir, sup_ts, dst)
-            if ts_info.last_user_epoch <= (eff_ts + 10.0):
+        ts_info = transcript_cache.get(cid) or inspect_transcript(brain_dir, cid)
+        transcript_cache[cid] = ts_info
+        run_state = str((conv.get("state") or {}).get("runState") or "RUN_STATE_IDLE")
+        # 若父對話仍在執行中、或交棒後使用者又回到原視窗輸入新指令（>10 秒寬限），不可將其視為已淘汰的舊節點
+        if run_state not in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
+            eff_ts, dst = _best_supersession_target(
+                brain_dir,
+                cid,
+                supersession_edges,
+                active_cids=active_cids,
+                transcript_cache=transcript_cache,
+            )
+            if eff_ts > 0 and dst and ts_info.last_user_epoch <= (eff_ts + 10.0):
                 stats["superseded_skipped"] += 1
                 continue
 

@@ -50,7 +50,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 ## Security & Operational Guardrails
 
 - **SSRF-Hardened Loopback RPC**: `validate_loopback_url()` parses and verifies `ipaddress.ip_address(...).is_loopback` (`127.0.0.1` / `::1`) and blocks all HTTP redirects (`_NoRedirectHandler`), ensuring `ANTIGRAVITY_CSRF_TOKEN` can never leak to non-loopback endpoints.
-- **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after handoff or any branch still actively `RUNNING`.
+- **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
 
