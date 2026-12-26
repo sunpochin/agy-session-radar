@@ -639,15 +639,17 @@ class ResumePausedTests(unittest.TestCase):
                 [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:02:00Z", "content": "cb early"}],
             )
 
-            # 4. 已封存子對話即使磁碟殘留較新 transcript，也不可拉高父對話有效時間；非有限 created_at 須 fail-closed
+            # 4. 已封存子對話即使磁碟殘留較新 transcript（且父對話無新發言），也不得誤封存或隱藏父對話；非有限 created_at 須 fail-closed
             with open(os.path.join(anc, ".relays", "r_arch.json"), "w", encoding="utf-8") as f:
                 json.dump({"source_cid": "p-arch-child", "spawned_cid": "c-archived", "created_at": t1}, f)
             with open(os.path.join(anc, ".relays", "r_inf.json"), "w", encoding="utf-8") as f:
                 json.dump({"source_cid": "p-inf", "spawned_cid": "c-hybrid", "created_at": float("inf")}, f, allow_nan=True)
+            with open(os.path.join(anc, ".relays", "r_bool.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-bool", "spawned_cid": "c-hybrid", "created_at": True}, f)
             _write_transcript(
                 brain,
                 "p-arch-child",
-                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:10:00Z", "content": "parent newer"}],
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T12:55:00Z", "content": "before relay"}],
             )
             _write_transcript(
                 brain,
@@ -666,13 +668,14 @@ class ResumePausedTests(unittest.TestCase):
                 {"id": "pm-multi", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
                 {"id": "ca-active", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:20:00Z"}},
                 {"id": "cb-stale", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:02:00Z"}},
-                {"id": "p-arch-child", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                {"id": "p-arch-child", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T12:55:00Z"}},
                 {
                     "id": "c-archived",
                     "annotations": {"archived": True},
                     "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:30:00Z"},
                 },
                 {"id": "p-inf", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                {"id": "p-bool", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
                 # 仍在 RUNNING 的父對話在 audit_sessions 中亦應保持可見
                 {"id": "p-running", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:05:00Z"}},
                 {
@@ -681,6 +684,9 @@ class ResumePausedTests(unittest.TestCase):
                     "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:06:00Z"},
                 },
             ]
+
+            store = rp.load_anchor_store(anc)
+            self.assertEqual(store.incoming_by_spawned["c-hybrid"]["source_cid"], "p-hybrid")
 
             sup = rp.find_superseded_conversations(
                 caller_cid="self",
@@ -705,9 +711,10 @@ class ResumePausedTests(unittest.TestCase):
             self.assertIn("self-rel", item_ids)
             self.assertIn("p-arch-child", item_ids)
             self.assertIn("p-inf", item_ids)
+            self.assertIn("p-bool", item_ids)
             self.assertIn("p-running", item_ids)
 
-            # 5. archive_after_stop_worker 完整驗證（T1 < T2 < T3 封存、T4 回頭重啟保護、缺失/零時間戳 fail-closed、已封存子對話保護）
+            # 5. archive_after_stop_worker 完整驗證（T1 < T2 < T3 封存、T4 回頭重啟保護、各類無效/不匹配 relay 即使子對話有活動亦須 fail-closed、已封存子對話保護）
             skey_h = rp.session_key_for_cid("p-hybrid")
             with open(os.path.join(anc, ".relays", f"relay-{skey_h}.json"), "w", encoding="utf-8") as f:
                 json.dump({"source_cid": "p-hybrid", "spawned_cid": "c-hybrid", "created_at": t1}, f)
@@ -733,14 +740,36 @@ class ResumePausedTests(unittest.TestCase):
                 )
                 self.assertEqual(res_archive, {"ok": True, "cid": "p-hybrid", "archived": True, "dry_run": False})
 
-                # 零/無效時間戳且子對話無活動 -> fail closed
-                res_zero = rp.archive_after_stop_worker(
-                    "p-zero",
-                    "c-no-activity",
+                # 即使子對話 (c-hybrid) 有活躍 USER_EXPLICIT 活動，只要 relay 缺失 / Infinity / 0 / bool / 非 dict / spawned_cid 不符，皆必須 fail closed
+                res_missing = rp.archive_after_stop_worker(
+                    "p-no-relay",
+                    "c-hybrid",
                     brain_root=brain,
                     anchor_root=anc,
                 )
-                self.assertEqual(res_zero, {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"})
+                self.assertEqual(res_missing, {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"})
+
+                skey_bad = rp.session_key_for_cid("p-bad-relay")
+                bad_relay_fp = os.path.join(anc, ".relays", f"relay-{skey_bad}.json")
+                for bad_obj in (
+                    ["not-a-dict"],
+                    {"source_cid": "p-bad-relay", "spawned_cid": "", "created_at": t1},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "other-child", "created_at": t1},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": 0},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": True},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": float("inf")},
+                ):
+                    with open(bad_relay_fp, "w", encoding="utf-8") as f:
+                        json.dump(bad_obj, f, allow_nan=True)
+                    self.assertEqual(
+                        rp.archive_after_stop_worker(
+                            "p-bad-relay",
+                            "c-hybrid",
+                            brain_root=brain,
+                            anchor_root=anc,
+                        ),
+                        {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"},
+                    )
 
                 # 子對話本身已封存 -> 不可封存父對話
                 skey_arch = rp.session_key_for_cid("p-arch-child")

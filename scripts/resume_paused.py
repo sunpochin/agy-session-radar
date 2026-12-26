@@ -274,7 +274,9 @@ def archive_conversation(
 
 
 def _finite_epoch(value: Any) -> float:
-    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 NaN/Inf/負數以維持 fail-closed。"""
+    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 bool/NaN/Inf/負數以維持 fail-closed。"""
+    if isinstance(value, bool):
+        return 0.0
     try:
         num = float(value or 0.0)
     except (TypeError, ValueError):
@@ -334,7 +336,7 @@ def archive_after_stop_worker(
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
 
-    # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；若 relay 指向不同子對話則不混用其 created_at。
+    # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；必須同時驗證 source_cid 與 spawned_cid 完全相符
     relay_ts = 0.0
     skey = session_key_for_cid(src)
     relay_fp = os.path.join(anc_dir, ".relays", f"relay-{skey}.json")
@@ -342,22 +344,43 @@ def archive_after_stop_worker(
         try:
             with open(relay_fp, "r", encoding="utf-8") as f:
                 rel = json.load(f)
-            rel_spawned = str(rel.get("spawned_cid") or "").strip()
-            if not child:
-                child = rel_spawned
-            if child and (not rel_spawned or rel_spawned == child):
-                relay_ts = _finite_epoch(rel.get("created_at"))
+            if isinstance(rel, dict):
+                rel_src = str(rel.get("source_cid") or "").strip()
+                rel_spawned = str(rel.get("spawned_cid") or "").strip()
+                if not rel_src or rel_src == src:
+                    if not child:
+                        child = rel_spawned
+                    if child and rel_spawned == child:
+                        relay_ts = _finite_epoch(rel.get("created_at"))
         except (OSError, ValueError):
             pass
 
     if not child or child == src:
         return {"ok": False, "reason": "NO_CHILD_TO_VERIFY"}
 
-    # 若缺少有效交棒時間戳則 fail-closed 不封存；若父對話在交棒（含子對話最新活動）後又有新發言，代表使用者重新啟用原視窗
+    # 若 relay 缺失、格式異常或指向不同子對話，改查完全吻合的 binding 紀錄；仍無有效正時間戳時於此直接 fail-closed，
+    # 嚴禁以子對話 transcript 時間戳把 0.0 偷升成有效交棒時間。
+    if relay_ts <= 0:
+        ckey = session_key_for_cid(child)
+        binding_fp = os.path.join(anc_dir, ".bindings", f"binding-{ckey}.json")
+        if os.path.isfile(binding_fp):
+            try:
+                with open(binding_fp, "r", encoding="utf-8") as f:
+                    bnd = json.load(f)
+                if isinstance(bnd, dict):
+                    bnd_parent = str(bnd.get("parent_cid") or "").strip()
+                    bnd_spawned = str(bnd.get("spawned_cid") or "").strip()
+                    if bnd_parent == src and (not bnd_spawned or bnd_spawned == child):
+                        relay_ts = _finite_epoch(bnd.get("created_at"))
+            except (OSError, ValueError):
+                pass
+
+    if relay_ts <= 0:
+        return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
+
+    # 若父對話在交棒（含子對話最新活動）後又有新的使用者發言，代表使用者重新啟用原視窗
     ts_info = inspect_transcript(brain_dir, src)
     eff_ts = effective_supersession_epoch(brain_dir, relay_ts, child, source_cid=src)
-    if eff_ts <= 0:
-        return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
     if ts_info.last_user_epoch > (eff_ts + 10.0):
         return {"ok": False, "reason": "REACTIVATED_BY_USER"}
 
@@ -444,6 +467,8 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
             try:
                 with open(fp, "r", encoding="utf-8") as f:
                     b = json.load(f)
+                if not isinstance(b, dict):
+                    continue
                 op_id = b.get("operation_id")
                 if op_id:
                     store.bindings_by_op[str(op_id)] = b
@@ -456,13 +481,16 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
             try:
                 with open(fp, "r", encoding="utf-8") as f:
                     r = json.load(f)
+                if not isinstance(r, dict):
+                    continue
                 src = str(r.get("source_cid") or "")
                 dst = str(r.get("spawned_cid") or "")
+                rel_ts = _finite_epoch(r.get("created_at"))
                 if src:
                     store.outgoing_by_source.setdefault(src, []).append(r)
-                if dst:
+                if dst and rel_ts > 0:
                     prev = store.incoming_by_spawned.get(dst)
-                    if not prev or float(r.get("created_at") or 0) >= float(prev.get("created_at") or 0):
+                    if not prev or rel_ts >= _finite_epoch(prev.get("created_at")):
                         store.incoming_by_spawned[dst] = r
             except (OSError, ValueError):
                 continue
@@ -473,6 +501,8 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
             try:
                 with open(fp, "r", encoding="utf-8") as f:
                     op = json.load(f)
+                if not isinstance(op, dict):
+                    continue
                 src = str(op.get("source_cid") or "")
                 phase = str(op.get("phase") or "")
                 # 僅標記尚未完成綁定且未放棄的中途卡死交易
@@ -656,6 +686,27 @@ def _build_supersession_edges(
     return edges
 
 
+def _has_active_target(
+    target_cid: str,
+    active_cids: Set[str],
+    edges: Dict[str, List[Tuple[float, str]]],
+) -> bool:
+    """確認目標子對話或其後代中至少存在一個仍在活躍（未封存／未刪除）的會話，同時保留多跳接力鏈保護。"""
+    seen: Set[str] = set()
+    stack = [target_cid]
+    while stack:
+        cur = stack.pop()
+        if not cur or cur in seen:
+            continue
+        seen.add(cur)
+        if cur in active_cids:
+            return True
+        for _, nxt in edges.get(cur, ()):
+            if nxt not in seen:
+                stack.append(nxt)
+    return False
+
+
 def _best_supersession_target(
     brain_dir: str,
     src_cid: str,
@@ -664,11 +715,13 @@ def _best_supersession_target(
     active_cids: Set[str],
     transcript_cache: Dict[str, TranscriptSummary],
 ) -> Tuple[float, str]:
-    """在所有出向接棒邊中選出有效時間點最大的子對話（避免早期 relay 的較新子對話活動被後建邊覆蓋）。"""
+    """在所有存在活躍接棒目標的出向邊中選出有效時間點最大的子對話（避免早期 relay 的較新子對話活動被後建邊覆蓋）。"""
     best_eff = 0.0
     best_sup = 0.0
     best_dst = ""
     for sup_ts, dst in edges.get(src_cid, ()):
+        if not _has_active_target(dst, active_cids, edges):
+            continue
         eff = effective_supersession_epoch(
             brain_dir,
             sup_ts,
