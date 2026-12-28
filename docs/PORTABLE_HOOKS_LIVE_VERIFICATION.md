@@ -33,7 +33,7 @@ Command executed: `python3 scripts/verify_live_hooks.py --json`
 
 ## 3. Example Configurations
 
-Ready-to-adapt configurations live under `examples/hooks/`:
+Ready-to-adapt configurations live under `examples/hooks/` (replace the quoted `"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py"` placeholder in every hook command with your actual checkout path before copying into global settings such as `~/.claude/settings.json`, `~/.codex/hooks.json`, or `~/.gemini/settings.json`):
 - [claude.settings.json](../examples/hooks/claude.settings.json)
 - [codex.hooks.json](../examples/hooks/codex.hooks.json)
 - [gemini.settings.json](../examples/hooks/gemini.settings.json)

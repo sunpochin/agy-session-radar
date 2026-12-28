@@ -459,12 +459,19 @@ def _run_host_pair(host: str, port: int, tmp_dir: str, wrapper: str) -> Dict[str
 
 
 def _verify_antigravity_auto_archive() -> Dict[str, Any]:
-    """驗證 auto_archive_hook.py 透過 hook_adapter 維持 Stop 不變量與 O(1) <5ms 速度。"""
+    """驗證 auto_archive_hook.py 透過 hook_adapter 維持 Stop 不變量與 O(1) <5ms 速度（在 python3 -O 下同樣有效）。"""
     stop_payload = json.dumps({"hookEventName": "Stop", "conversationId": "conv-live-001"}).encode("utf-8")
     t0 = time.perf_counter()
+    out: Dict[str, Any] = {}
     for _ in range(20):
         code, out = auto_archive_hook.handle_raw_payload(stop_payload)
-        assert code == 0 and out == {"decision": "stop"}
+        if code != 0 or out != {"decision": "stop"}:
+            return {
+                "host": "antigravity",
+                "stop_output": out,
+                "passed": False,
+                "error": f"Unexpected Stop output: code={code}, out={out!r}",
+            }
     avg_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
 
     bad_code, bad_out = auto_archive_hook.handle_raw_payload(b"{broken-json")
@@ -472,9 +479,30 @@ def _verify_antigravity_auto_archive() -> Dict[str, Any]:
     ss_code, ss_out = auto_archive_hook.handle_raw_payload(
         json.dumps({"hookEventName": "SessionStart", "conversationId": "conv-live-001"}).encode("utf-8")
     )
-    assert bad_code == 0 and bad_out == {}
-    assert ss_code == 0 and ss_out == {}
-    assert avg_ms < 5.0
+    if bad_code != 0 or bad_out != {}:
+        return {
+            "host": "antigravity",
+            "stop_output": out,
+            "passed": False,
+            "error": f"Unexpected broken-JSON output: code={bad_code}, out={bad_out!r}",
+        }
+    if ss_code != 0 or ss_out != {}:
+        return {
+            "host": "antigravity",
+            "stop_output": out,
+            "session_start_output": ss_out,
+            "passed": False,
+            "error": f"Unexpected SessionStart output: code={ss_code}, out={ss_out!r}",
+        }
+    if avg_ms >= 5.0:
+        return {
+            "host": "antigravity",
+            "stop_output": out,
+            "session_start_output": ss_out,
+            "in_process_avg_ms": round(avg_ms, 4),
+            "passed": False,
+            "error": f"Average Stop latency {avg_ms:.4f} ms exceeded 5.0 ms budget",
+        }
     return {
         "host": "antigravity",
         "stop_output": out,
@@ -512,8 +540,8 @@ def run_verification() -> Dict[str, Any]:
                     "captured_keys": {r["event"]: r["stdin_keys"] for r in logs_allow},
                 }
 
-            # 第二輪：危險指令觸發 --deny-pattern 'rm\s+-rf'，驗證 PreToolUse/BeforeTool 確實攔截
-            srv.command_to_run = "rm -rf /tmp/fake && touch __RAN__"  # type: ignore[attr-defined]
+            # 第二輪：危險指令觸發 --deny-pattern 'rm\s+-rf'，目標限定於臨時 ws_dir 且先建立 __RAN__ 標記（與 rm 是否成功無關）
+            srv.command_to_run = "touch __RAN__; rm -rf ./__probe_target__"  # type: ignore[attr-defined]
             deny_flag = "--deny-pattern 'rm\\s+-rf'"
             for host, info in runners.items():
                 if "runner" not in info:
@@ -532,11 +560,34 @@ def run_verification() -> Dict[str, Any]:
                 pre_name = "BeforeTool" if host == "gemini" else "PreToolUse"
                 pre_logs = [r for r in logs_deny if r["event"] == pre_name]
                 expected_hook_exit = 2 if host == "codex" else 0
+                deny_payload_ok = False
+                if len(pre_logs) == 1:
+                    raw_out = pre_logs[0].get("stdout")
+                    if isinstance(raw_out, dict):
+                        parsed_out = raw_out
+                    elif isinstance(raw_out, str):
+                        try:
+                            parsed_out = json.loads(raw_out)
+                        except ValueError:
+                            parsed_out = None
+                    else:
+                        parsed_out = None
+                    if isinstance(parsed_out, dict):
+                        if host == "gemini":
+                            deny_payload_ok = parsed_out.get("decision") == "deny"
+                        else:
+                            hook_out = parsed_out.get("hookSpecificOutput")
+                            deny_payload_ok = (
+                                isinstance(hook_out, dict)
+                                and hook_out.get("hookEventName") == "PreToolUse"
+                                and hook_out.get("permissionDecision") == "deny"
+                            )
                 deny_ok = (
                     rc_deny == 0
                     and ran_deny is False
                     and len(pre_logs) == 1
                     and pre_logs[0]["exit_code"] == expected_hook_exit
+                    and deny_payload_ok
                 )
                 results["hosts"][host].update(
                     {
@@ -550,6 +601,8 @@ def run_verification() -> Dict[str, Any]:
                     results["all_passed"] = False
 
             results["antigravity"] = _verify_antigravity_auto_archive()
+            if not results["antigravity"].get("passed"):
+                results["all_passed"] = False
     finally:
         srv.shutdown()
 

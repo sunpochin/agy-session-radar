@@ -8,7 +8,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/hook_adapter.py --host gemini --event SessionStart"
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event SessionStart"
           }
         ]
       }
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/hook_adapter.py --host gemini --event BeforeTool --deny-pattern 'rm\\s+-rf'"
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event BeforeTool --deny-pattern 'rm\\s+-rf'"
           }
         ]
       }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/hook_adapter.py --host gemini --event AfterTool"
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event AfterTool"
           }
         ]
       }
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/hook_adapter.py --host gemini --event AfterAgent"
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event AfterAgent"
           }
         ]
       }

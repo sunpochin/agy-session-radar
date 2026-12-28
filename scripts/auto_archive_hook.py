@@ -8,13 +8,14 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -53,20 +54,145 @@ def spawn_detached_archiver(source_cid: str, child_cid: str) -> None:
         pass
 
 
-def handle_raw_payload(raw_bytes: bytes) -> Tuple[int, Dict[str, Any]]:
+class _TopLevelEventScanner:
+    """O(1) 記憶體串流掃描器：當嚴格 JSON 解析因超長、過深或重複鍵拒收時，僅擷取頂層 hookEventName/hook_event_name 以維持 Stop 不變量。"""
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.depth = 0
+        self.started = False
+        self.aborted = False
+        self.done = False
+        self.in_string = False
+        self.escape = False
+        self.expect_key = False
+        self.pending_colon = False
+        self.expect_event_value = False
+        self.capture_kind: Optional[str] = None
+        self.str_buf: list[str] = []
+        self.str_overflow = False
+        self.current_key = ""
+        self.last_event = ""
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> None:
+        if self.aborted or self.done:
+            return
+        text = self._decoder.decode(chunk, final=final)
+        for ch in text:
+            if self.aborted or self.done:
+                break
+            if self.in_string:
+                if self.escape:
+                    if self.capture_kind is not None:
+                        if len(self.str_buf) < 254:
+                            self.str_buf.append("\\" + ch)
+                        else:
+                            self.str_overflow = True
+                    self.escape = False
+                    continue
+                if ch == "\\":
+                    self.escape = True
+                    continue
+                if ch == '"':
+                    self.in_string = False
+                    if self.capture_kind is not None and not self.str_overflow:
+                        try:
+                            decoded = json.loads('"' + "".join(self.str_buf) + '"')
+                        except ValueError:
+                            decoded = ""
+                        if self.capture_kind == "key":
+                            self.current_key = decoded
+                            self.pending_colon = True
+                        elif self.capture_kind == "val":
+                            self.last_event = decoded if decoded in ("Stop", "SessionStart") else ""
+                    self.capture_kind = None
+                    self.str_buf.clear()
+                    self.str_overflow = False
+                    continue
+                if self.capture_kind is not None:
+                    if len(self.str_buf) < 255:
+                        self.str_buf.append(ch)
+                    else:
+                        self.str_overflow = True
+                continue
+
+            if not self.started:
+                if ch.isspace():
+                    continue
+                if ch == "{":
+                    self.started = True
+                    self.depth = 1
+                    self.expect_key = True
+                else:
+                    self.aborted = True
+                continue
+
+            if ch == '"':
+                self.in_string = True
+                self.escape = False
+                self.str_buf.clear()
+                self.str_overflow = False
+                if self.depth == 1 and self.expect_key:
+                    self.capture_kind = "key"
+                    self.expect_key = False
+                elif self.depth == 1 and self.expect_event_value:
+                    self.capture_kind = "val"
+                    self.expect_event_value = False
+                else:
+                    self.capture_kind = None
+            elif ch in ("{", "["):
+                if self.depth == 1 and self.expect_event_value:
+                    self.expect_event_value = False
+                self.depth += 1
+            elif ch in ("}", "]"):
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.done = True
+            elif self.depth == 1:
+                if ch == ":" and self.pending_colon:
+                    self.pending_colon = False
+                    if self.current_key in ("hookEventName", "hook_event_name"):
+                        self.expect_event_value = True
+                    self.current_key = ""
+                elif ch == ",":
+                    self.expect_key = True
+                    self.pending_colon = False
+                    self.expect_event_value = False
+                    self.current_key = ""
+                elif not ch.isspace():
+                    self.expect_event_value = False
+
+
+def _scan_top_level_event(raw_bytes: bytes) -> str:
+    scanner = _TopLevelEventScanner()
+    scanner.feed(raw_bytes, final=True)
+    return scanner.last_event
+
+
+def handle_raw_payload(
+    raw_bytes: bytes,
+    *,
+    fallback_event: str = "",
+) -> Tuple[int, Dict[str, Any]]:
     """透過 hook_adapter 解析與渲染 Antigravity Stop / SessionStart，維持 O(1) 單檔檢查與不變量。"""
     payload: Dict[str, Any] = {}
+    parse_failed = False
     if raw_bytes.strip():
         try:
             payload = hook_adapter.parse_strict_json_object(raw_bytes)
         except hook_adapter.HookAdapterError:
-            # Stop Hook 必須永不失敗回傳，避免惡意或截斷 JSON 導致 Antigravity 報錯或續跑迴圈
+            # Stop Hook 必須永不失敗回傳，但若原負載為 Stop 則須保留 {"decision":"stop"} 不變量
+            parse_failed = True
             payload = {}
 
     raw_event = payload.get("hookEventName")
     if not isinstance(raw_event, str):
         raw_event = payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else ""
     event = raw_event if raw_event in ("Stop", "SessionStart") else ""
+    if not event and parse_failed:
+        event = _scan_top_level_event(raw_bytes)
+    if not event and fallback_event in ("Stop", "SessionStart"):
+        event = fallback_event
 
     raw_cid = payload.get("conversationId")
     if not isinstance(raw_cid, str):
@@ -120,12 +246,43 @@ def handle_raw_payload(raw_bytes: bytes) -> Tuple[int, Dict[str, Any]]:
 
 
 def main() -> int:
-    try:
-        raw_bytes = hook_adapter.read_bounded_bytes(sys.stdin.buffer)
-    except hook_adapter.HookAdapterError:
-        raw_bytes = b""
+    max_bytes = hook_adapter.MAX_PAYLOAD_BYTES
+    # 超過 MAX_PAYLOAD_BYTES 時僅保留 O(1) 頂層事件掃描結果（上限 4 MiB），絕不在記憶體中緩衝超長輸入
+    max_fallback_scan_bytes = 4 * 1024 * 1024
+    buffered: list[bytes] = []
+    total = 0
+    overflowed = False
+    scanner: Optional[_TopLevelEventScanner] = None
 
-    code, out_payload = handle_raw_payload(raw_bytes)
+    while True:
+        chunk = sys.stdin.buffer.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if not overflowed:
+            if total <= max_bytes:
+                buffered.append(chunk)
+            else:
+                overflowed = True
+                scanner = _TopLevelEventScanner()
+                for prev in buffered:
+                    scanner.feed(prev, final=False)
+                buffered.clear()
+                scanner.feed(chunk, final=False)
+        else:
+            if scanner is not None:
+                scanner.feed(chunk, final=False)
+            if total >= max_fallback_scan_bytes:
+                break
+
+    if overflowed:
+        fallback_event = ""
+        if scanner is not None:
+            scanner.feed(b"", final=True)
+            fallback_event = scanner.last_event
+        code, out_payload = handle_raw_payload(b"", fallback_event=fallback_event)
+    else:
+        code, out_payload = handle_raw_payload(b"".join(buffered))
     # 嚴格單行 ASCII 安全輸出（separators=(",", ":") 與既有 {"decision":"stop"} 一致）
     sys.stdout.write(json.dumps(out_payload, ensure_ascii=True, separators=(",", ":")) + "\n")
     sys.stdout.flush()

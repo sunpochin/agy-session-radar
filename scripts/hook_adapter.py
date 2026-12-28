@@ -538,17 +538,18 @@ def _parse_brace_quantifier(pattern: str, start: int) -> Optional[Tuple[int, int
     """解析 {m}、{m,}、{m,n} 量詞；若非合法量詞語法則回傳 None 視為字面大括號。"""
     n = len(pattern)
     i = start + 1
-    if i >= n or not pattern[i].isdigit():
+    # 靜態掃描僅允許 ASCII 數字，避免 Python str.isdigit() 把 '²' 等字元誤認並於 int() 拋出 ValueError
+    if i >= n or not ("0" <= pattern[i] <= "9"):
         return None
     m_start = i
-    while i < n and pattern[i].isdigit():
+    while i < n and ("0" <= pattern[i] <= "9"):
         i += 1
     min_rep = int(pattern[m_start:i])
     max_rep: Optional[int] = min_rep
     if i < n and pattern[i] == ",":
         i += 1
         n_start = i
-        while i < n and pattern[i].isdigit():
+        while i < n and ("0" <= pattern[i] <= "9"):
             i += 1
         if i == n_start:
             max_rep = None
@@ -564,41 +565,92 @@ def _parse_brace_quantifier(pattern: str, start: int) -> Optional[Tuple[int, int
 
 
 def _validate_safe_regex(pattern: str) -> Pattern[str]:
-    """靜態驗證正則無巢狀量詞、反向參照或超大重複次數（防 ReDoS 超出 5 秒 Hook 預算），再安全編譯。"""
+    """靜態驗證正則無巢狀/相鄰重複量詞、多重萬用字元、反向參照或超大重複次數，再安全編譯。"""
     if not isinstance(pattern, str) or not pattern:
         raise PolicyEvaluationError("Regex pattern must be a non-empty string")
     if len(pattern) > MAX_REGEX_LEN:
         raise PolicyEvaluationError(f"Regex pattern exceeds max length ({MAX_REGEX_LEN})")
 
-    # 以線性掃描追蹤括號群組堆疊：精準跳過跳脫字元與 [...] 字元類，不誤殺合法正則
-    stack: List[Dict[str, bool]] = [{"has_quantifier": False, "has_alternation": False}]
-    last_closed_group: Optional[Dict[str, bool]] = None
+    # 以線性掃描追蹤括號群組堆疊：精準跳過跳脫字元與 [...] 字元類，攔截巢狀與相鄰/可空分隔重複量詞
+    def _new_frame() -> Dict[str, Any]:
+        return {
+            "has_quantifier": False,
+            "has_repeating": False,
+            "has_alternation": False,
+            "trailing_repeating": False,
+            "branch_start": True,
+            "branch_nullable": True,
+            "any_branch_nullable": False,
+            "starts_repeating": False,
+            "repeating_dot_count": 0,
+            "is_zero_width": False,
+            "pending_atom": False,
+            "pending_is_dot": False,
+            "pending_is_zero_width": False,
+            "pending_closed_group": None,
+        }
+
+    def _flush_pending(frame: Dict[str, Any]) -> None:
+        """結算前一個未接量詞的原子是否構成非可空強制分隔符。"""
+        if not frame["pending_atom"]:
+            return
+        closed_grp = frame["pending_closed_group"]
+        if frame["pending_is_zero_width"]:
+            pass
+        elif closed_grp is not None:
+            if frame["trailing_repeating"] and closed_grp["starts_repeating"]:
+                raise PolicyEvaluationError(
+                    "Adjacent repeating regex groups are disallowed for ReDoS safety"
+                )
+            if closed_grp["ends_repeating"]:
+                frame["trailing_repeating"] = True
+            elif not closed_grp["nullable"]:
+                frame["trailing_repeating"] = False
+            if not closed_grp["nullable"]:
+                frame["branch_nullable"] = False
+            if frame["branch_start"] and closed_grp["starts_repeating"]:
+                frame["starts_repeating"] = True
+        else:
+            # 單一強制字元/跳脫/字元類可視為分隔，重置相鄰重複量詞追蹤
+            frame["trailing_repeating"] = False
+            frame["branch_nullable"] = False
+        frame["branch_start"] = False
+        frame["pending_atom"] = False
+        frame["pending_is_dot"] = False
+        frame["pending_is_zero_width"] = False
+        frame["pending_closed_group"] = None
+
+    stack: List[Dict[str, Any]] = [_new_frame()]
     in_char_class = False
     n = len(pattern)
     i = 0
 
     while i < n:
         ch = pattern[i]
+        top = stack[-1]
         if ch == "\\":
             if i + 1 >= n:
                 raise PolicyEvaluationError("Trailing backslash in regex pattern")
+            _flush_pending(top)
             nxt = pattern[i + 1]
             # 反向參照（\1..\9）會讓正則匹配退化為 NP-complete，一律拒絕
-            if not in_char_class and nxt.isdigit() and nxt != "0":
+            if not in_char_class and ("1" <= nxt <= "9"):
                 raise PolicyEvaluationError("Regex backreferences are disallowed for ReDoS safety")
-            last_closed_group = None
+            top["pending_atom"] = True
+            top["pending_is_zero_width"] = nxt in ("b", "B", "A", "Z")
             i += 2
             continue
 
         if in_char_class:
             if ch == "]":
                 in_char_class = False
+                top["pending_atom"] = True
             i += 1
             continue
 
         if ch == "[":
+            _flush_pending(top)
             in_char_class = True
-            last_closed_group = None
             # 字元類開頭的 ] 或 ^] 為字面字元，非結束符號
             i += 1
             if i < n and pattern[i] == "^":
@@ -608,6 +660,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             continue
 
         if ch == "(":
+            _flush_pending(top)
             if len(stack) > MAX_REGEX_GROUP_DEPTH:
                 raise PolicyEvaluationError(
                     f"Regex group nesting exceeds max depth ({MAX_REGEX_GROUP_DEPTH})"
@@ -615,8 +668,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             # 拒絕具名反向參照 (?P=name)
             if pattern.startswith("(?P=", i):
                 raise PolicyEvaluationError("Named regex backreferences are disallowed for ReDoS safety")
-            stack.append({"has_quantifier": False, "has_alternation": False})
-            last_closed_group = None
+            frame = _new_frame()
             # 跳過 (?...) 群組前綴標記，避免把 (?:...) 中的 ? 誤判成量詞
             if i + 1 < n and pattern[i + 1] == "?":
                 i += 2
@@ -626,8 +678,11 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                         raise PolicyEvaluationError("Unterminated named group in regex pattern")
                     i = close_name + 1
                 elif i < n and pattern[i] in (":", "=", "!"):
+                    if pattern[i] in ("=", "!"):
+                        frame["is_zero_width"] = True
                     i += 1
                 elif i + 1 < n and pattern[i] == "<" and pattern[i + 1] in ("=", "!"):
+                    frame["is_zero_width"] = True
                     i += 2
                 else:
                     # 跳過行內旗標如 (?i:...) 或 (?i)
@@ -635,35 +690,63 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                         i += 1
                     if i < n and pattern[i] == ":":
                         i += 1
+                    elif i < n and pattern[i] == ")":
+                        frame["is_zero_width"] = True
             else:
                 i += 1
+            stack.append(frame)
             continue
 
         if ch == ")":
             if len(stack) <= 1:
                 raise PolicyEvaluationError("Unbalanced ')' in regex pattern")
+            _flush_pending(top)
             closed = stack.pop()
+            parent = stack[-1]
             if closed["has_quantifier"]:
-                stack[-1]["has_quantifier"] = True
+                parent["has_quantifier"] = True
+            if closed["has_repeating"]:
+                parent["has_repeating"] = True
             if closed["has_alternation"]:
-                stack[-1]["has_alternation"] = True
-            last_closed_group = closed
+                parent["has_alternation"] = True
+            if closed["is_zero_width"]:
+                parent["pending_atom"] = True
+                parent["pending_is_zero_width"] = True
+            else:
+                if closed["branch_nullable"]:
+                    closed["any_branch_nullable"] = True
+                parent["pending_atom"] = True
+                parent["pending_closed_group"] = {
+                    "has_quantifier": closed["has_quantifier"],
+                    "has_alternation": closed["has_alternation"],
+                    "starts_repeating": closed["starts_repeating"],
+                    "ends_repeating": closed["trailing_repeating"],
+                    "nullable": closed["any_branch_nullable"],
+                }
             i += 1
             continue
 
         if ch == "|":
-            stack[-1]["has_alternation"] = True
-            last_closed_group = None
+            _flush_pending(top)
+            if top["branch_nullable"]:
+                top["any_branch_nullable"] = True
+            top["branch_nullable"] = True
+            top["has_alternation"] = True
+            top["trailing_repeating"] = False
+            top["branch_start"] = True
+            top["repeating_dot_count"] = 0
             i += 1
             continue
 
         quant_detected = False
         is_repeating_quant = False
+        is_nullable_quant = False
         next_i = i + 1
 
         if ch in ("+", "*", "?"):
             quant_detected = True
             is_repeating_quant = ch in ("+", "*")
+            is_nullable_quant = ch in ("*", "?")
             if next_i < n and pattern[next_i] in ("?", "+"):
                 next_i += 1
         elif ch == "{":
@@ -680,25 +763,57 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     raise PolicyEvaluationError("Regex quantifier max < min")
                 quant_detected = True
                 is_repeating_quant = (max_rep is None) or (max_rep > 1)
+                is_nullable_quant = min_rep == 0
 
         if quant_detected:
+            closed_grp = top["pending_closed_group"]
             # 若被量化的群組內部已含任意量詞，或含分支且受重複量詞修飾，立即視為潛在指數級回溯（ReDoS）
-            if last_closed_group is not None:
-                if last_closed_group["has_quantifier"]:
+            if closed_grp is not None:
+                if closed_grp["has_quantifier"]:
                     raise PolicyEvaluationError(
                         "Nested regex quantifiers are disallowed for ReDoS safety"
                     )
-                if last_closed_group["has_alternation"] and is_repeating_quant:
+                if closed_grp["has_alternation"] and is_repeating_quant:
                     raise PolicyEvaluationError(
                         "Repeated regex alternation groups are disallowed for ReDoS safety"
                     )
-            stack[-1]["has_quantifier"] = True
-            last_closed_group = None
+            if is_repeating_quant:
+                # 拒絕相鄰或僅以可空元素（如 ?、*、錨點）分隔的重複量詞（如 a*a*a*a*a*b、a*b?a*）
+                if top["trailing_repeating"]:
+                    raise PolicyEvaluationError(
+                        "Adjacent repeating regex quantifiers are disallowed for ReDoS safety"
+                    )
+                if top["pending_is_dot"]:
+                    top["repeating_dot_count"] += 1
+                    if top["repeating_dot_count"] > 1:
+                        raise PolicyEvaluationError(
+                            "Multiple repeating wildcard '.' quantifiers are disallowed for ReDoS safety"
+                        )
+                top["has_repeating"] = True
+                top["trailing_repeating"] = True
+                if top["branch_start"]:
+                    top["starts_repeating"] = True
+                if not is_nullable_quant:
+                    top["branch_nullable"] = False
+            elif not is_nullable_quant:
+                top["trailing_repeating"] = False
+                top["branch_nullable"] = False
+            top["has_quantifier"] = True
+            top["branch_start"] = False
+            top["pending_atom"] = False
+            top["pending_is_dot"] = False
+            top["pending_is_zero_width"] = False
+            top["pending_closed_group"] = None
             i = next_i
             continue
 
-        last_closed_group = None
+        _flush_pending(top)
+        top["pending_atom"] = True
+        top["pending_is_dot"] = ch == "."
+        top["pending_is_zero_width"] = ch in ("^", "$")
         i += 1
+
+    _flush_pending(stack[-1])
 
     try:
         return re.compile(pattern)
@@ -815,13 +930,16 @@ def _strip_invisible_for_matching(text: str) -> str:
 
 
 def _append_candidate_string(results: List[str], value: str) -> None:
-    """將候選字串（及去隱形字元副本）加入比對清單，並限制單字串最大長度。"""
+    """將候選字串（及去隱形字元副本）加入比對清單；超長字串一律 fail-closed 拒絕，絕不靜默截斷。"""
     if not value:
         return
-    clipped = value[:MAX_JOINED_STRING_LEN]
-    results.append(clipped)
-    stripped = _strip_invisible_for_matching(clipped)
-    if stripped != clipped:
+    if len(value) > MAX_JOINED_STRING_LEN:
+        raise PolicyEvaluationError(
+            f"tool_input candidate string exceeds max inspection length ({MAX_JOINED_STRING_LEN})"
+        )
+    results.append(value)
+    stripped = _strip_invisible_for_matching(value)
+    if stripped != value:
         results.append(stripped)
 
 
@@ -831,7 +949,7 @@ def _extract_input_strings(
     max_depth: int = MAX_INPUT_WALK_DEPTH,
     max_nodes: int = MAX_INPUT_WALK_NODES,
 ) -> List[str]:
-    """遍歷 tool_input 並額外合成字串陣列與 cmd+args 串接視圖，防拆分參數繞過正則檢查。"""
+    """遍歷 tool_input 並額外合成字串陣列與 cmd+args 串接視圖，超長或過深一律 fail-closed。"""
     results: List[str] = []
     ordered_leaves: List[str] = []
     total_leaf_chars = 0
@@ -848,11 +966,15 @@ def _extract_input_strings(
 
         if isinstance(current, str):
             _append_candidate_string(results, current)
-            if total_leaf_chars < MAX_JOINED_STRING_LEN:
-                remaining = MAX_JOINED_STRING_LEN - total_leaf_chars
-                piece = current[:remaining]
-                ordered_leaves.append(piece)
-                total_leaf_chars += len(piece)
+            if current:
+                ordered_leaves.append(current)
+                total_leaf_chars += len(current)
+                # 連同空白分隔符計算合併長度，防止大量短欄位或前綴填充把惡意參數擠出比對窗口
+                joined_len = total_leaf_chars + max(0, len(ordered_leaves) - 1)
+                if joined_len > MAX_JOINED_STRING_LEN:
+                    raise PolicyEvaluationError(
+                        f"tool_input combined leaf length exceeds max inspection length ({MAX_JOINED_STRING_LEN})"
+                    )
         elif isinstance(current, dict):
             # 針對 {"cmd": "rm", "args": ["-rf", "/"]} 等結構合成指令視圖（不受 JSON 鍵順序影響）
             cmd_parts: List[str] = []

@@ -905,5 +905,226 @@ class TestAutoArchiveAndCapturedWireSchemas(unittest.TestCase):
                 self.assertEqual((code, out), expected)
 
 
+class TestCodeRabbitHardeningRegressions(unittest.TestCase):
+    """迴歸驗證 CodeRabbit 審查指出的 ASCII 量詞、相鄰重複、超長截斷繞過、Stop 保留與獨立安裝修補。"""
+
+    def test_unicode_superscript_digit_in_braces_treated_as_literal(self) -> None:
+        ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-brace",
+                "tool_name": "Bash",
+                "tool_input": {"command": "a{²}"},
+            },
+        )
+        dec = ha.evaluate_policy_decision(ev, ha.HookPolicy(denied_input_patterns=(r"a{²}",)))
+        self.assertEqual(dec.action, "deny")
+        self.assertEqual(dec.rule_id, "policy_denied_input_pattern")
+        self.assertFalse(dec.fail_closed)
+
+    def test_adjacent_repeating_quantifiers_and_multi_wildcards_fail_closed_fast(self) -> None:
+        ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-adj",
+                "tool_name": "Bash",
+                "tool_input": {"command": "a" * 200},
+            },
+        )
+        patterns = [
+            r"a*a*a*a*a*b",
+            r"a+a+a+b",
+            r"a*b?a*b?a*c",
+            r"a*(?:b?)a*c",
+            r"(a)+(a)+b",
+            r"(a+)(a+)b",
+            r".*x.*y",
+        ]
+        for pat in patterns:
+            for field in ("denied_input_patterns", "ask_input_patterns"):
+                with self.subTest(pattern=pat, field=field):
+                    t0 = time.perf_counter()
+                    policy = ha.HookPolicy(**{field: (pat,)})
+                    dec = ha.evaluate_policy_decision(ev, policy)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertEqual(dec.action, "deny")
+                    self.assertTrue(dec.fail_closed)
+                    self.assertLess(elapsed_ms, 50.0)
+
+        # 含強制非可空分隔字元的多段策略正則仍須正常放行
+        ok_ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-adj-ok",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git status"},
+            },
+        )
+        dec_ok = ha.evaluate_policy_decision(
+            ok_ev,
+            ha.HookPolicy(denied_input_patterns=(r"git\s+reset\s+--hard", r"git\s+push\s+--force\s+--all")),
+        )
+        self.assertEqual(dec_ok.action, "noop")
+        self.assertFalse(dec_ok.fail_closed)
+
+    def test_oversized_tool_input_candidates_and_leaf_joins_fail_closed(self) -> None:
+        ev_pad = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-pad",
+                "tool_name": "Bash",
+                "tool_input": {"command": (" " * ha.MAX_JOINED_STRING_LEN) + "rm -rf /tmp/x"},
+            },
+        )
+        for policy in (
+            ha.HookPolicy(allowed_tools=("Bash",), denied_input_patterns=(r"rm\s+-rf",)),
+            ha.HookPolicy(allowed_tools=("Bash",), ask_input_patterns=(r"rm\s+-rf",)),
+        ):
+            dec = ha.evaluate_policy_decision(ev_pad, policy)
+            self.assertEqual(dec.action, "deny")
+            self.assertTrue(dec.fail_closed)
+            self.assertEqual(dec.rule_id, "fail_closed_input_inspection")
+
+        # 拆分進多個清單項目，即使個別葉節點未超限，串接空白後仍不得被靜默截斷
+        ev_split = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-split",
+                "tool_name": "Bash",
+                "tool_input": {"argv": ["x" * 6000, "x" * 6000, "x" * 4383, "rm", "-rf", "/"]},
+            },
+        )
+        dec_split = ha.evaluate_policy_decision(
+            ev_split,
+            ha.HookPolicy(allowed_tools=("Bash",), denied_input_patterns=(r"rm\s+-rf",)),
+        )
+        self.assertEqual(dec_split.action, "deny")
+        self.assertTrue(dec_split.fail_closed)
+        self.assertEqual(dec_split.rule_id, "fail_closed_input_inspection")
+
+        # 測試單獨的空白分隔符溢位（每個葉節點 < MAX_JOINED_STRING_LEN，但加上分隔符超過上限）
+        ev_seps = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-seps",
+                "tool_name": "Bash",
+                "tool_input": {"items": ["a" * 32 for _ in range(512)]},
+            },
+        )
+        dec_seps = ha.evaluate_policy_decision(
+            ev_seps,
+            ha.HookPolicy(allowed_tools=("Bash",), denied_input_patterns=(r"rm\s+-rf",)),
+        )
+        self.assertEqual(dec_seps.action, "deny")
+        self.assertTrue(dec_seps.fail_closed)
+        self.assertEqual(dec_seps.rule_id, "fail_closed_input_inspection")
+
+    def test_auto_archive_hook_preserves_stop_on_rejected_or_oversized_payloads(self) -> None:
+        import subprocess
+        import auto_archive_hook as aah
+
+        deep_stop = (
+            b'{"hookEventName":"Stop","deep":'
+            + (b'{"a":' * (ha.MAX_JSON_DEPTH + 4))
+            + b"1"
+            + (b"}" * (ha.MAX_JSON_DEPTH + 4))
+            + b"}"
+        )
+        dup_stop = b'{"hookEventName":"Stop","k":1,"k":2}'
+        oversized_stop = (
+            b'{"pad":"' + (b"a" * (ha.MAX_PAYLOAD_BYTES + 128)) + b'","hookEventName":"Stop"}'
+        )
+        spoofed_nested_stop = b'{"note":{"hookEventName":"Stop"},"k":1,"k":2}'
+        oversized_session_start = (
+            b'{"hookEventName":"SessionStart","pad":"'
+            + (b"a" * (ha.MAX_PAYLOAD_BYTES + 128))
+            + b'"}'
+        )
+
+        self.assertEqual(aah.handle_raw_payload(deep_stop), (0, {"decision": "stop"}))
+        self.assertEqual(aah.handle_raw_payload(dup_stop), (0, {"decision": "stop"}))
+        self.assertEqual(aah.handle_raw_payload(oversized_stop), (0, {"decision": "stop"}))
+        self.assertEqual(aah.handle_raw_payload(spoofed_nested_stop), (0, {}))
+        self.assertEqual(aah.handle_raw_payload(oversized_session_start), (0, {}))
+
+        # 驗證 CLI stdin main() 路徑（> MAX_PAYLOAD_BYTES 且 hookEventName 位於尾端）同樣保留 Stop 回應
+        proc = subprocess.run(
+            [sys.executable, os.path.join(SCRIPT_DIR, "auto_archive_hook.py")],
+            input=oversized_stop,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.decode("utf-8").strip(), '{"decision":"stop"}')
+
+        proc_ss = subprocess.run(
+            [sys.executable, os.path.join(SCRIPT_DIR, "auto_archive_hook.py")],
+            input=oversized_session_start,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(proc_ss.returncode, 0)
+        self.assertEqual(proc_ss.stdout.decode("utf-8").strip(), "{}")
+
+    def test_standalone_install_copies_hook_adapter_and_stop_works(self) -> None:
+        import subprocess
+        import tempfile
+
+        install_sh = os.path.abspath(os.path.join(SCRIPT_DIR, "install.sh"))
+        with tempfile.TemporaryDirectory() as fake_home:
+            env = dict(os.environ, HOME=fake_home)
+            res = subprocess.run(
+                ["sh", install_sh, "--standalone"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            installed_hook = os.path.join(
+                fake_home, ".gemini", "config", "skills", "resume-paused", "scripts", "auto_archive_hook.py"
+            )
+            installed_adapter = os.path.join(
+                fake_home, ".gemini", "config", "skills", "resume-paused", "scripts", "hook_adapter.py"
+            )
+            self.assertTrue(os.path.isfile(installed_adapter))
+            hook_res = subprocess.run(
+                [sys.executable, installed_hook],
+                input=b'{"hookEventName":"Stop","conversationId":"conv-standalone-01"}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(hook_res.returncode, 0)
+            self.assertEqual(hook_res.stdout.decode("utf-8").strip(), '{"decision":"stop"}')
+
+    def test_verify_live_hooks_checks_survive_python_dash_O_and_require_denial_payload(self) -> None:
+        import subprocess
+        import verify_live_hooks as vlh
+
+        # 在 python3 -O 下 _verify_antigravity_auto_archive 仍必須攔截異常輸出
+        code = (
+            "import json, sys; "
+            "sys.path.insert(0, %r); "
+            "import auto_archive_hook, verify_live_hooks as vlh; "
+            "auto_archive_hook.handle_raw_payload = lambda _b: (9, {'wrong': True}); "
+            "print(json.dumps(vlh._verify_antigravity_auto_archive()))"
+        ) % (SCRIPT_DIR,)
+        proc = subprocess.run(
+            [sys.executable, "-O", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertFalse(res["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,7 +182,7 @@ All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-
 | Invalid CLI flags when `--host` is recognized | `deny` (`fail_closed=True`, exit `2`) | Safe halt (Antigravity emits `{"decision":"stop"}`, exit `0`) | Safe `noop` (`{}`, exit `0`) |
 | `stop_hook_active: true` | N/A | Forced `stop` (`rule_id="stop_anti_loop"`) | N/A |
 | Unknown `--host` | CLI rejects immediately with exit `2` (no fabricated stdout JSON) | CLI rejects immediately with exit `2` | CLI rejects immediately with exit `2` |
-| Host hook timeout (`> 5s` on Antigravity) | Adapter performs zero I/O/network/subprocesses and rejects ReDoS patterns statically so runtime stays `< 50ms` | Same (`< 50ms`) | Same (`< 50ms`) |
+| Host hook timeout (`> 5s` on Antigravity) | Adapter performs zero I/O/network/subprocesses and rejects known ReDoS pattern classes statically (note: stdlib `re` lacks a C-level timeout for arbitrary patterns) | Same | Same |
 
 ### 5.2 Capability Degradation Matrix
 
@@ -200,7 +200,7 @@ All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-
 
 ### Security Invariants
 1. **Safe Default Pass-Through (`noop`)**: Unmatched `PreToolUse` events return `{}` by default so native host approval prompts are never silently bypassed.
-2. **Bounded Memory, Depth & Regex Complexity**: Stdin reading stops immediately at `MAX_PAYLOAD_BYTES + 1` (`256 KiB + 1`), parsed JSON nesting depth is capped at `MAX_JSON_DEPTH = 32` deterministically across Python versions, non-finite JSON floats (`1e999`) are rejected, and policy regexes pass a static ReDoS validator (rejecting nested quantifiers, repeated alternations, backreferences, excessive group depth `> 8`, bounds `> 100`, and length `> 512`).
+2. **Bounded Memory, Depth & Regex Complexity**: Stdin reading stops immediately at `MAX_PAYLOAD_BYTES + 1` (`256 KiB + 1`), parsed JSON nesting depth is capped at `MAX_JSON_DEPTH = 32` deterministically across Python versions, non-finite JSON floats (`1e999`) are rejected, oversized `tool_input` strings or joined leaf summaries (`> 16 KiB`) fail closed rather than truncating, and policy regexes pass a static ReDoS validator (rejecting nested quantifiers, repeated alternations, adjacent/nullable-separated repeating quantifiers, multiple repeating `.` wildcards per branch, backreferences, excessive group depth `> 8`, bounds `> 100`, and length `> 512`).
 3. **Duplicate-Key & Split-Argument Immunity**: `json.loads(..., object_pairs_hook=_reject_duplicate_keys)` rejects duplicate keys at every nesting depth; `tool_input` inspection checks individual leaves, joined string lists (`" ".join` / `shlex.join`), `cmd`+`args` field pairings, ordered leaf summaries, and invisible-character-stripped copies.
 4. **Identifier & Bidi Hygiene**: Rejects Unicode `Cc`, `Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp`, variation selectors, and invisible Hangul/Braille fillers before any string normalization.
 5. **ASCII-Safe Wire Output & Zero Side Effects**: Stdout uses `ensure_ascii=True` to avoid `UnicodeEncodeError` fail-open on non-UTF-8 pipes; `scripts/hook_adapter.py` performs zero RPC calls, zero filesystem writes, and zero subprocess invocations.
