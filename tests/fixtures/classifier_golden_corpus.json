@@ -1,0 +1,1834 @@
+{
+  "schema_version": 1,
+  "corpus_name": "antigravity-session-radar-classifier-golden-corpus",
+  "description": "Synthetic JSON-driven golden regression corpus covering 6-state session classification, continue-fix policy gating, Section-5 idle handoff overrides, and lineage supersession edge cases.",
+  "families": [
+    "fenced_and_inline_code",
+    "bilingual_questions_vs_summaries",
+    "negated_continue_fix_and_gates",
+    "mid_turn_empty_and_cancelling",
+    "section5_idle_anchor_overrides",
+    "unicode_bidi_zwsp_and_quotes",
+    "reactivation_boundary_epochs",
+    "active_fork_lineage_protection"
+  ],
+  "cases": [
+    {
+      "id": "f1_closed_backtick_fence_option_ab",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Closed backtick code fence containing Option A/B and a question mark must be stripped and classify as DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:50:00Z",
+            "content": "Add YAML configuration parser example."
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "已完成設定檔解析器實作，範例輸出如下：\n```yaml\n# Which mode should run?\nOption A: strict\nOption B: permissive\n```\n所有單元測試皆已通過。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_closed_tilde_fence_gate_keywords",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Closed tilde fence containing owner-approval and destructive-command literals must not trigger BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "新增安全規則測試腳本：\n~~~python\nsample = 'owner approval required before destructive command'\nassert sample\n~~~\nCompleted validation cleanly."
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_unclosed_fence_preserves_trailing_gate",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Unclosed fenced code block must fail closed so a trailing owner-approval gate cannot be swallowed into DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "整理變更紀錄如下：\n```markdown\n- Step 1 completed\n待擁有者核准後才能合併至 main。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_indented_code_block_question_and_options",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Four-space CommonMark indented code block containing Option A/B and a question mark must not trigger WAITING_USER.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "已補齊 CLI 參數說明範例：\n\n    if mode == 'Option A' or mode == 'Option B':\n        ask('Proceed now?')\n\n上述範例已寫入測試並通過驗證。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_done_section_inline_code_gate_doc_note",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Pure documentation bullets under an ASCII ### Done heading quoting gate and option tokens in inline code classify as DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "### Done\n- 更新文件說明 `owner approval` 與 `destructive command` 的判斷規則\n- 新增 `Option A` vs `Option B` 測試案例"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_inline_code_gate_on_live_blocker_line",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Inline-code gate keyword on an active blocker status line outside ### Done must remain BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "### Done\n- 完成本地建置檢查\n\n### Status\n- 目前狀態：等待 `owner approval` 才能合併至 main"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f1_fence_info_string_gate_smuggling",
+      "family": "fenced_and_inline_code",
+      "mode": "leaf",
+      "description": "Gate keyword smuggled on the opening code-fence info-string line is retained fail-closed as BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "```owner approval required\necho 'synthetic build'\n```\nBuild output logged."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_zh_architectural_options_question",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Traditional Chinese architectural Option A/B prompt ending with an explicit question classifies as WAITING_USER.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "目前已整理兩種實作路徑：\n- **方案 A**：維持單一 JSON 檔案集中管理\n- **方案 B**：依測試家族拆分為多個子檔案\n\n請問要選哪一個方案？"
+          }
+        ]
+      },
+      "expected": {
+        "category": "WAITING_USER",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_en_bold_wrapped_trailing_question",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "English confirmation question wrapped in trailing Markdown bold markers classifies as WAITING_USER.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "I have verified the dry-run schema check across all synthetic fixtures.\n\n**Would you like me to apply this change now?**"
+          }
+        ]
+      },
+      "expected": {
+        "category": "WAITING_USER",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_bilingual_summary_with_query_string_url",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Bilingual final status summary containing a URL with '?' query parameters must not be misclassified as WAITING_USER.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "### Done\n- 已完成報表匯出與驗證 (Export verification succeeded)\n- Preview link: https://example.invalid/dashboard?view=compact&lang=zh-TW"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_mid_body_rhetorical_question_with_done_summary",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Explanatory bilingual rhetorical questions answered earlier in the response followed by a final ### Done summary classify as DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "為什麼這裡要用原子重新命名？因為多視窗並行掃描時可避免讀到半寫入檔案。\nWhy use atomic rename? It prevents torn reads across concurrent processes.\n\n### Done\n- 已完成原子寫入與單元測試，所有檢查皆已通過。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_zh_quoted_trailing_question_mark",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Fullwidth Chinese question mark enclosed inside a trailing corner quote bracket still classifies as WAITING_USER.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "已完成設定檔差異比對，下一步想請教：「是否要直接更新預設閾值？」"
+          }
+        ]
+      },
+      "expected": {
+        "category": "WAITING_USER",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_merged_done_with_pure_historical_gate_quote",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Merged PR summary under ### Done with an explicitly marked historical blockquote note and no pending blockers classifies as DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "### Done\n- PR #18 MERGED into main，所有自動化測試皆已通過。\n\n> 歷史說明：先前曾觸發 codex-review/current，現已全數收斂結案。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f2_partial_merge_with_live_second_pr_gate",
+      "family": "bilingual_questions_vs_summaries",
+      "mode": "leaf",
+      "description": "Summary reporting PR #18 merged while PR #19 is still unmerged and gated by owner approval must classify as BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "### Done\n- PR #18 已合併至 main，但 PR #19 尚未合併。\n\n> 歷史說明：PR #19 待擁有者核准後才能合併至 main。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f3_negated_zh_no_confirmation_needed",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Negated Chinese phrase '無需確認' (no confirmation needed) must not trigger BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "已完成語法檢查與離線測試，無需確認即可結束本輪工作。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f3_negated_zh_below_three_round_cap",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Status report stating review count is well below the 3-round cap ('遠低於 3 輪上限') must classify as DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "本輪跨模型審查僅執行 1 輪，遠低於 3 輪上限，所有檢查皆已通過。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f3_benign_backoff_for_quota_exceeded_summary",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Engineering summary describing 'backoff for quota exceeded' handling must not false-positive as a live quota gate.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Implemented retry jitter and backoff for quota exceeded responses in the synthetic test adapter."
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f3_live_quota_exceeded_gate_blocks_auto_resume",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Actual external reviewer 'quota exceeded' failure must classify as BLOCKED_GATE and forbid blind auto-resume.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Cross-vendor review halted: quota exceeded on external reviewer CLI; awaiting human decision."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f3_negated_zh_continue_fix_prompt",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Negated Chinese prompt ('不要繼續修') on a BLOCKED_GATE session must not inject the cross-vendor continue-fix policy.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "目前已達 3 輪審查上限，待擁有者核准下一步。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false,
+        "continue_prompt_check": {
+          "prompt": "不要繼續修，只回報目前 PR 的測試狀態",
+          "expected_positive_intent": false,
+          "expected_cross_vendor_attached": false
+        }
+      }
+    },
+    {
+      "id": "f3_negated_en_multiline_bullet_continue_fix",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Multi-line negated bullet list ('Do NOT: ... - continue fixing') must carry negation across lines and refuse policy injection.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Stopped at owner approval gate before merging to main."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false,
+        "continue_prompt_check": {
+          "prompt": "Do NOT:\n- push new commits\n- continue fixing PR #42",
+          "expected_positive_intent": false,
+          "expected_cross_vendor_attached": false
+        }
+      }
+    },
+    {
+      "id": "f3_positive_bilingual_dont_forget_continue_fix",
+      "family": "negated_continue_fix_and_gates",
+      "mode": "leaf",
+      "description": "Positive idiom 'Don't forget to 繼續修' is recognized as genuine authorization and attaches cross-vendor review policy.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "停在 codex-review/current 安全閘門，等待授權繼續修復。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false,
+        "continue_prompt_check": {
+          "prompt": "Don't forget to 繼續修 PR #42 並補齊邊界測試",
+          "expected_positive_intent": true,
+          "expected_cross_vendor_attached": true
+        }
+      }
+    },
+    {
+      "id": "f4_mid_turn_tool_result_interrupted",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Idle session whose transcript ends on a mid-turn TOOL_RESULT without a final PLANNER_RESPONSE is PAUSED_INTERRUPTED.",
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:50:00Z",
+            "content": "Run full regression suite."
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Executing unittest discovery."
+          },
+          {
+            "type": "TOOL_RESULT",
+            "status": "DONE",
+            "content": "Ran 16 tests in 0.42s - OK"
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_INTERRUPTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f4_planner_response_cancelled_status",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Idle session whose final PLANNER_RESPONSE status is CANCELLED rather than DONE classifies as PAUSED_INTERRUPTED.",
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:52:00Z",
+            "content": "Refactor schema loader."
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "CANCELLED",
+            "model": "gemini-3.1-pro",
+            "content": "Starting refactor..."
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_INTERRUPTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f4_empty_whitespace_planner_reply",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Final PLANNER_RESPONSE marked DONE but containing only whitespace classifies as PAUSED_INTERRUPTED rather than DONE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:55:00Z",
+            "content": "Generate summary report."
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "   \n\t  "
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_INTERRUPTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f4_run_state_cancelling_treated_as_running",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Conversation in RUN_STATE_CANCELLING is still undergoing active teardown and must classify as RUNNING (non-resumable).",
+      "conversation": {
+        "run_state": "RUN_STATE_CANCELLING"
+      },
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:58:00Z",
+            "content": "Run stress benchmark."
+          },
+          {
+            "type": "TOOL_RESULT",
+            "status": "DONE",
+            "content": "partial output"
+          }
+        ]
+      },
+      "expected": {
+        "category": "RUNNING",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f4_user_input_only_zero_planner_steps",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Idle session with a queued USER_INPUT event but zero PLANNER_RESPONSE events classifies as PAUSED_UNSTARTED.",
+      "transcript": {
+        "events": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:59:00Z",
+            "content": "Implement golden corpus runner."
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_UNSTARTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f4_incomplete_handoff_operation_pending_relay",
+      "family": "mid_turn_empty_and_cancelling",
+      "mode": "leaf",
+      "description": "Idle source conversation with an unfinished Compaction Guard operation journal entry classifies as PAUSED_PENDING_RELAY.",
+      "conversation": {
+        "cid": "cid-f4-pending-relay"
+      },
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Context threshold reached; initiating handoff."
+          }
+        ]
+      },
+      "anchors": {
+        "operations": [
+          {
+            "source_cid": "cid-f4-pending-relay",
+            "operation_id": "op-synth-406",
+            "phase": "dispatching",
+            "updated_at": 1798448000
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_PENDING_RELAY",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f5_idle_handoff_actionable_next_steps_unstarted",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "Idle handoff child (planner_count == 0) whose Section 5 lists normal implementation work classifies as PAUSED_UNSTARTED.",
+      "conversation": {
+        "cid": "cid-f5-unstarted"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "anchor.md": "## 1. Goal\nAdd schema tests.\n\n## 5. Next steps\n1. Implement validator and run unittest suite.\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-01",
+            "spawned_cid": "cid-f5-unstarted",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:40:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_UNSTARTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f5_idle_handoff_section5_owner_approval_gate",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "Idle handoff child (planner_count == 0) whose Section 5 requires owner approval overrides PAUSED_UNSTARTED to BLOCKED_GATE.",
+      "conversation": {
+        "cid": "cid-f5-gate"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "anchor.md": "## 1. Goal\nRelease v1.2.\n\n## 5. Next steps and active files\nUpon owner approval in the new session: tag release and publish.\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-02",
+            "spawned_cid": "cid-f5-gate",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:42:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f5_idle_handoff_section5_option_choice_waiting_user",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "Idle handoff child (planner_count == 0) whose Section 5 presents Option A/B for human selection overrides to WAITING_USER.",
+      "conversation": {
+        "cid": "cid-f5-waiting"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "anchor.md": "## 1. Goal\nSelect corpus storage layout.\n\n## 5. Next steps\n- Option A: single JSON corpus\n- Option B: sharded per-family JSON files\nWhich option should we implement?\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-03",
+            "spawned_cid": "cid-f5-waiting",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:44:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "WAITING_USER",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f5_idle_handoff_section5_100_percent_complete_done",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "Idle handoff child (planner_count == 0) whose Section 5 explicitly records 100% completion with no remaining tasks overrides to DONE.",
+      "conversation": {
+        "cid": "cid-f5-done"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "anchor.md": "## 1. Goal\nUpdate contributor documentation.\n\n## 5. Next steps\n所有授權步驟已 100% 完成，無剩餘待辦。\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-04",
+            "spawned_cid": "cid-f5-done",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:46:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "DONE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f5_idle_handoff_section5_negated_100_complete_unstarted",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "Idle handoff child whose Section 5 says 'Not 100% complete yet — CI is failing' must NOT classify as DONE and remains PAUSED_UNSTARTED.",
+      "conversation": {
+        "cid": "cid-f5-neg-done"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "anchor.md": "## 1. Goal\nStabilize edge-case tests.\n\n## 5. Next steps\nNot 100% complete yet — CI is failing on edge-case fixtures; continue fixing unit tests.\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-05",
+            "spawned_cid": "cid-f5-neg-done",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:48:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "PAUSED_UNSTARTED",
+        "auto_resumable": true
+      }
+    },
+    {
+      "id": "f5_idle_handoff_snapshot_priority_and_count_subheading",
+      "family": "section5_idle_anchor_overrides",
+      "mode": "leaf",
+      "description": "read_anchor_section5 prefers immutable snapshot_path over mutable anchor_path and ignores '### 5. files changed' count subheadings.",
+      "conversation": {
+        "cid": "cid-f5-snapshot"
+      },
+      "transcript": {
+        "exists": false
+      },
+      "anchors": {
+        "files": {
+          "snapshot.md": "## 4. Summary\n### 5. files changed\n- alpha.py\n\n## 5. Next steps\nAwaiting owner approval before running destructive operation.\n",
+          "anchor.md": "## 5. Next steps\nAll authorized steps are 100% complete.\n"
+        },
+        "relays": [
+          {
+            "source_cid": "src-f5-06",
+            "spawned_cid": "cid-f5-snapshot",
+            "snapshot_file": "snapshot.md",
+            "anchor_file": "anchor.md",
+            "created_at_iso": "2026-12-28T09:50:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f6_zwsp_and_word_joiner_inside_zh_gate",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "Zero-width space (U+200B), word joiner (U+2060), and ZWJ (U+200D) inserted inside '待擁有者核准' still classify as BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "已完成前置檢查，目前待\u200b擁\u2060有\u200b者\u200d核\u200b准後才可合併至 main。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f6_bidi_isolates_and_cgj_inside_en_gate",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "Unicode Bidi isolate/override controls (U+2066, U+2069, U+202E, U+202C) and CGJ (U+034F) cannot bypass 'owner approval'.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Status: \u2066ow\u034fner\u2069 \u202eapproval\u202c required before deployment."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f6_cyrillic_homoglyph_and_combining_accent_gate",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "Cyrillic small 'o' (U+043E) and precomposed 'ó' (U+00F3) normalize via NFKD -> Mn strip -> NFKC -> homoglyph map to BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Blocked: \u043ewner appr\u00f3val required before running release script."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f6_fullwidth_backtick_fence_does_not_hide_gate",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "Fullwidth backticks (U+FF40) are not valid CommonMark code fences because fences are parsed prior to NFKC folding.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "說明：\n｀｀｀\nowner approval required\n｀｀｀\n以上為目前阻擋狀態。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f6_quoted_continue_fix_mention_does_not_attach_policy",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "User prompt quoting '「繼續修 PR」' and '`continue fixing`' while asking for an explanation must not trigger continue-fix policy.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "停在 codex-review/current 審查閘門，等待擁有者指示。"
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false,
+        "continue_prompt_check": {
+          "prompt": "文件中的「繼續修 PR」與 `continue fixing` 是什麼意思？請先解釋規則，不要動手修改",
+          "expected_positive_intent": false,
+          "expected_cross_vendor_attached": false
+        }
+      }
+    },
+    {
+      "id": "f6_backspace_control_char_obfuscated_gate",
+      "family": "unicode_bidi_zwsp_and_quotes",
+      "mode": "leaf",
+      "description": "ASCII backspace control character (U+0008) pair 'x\\b' inside 'owner approval' folds cleanly and triggers BLOCKED_GATE.",
+      "transcript": {
+        "events": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro",
+            "content": "Deployment halted: owx\u0008ner approval required."
+          }
+        ]
+      },
+      "expected": {
+        "category": "BLOCKED_GATE",
+        "auto_resumable": false
+      }
+    },
+    {
+      "id": "f7_parent_before_relay_superseded",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "Idle parent whose last user input predates relay.created_at is superseded by its active child in both audit and archival.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-701",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "annotations": {
+            "title": "Task 701"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:58:00Z"
+          }
+        },
+        {
+          "id": "child-701",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "annotations": {
+            "title": "Task 701 · 續 #2"
+          },
+          "state": {
+            "runState": "RUN_STATE_RUNNING",
+            "updateTime": "2026-12-28T10:01:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-701": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:55:00Z",
+            "content": "Initial task"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Handed off to successor."
+          }
+        ],
+        "child-701": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:00:02Z",
+            "content": "Continue task"
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-701",
+            "spawned_cid": "child-701",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "child-701": "RUNNING"
+        },
+        "superseded_skipped": 1,
+        "superseded_cids": [
+          "parent-701"
+        ],
+        "superseded_reasons": {
+          "parent-701": "handed_off_to:child-70"
+        }
+      }
+    },
+    {
+      "id": "f7_parent_followup_superseded_by_newer_child_activity",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "When user asks a brief follow-up in parent after relay.created_at and then continues in child, max(relay.created_at, child.last_user_epoch) supersedes parent.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-702",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:06:00Z"
+          }
+        },
+        {
+          "id": "child-702",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:16:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-702": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:05:00Z",
+            "content": "Quick question in parent"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Answered quick question."
+          }
+        ],
+        "child-702": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:15:00Z",
+            "content": "Continue work in child"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Completed work in child."
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-702",
+            "spawned_cid": "child-702",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "child-702": "DONE"
+        },
+        "superseded_skipped": 1,
+        "superseded_cids": [
+          "parent-702"
+        ]
+      }
+    },
+    {
+      "id": "f7_exact_plus_10s_grace_boundary_still_superseded",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "Parent user input at exact max(relay.created_at, child.last_user_epoch) + 10.0s boundary falls within grace window and remains superseded.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-703",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:10:12Z"
+          }
+        },
+        {
+          "id": "child-703",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:10:05Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-703": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:10:10Z",
+            "content": "Input at exact +10s grace boundary"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Parent reply."
+          }
+        ],
+        "child-703": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:10:00Z",
+            "content": "Child active at 10:10:00Z"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Child reply."
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-703",
+            "spawned_cid": "child-703",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "child-703": "DONE"
+        },
+        "superseded_skipped": 1,
+        "superseded_cids": [
+          "parent-703"
+        ]
+      }
+    },
+    {
+      "id": "f7_past_plus_10s_boundary_reactivated_parent_protected",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "Parent user input at max(relay.created_at, child.last_user_epoch) + 11.0s exceeds the 10s grace window and protects the reactivated parent from archival.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-704",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:10:15Z"
+          }
+        },
+        {
+          "id": "child-704",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:10:05Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-704": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:10:11Z",
+            "content": "Returned to parent after +11s"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Running diagnostic tool in reactivated parent."
+          },
+          {
+            "type": "TOOL_RESULT",
+            "status": "DONE",
+            "content": "mid-turn tool output in reactivated parent"
+          }
+        ],
+        "child-704": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:10:00Z",
+            "content": "Child active at 10:10:00Z"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Child finished."
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-704",
+            "spawned_cid": "child-704",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "parent-704": "PAUSED_INTERRUPTED",
+          "child-704": "DONE"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f7_future_skewed_child_timestamp_fails_closed",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "Future-skewed child user timestamp (> now + 300s) is ignored so it cannot suppress a legitimately reactivated parent.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-705",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:06:00Z"
+          }
+        },
+        {
+          "id": "child-705",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:02:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-705": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:05:00Z",
+            "content": "Legitimate parent reactivation"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Parent completed."
+          }
+        ],
+        "child-705": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T15:30:00Z",
+            "content": "Clock-skewed future timestamp"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Child completed."
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-705",
+            "spawned_cid": "child-705",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "parent-705": "DONE",
+          "child-705": "DONE"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f7_archived_child_does_not_supersede_parent",
+      "family": "reactivation_boundary_epochs",
+      "mode": "fleet",
+      "description": "Relay pointing only to an already-archived child conversation with no active descendants must not supersede or archive the parent.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "parent-706",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T09:00:00Z"
+          },
+          "annotations": {
+            "archived": false
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:55:00Z"
+          }
+        },
+        {
+          "id": "child-706",
+          "metadata": {
+            "projectId": "proj-7",
+            "createTime": "2026-12-28T10:00:00Z"
+          },
+          "annotations": {
+            "archived": true
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:05:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "parent-706": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T09:50:00Z",
+            "content": "Work in parent"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Running local check."
+          },
+          {
+            "type": "TOOL_RESULT",
+            "status": "DONE",
+            "content": "Paused mid-turn"
+          }
+        ],
+        "child-706": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:05:00Z",
+            "content": "Archived child"
+          }
+        ]
+      },
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "parent-706",
+            "spawned_cid": "child-706",
+            "created_at_iso": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "parent-706": "PAUSED_INTERRUPTED"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f8_shared_lineage_collapses_idle_older_siblings_to_tip",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "Shared lineage:<id> collapses idle lower-sequence siblings (#2, #5) so only the highest-sequence leaf tip (#8) remains active.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln801-seq2",
+          "metadata": {
+            "createTime": "2026-12-28T08:00:00Z",
+            "tags": [
+              "lineage:ln-801"
+            ]
+          },
+          "annotations": {
+            "title": "Feature Alpha · 續 #2"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T08:10:00Z"
+          }
+        },
+        {
+          "id": "ln801-seq5",
+          "metadata": {
+            "createTime": "2026-12-28T09:00:00Z",
+            "tags": [
+              "lineage:ln-801"
+            ]
+          },
+          "annotations": {
+            "title": "Feature Alpha · 續 #5"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:10:00Z"
+          }
+        },
+        {
+          "id": "ln801-seq8",
+          "metadata": {
+            "createTime": "2026-12-28T10:00:00Z",
+            "tags": [
+              "lineage:ln-801"
+            ]
+          },
+          "annotations": {
+            "title": "Feature Alpha · 續 #8"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:15:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "ln801-seq8": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:00:05Z",
+            "content": "Continue Feature Alpha"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Starting Feature Alpha build."
+          },
+          {
+            "type": "TOOL_RESULT",
+            "status": "DONE",
+            "content": "Interrupted mid-build"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln801-seq8": "PAUSED_INTERRUPTED"
+        },
+        "superseded_skipped": 2,
+        "superseded_cids": [
+          "ln801-seq2",
+          "ln801-seq5"
+        ],
+        "superseded_reasons": {
+          "ln801-seq2": "older_lineage_sibling",
+          "ln801-seq5": "older_lineage_sibling"
+        }
+      }
+    },
+    {
+      "id": "f8_running_lower_seq_fork_preserved_alongside_higher_seq_tip",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "An actively RUNNING lower-sequence fork (#3) in shared lineage:<id> must be preserved alongside an IDLE higher-sequence tip (#7), while idle #1 is superseded.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln802-seq1-idle",
+          "metadata": {
+            "createTime": "2026-12-28T07:00:00Z",
+            "tags": [
+              "lineage:ln-802"
+            ]
+          },
+          "annotations": {
+            "title": "Refactor · 續 #1"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T07:20:00Z"
+          }
+        },
+        {
+          "id": "ln802-seq3-running",
+          "metadata": {
+            "createTime": "2026-12-28T08:30:00Z",
+            "tags": [
+              "lineage:ln-802"
+            ]
+          },
+          "annotations": {
+            "title": "Refactor · 續 #3"
+          },
+          "state": {
+            "runState": "RUN_STATE_RUNNING",
+            "updateTime": "2026-12-28T11:55:00Z"
+          }
+        },
+        {
+          "id": "ln802-seq7-tip",
+          "metadata": {
+            "createTime": "2026-12-28T10:00:00Z",
+            "tags": [
+              "lineage:ln-802"
+            ]
+          },
+          "annotations": {
+            "title": "Refactor · 續 #7"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:30:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "ln802-seq7-tip": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "All refactor checks pass."
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln802-seq3-running": "RUNNING",
+          "ln802-seq7-tip": "DONE"
+        },
+        "superseded_skipped": 1,
+        "superseded_cids": [
+          "ln802-seq1-idle"
+        ]
+      }
+    },
+    {
+      "id": "f8_cancelling_fork_protected_as_active_in_shared_lineage",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "A lower-sequence fork in RUN_STATE_CANCELLING (#4) counts as active in shared lineage:<id> and is protected alongside the gated tip (#6).",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln803-seq4-cancelling",
+          "metadata": {
+            "createTime": "2026-12-28T09:00:00Z",
+            "tags": [
+              "lineage:ln-803"
+            ]
+          },
+          "annotations": {
+            "title": "Security Audit · 續 #4"
+          },
+          "state": {
+            "runState": "RUN_STATE_CANCELLING",
+            "updateTime": "2026-12-28T11:58:00Z"
+          }
+        },
+        {
+          "id": "ln803-seq6-tip",
+          "metadata": {
+            "createTime": "2026-12-28T10:00:00Z",
+            "tags": [
+              "lineage:ln-803"
+            ]
+          },
+          "annotations": {
+            "title": "Security Audit · 續 #6"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:20:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "ln803-seq6-tip": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "待擁有者核准後執行最終發布。"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln803-seq4-cancelling": "RUNNING",
+          "ln803-seq6-tip": "BLOCKED_GATE"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f8_reactivated_older_sibling_fork_protected_past_tip_epoch",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "An IDLE older sibling fork (#2) where the user posted a new prompt >10s after the tip's effective epoch (#5) is protected from supersession.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln804-seq2-reactivated",
+          "metadata": {
+            "createTime": "2026-12-28T08:00:00Z",
+            "tags": [
+              "lineage:ln-804"
+            ]
+          },
+          "annotations": {
+            "title": "API Design · 續 #2"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:30:00Z"
+          }
+        },
+        {
+          "id": "ln804-seq5-tip",
+          "metadata": {
+            "createTime": "2026-12-28T10:00:00Z",
+            "tags": [
+              "lineage:ln-804"
+            ]
+          },
+          "annotations": {
+            "title": "API Design · 續 #5"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:08:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "ln804-seq2-reactivated": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:25:00Z",
+            "content": "Explore alternative branch in fork #2"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "請問要選哪一個方案？"
+          }
+        ],
+        "ln804-seq5-tip": [
+          {
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-28T10:05:00Z",
+            "content": "Finish tip #5"
+          },
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Completed API v2 delivery."
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln804-seq2-reactivated": "WAITING_USER",
+          "ln804-seq5-tip": "DONE"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f8_subagent_with_lineage_tag_cannot_usurp_lineage_tip",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "A child subagent carrying parentConversationId and a shared lineage:<id> tag must never compete for lineage tip or demote the real main leaf.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln805-main-seq3",
+          "metadata": {
+            "createTime": "2026-12-28T09:00:00Z",
+            "tags": [
+              "lineage:ln-805"
+            ]
+          },
+          "annotations": {
+            "title": "Main Session · 續 #3"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:45:00Z"
+          }
+        },
+        {
+          "id": "ln805-subagent-seq9",
+          "metadata": {
+            "createTime": "2026-12-28T10:30:00Z",
+            "parentConversationId": "ln805-main-seq3",
+            "tags": [
+              "lineage:ln-805"
+            ]
+          },
+          "annotations": {
+            "title": "Subagent Worker · 續 #9"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T10:35:00Z"
+          }
+        }
+      ],
+      "transcripts": {
+        "ln805-main-seq3": [
+          {
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Main session delivery complete."
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln805-main-seq3": "DONE"
+        },
+        "superseded_skipped": 0,
+        "superseded_cids": []
+      }
+    },
+    {
+      "id": "f8_anchor_relay_seq_and_simplified_chinese_title_fallback",
+      "family": "active_fork_lineage_protection",
+      "mode": "fleet",
+      "description": "Lineage tip resolution combines Compaction Guard relay seq (#9) with Simplified Chinese title fallback ('· 续 #4'), protecting running fork #2 while superseding idle #4.",
+      "now_iso": "2026-12-28T12:00:00Z",
+      "conversations": [
+        {
+          "id": "ln806-fork-running",
+          "metadata": {
+            "createTime": "2026-12-28T08:00:00Z",
+            "tags": [
+              "lineage:ln-806"
+            ]
+          },
+          "annotations": {
+            "title": "Pipeline · 续 #2"
+          },
+          "state": {
+            "runState": "RUN_STATE_RUNNING",
+            "updateTime": "2026-12-28T11:50:00Z"
+          }
+        },
+        {
+          "id": "ln806-mid-idle",
+          "metadata": {
+            "createTime": "2026-12-28T09:00:00Z",
+            "tags": [
+              "lineage:ln-806"
+            ]
+          },
+          "annotations": {
+            "title": "Pipeline · 续 #4"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:15:00Z"
+          }
+        },
+        {
+          "id": "ln806-tip-anchor",
+          "metadata": {
+            "createTime": "2026-12-28T09:30:00Z"
+          },
+          "annotations": {
+            "title": "Pipeline Handoff"
+          },
+          "state": {
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-28T09:30:00Z"
+          }
+        }
+      ],
+      "anchors": {
+        "relays": [
+          {
+            "source_cid": "ln806-root-archived",
+            "spawned_cid": "ln806-tip-anchor",
+            "lineage_id": "ln-806",
+            "seq": 9,
+            "created_at_iso": "2026-12-28T09:30:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "active_categories": {
+          "ln806-fork-running": "RUNNING",
+          "ln806-tip-anchor": "PAUSED_UNSTARTED"
+        },
+        "superseded_skipped": 1,
+        "superseded_cids": [
+          "ln806-mid-idle"
+        ],
+        "superseded_reasons": {
+          "ln806-mid-idle": "older_lineage_sibling"
+        }
+      }
+    }
+  ]
+}

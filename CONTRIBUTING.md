@@ -18,7 +18,7 @@ Thank you for helping keep multi-window agent sessions reliable and deterministi
 - **Zero external dependencies**: Production code (`scripts/resume_paused.py`, `scripts/auto_archive_hook.py`, `scripts/demo.py`) and tests must use the Python 3.9+ standard library only.
 - **SSRF-hardened loopback RPC**: Any call to `ConversationService` must pass `validate_loopback_url()` (`127.0.0.1` / `::1` only) and block HTTP redirects via `_NoRedirectHandler`. Never print or leak `ANTIGRAVITY_CSRF_TOKEN`.
 - **`O(1)` `< 1 ms` hook contract**: `scripts/auto_archive_hook.py` must return strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) without blocking conversation teardown.
-- **Synthetic test data only**: Never commit personal home paths, real workspace names, real conversation IDs, or real `.jsonl` transcripts. Use `tempfile.TemporaryDirectory()`, `example`, and synthetic fixtures.
+- **Synthetic test data only**: Never commit personal home paths, real workspace names, real conversation IDs, or real `.jsonl` transcripts. Use `tempfile.TemporaryDirectory()`, `example`, and synthetic fixtures (see [docs/CLASSIFIER_GOLDEN_CORPUS.md](docs/CLASSIFIER_GOLDEN_CORPUS.md) when adding classifier or lineage regression cases).
 - **Why-not-what comments**: Explain non-obvious design decisions, invariants, and edge-case traps with concise Traditional Chinese comments.
 
 ## AI-Assisted Contributions
