@@ -84,6 +84,7 @@ The scanner automatically:
   Single Source of Truth for PR delivery gates, cross-vendor re-review, and
   quota-fallback rules.
 - **Preview payloads without creating conversations**: add `--dry-run`.
+- **Retry budget & `STALLED_LOOP` circuit breaker**: `--resume` automatically skips paused leaves that have reached `--max-retries <int>` (default `3`; `0` disables; `< 0` or non-finite values fail with exit code `2` `INVALID_ARGS`) consecutive unprogressed auto-resumes (`PAUSED_*` ancestors with zero new human `USER_EXPLICIT` messages) with `skipped_reason="RETRY_BUDGET_EXCEEDED"`, and surfaces `retry_depth` / `STALLED_LOOP` in `--scan` and `--json`. After fixing the underlying environment or permission issue, override explicitly for a specific session via `--cid <id-prefix> --allow-stalled-loop` (optionally with `--prompt "..."`).
 - **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash

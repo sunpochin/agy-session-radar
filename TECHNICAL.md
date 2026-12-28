@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_circuit_breaker.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -89,6 +89,13 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
 
+### 2.9 Resume Retry Budget & `STALLED_LOOP` Circuit Breaker (`radar_circuit_breaker.py`)
+
+When an underlying environment failure (revoked token, missing binary, broken sandbox permission) causes a session to crash repeatedly mid-turn (`PAUSED_INTERRUPTED`), remain unstarted (`PAUSED_UNSTARTED`), or stall mid-handoff (`PAUSED_PENDING_RELAY`), repeated bulk `--resume` runs would otherwise spawn an unbounded relay chain that burns tokens without making progress:
+- **Tri-Source Ancestor Lineage Walk (`LineageIndex`)**: Unifies Compaction Guard `.relays/*.json`, `.bindings/*.json` (both explicit `spawned_cid` payloads and implicit `binding-cid-<sha256[:24]>.json` filename keys), and native `resumed-from:<cid>` tags across active, archived (`archived=true`), and `ListConversations`-evicted on-disk ancestors. Enforces cycle and self-edge termination (`MAX_LINEAGE_WALK_HOPS = 256`), rejects malformed or future-skewed timestamps, and merges duplicate conversation entries deterministically so results remain invariant under shuffled input order.
+- **Zero-New-`USER_EXPLICIT` Streak & Auto-Seed Disambiguation**: For each `PAUSED_*` leaf, `compute_retry_depth()` walks backward and counts consecutive ancestor edges where the child had zero new human `USER_EXPLICIT` messages and the parent also ended in `PAUSED_UNSTARTED` / `PAUSED_INTERRUPTED` / `PAUSED_PENDING_RELAY`. Unmodified system continuation seed prompts (`DEFAULT_CONTINUE_PROMPT`, Handoff Summary wrappers, and `automatic=true` relay prompts) are distinguished from genuine human `--prompt` overrides or follow-up turns so real stuck loops accumulate `retry_depth` while any human intervention or completed ancestor (`DONE` / `WAITING_USER` / `BLOCKED_GATE`) immediately terminates the count.
+- **Pre-Collision Filtering, Strict CLI Validation & Single-Target Override**: `--max-retries <int>` (default `3`; `0` disables; `< 0`, `bool`, or non-finite values fail closed before RPC with exit code `2` `INVALID_ARGS`) trips `STALLED_LOOP` once `retry_depth >= max_retries`, surfacing `retry_depth`, `stalled_loop`, and `STALLED_LOOP` badges in `--scan` and `--json`. During `--resume` (and again inside the dual-lock TOCTOU revalidation section), `filter_stalled_loops()` executes *before* `detect_worktree_collisions()` so targets held back with `skipped_reason="RETRY_BUDGET_EXCEEDED"` never falsely block healthy sibling sessions in the same worktree via `CONFLICT_SHARED_WORKTREE`. Overriding a tripped loop requires pairing explicit `--cid <prefix>` with `--allow-stalled-loop`, keeping bulk `--resume` protected.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -105,6 +112,8 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
    - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
 7. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
    - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.
+8. **Tripping the Retry Circuit Breaker on Raw Lineage Generation (`seq`)**:
+   - *Rejected*: Healthy long-running tasks routinely span 6–15 Compaction Guard context-watermark handoffs where each ancestor finishes cleanly (`PLANNER_RESPONSE:DONE`). Counting only consecutive `PAUSED_*` generations with zero new human `USER_EXPLICIT` messages stops broken-environment loops without penalizing productive multi-generation chains.
 
 ## 4. Synthetic 3-Piece Harness Benchmark
 

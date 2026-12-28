@@ -16,7 +16,7 @@ elif [ "$MODE" = "--standalone" ]; then
   DEST="${HOME}/.gemini/config/skills/resume-paused"
   mkdir -p "$DEST/scripts"
   cp "$REPO_ROOT/skills/resume-paused/SKILL.md" "$DEST/SKILL.md"
-  cp "$REPO_ROOT/scripts/resume_paused.py" "$REPO_ROOT/scripts/auto_archive_hook.py" "$REPO_ROOT/scripts/radar_guardrails.py" "$REPO_ROOT/scripts/radar_enrich.py" "$DEST/scripts/"
+  cp "$REPO_ROOT/scripts/resume_paused.py" "$REPO_ROOT/scripts/auto_archive_hook.py" "$REPO_ROOT/scripts/radar_guardrails.py" "$REPO_ROOT/scripts/radar_enrich.py" "$REPO_ROOT/scripts/radar_circuit_breaker.py" "$DEST/scripts/"
   chmod +x "$DEST/scripts/"*.py
   echo "Installed standalone resume-paused skill to: $DEST"
   echo "Register Stop & SessionStart hooks in ~/.gemini/config/hooks.json pointing to $DEST/scripts/auto_archive_hook.py"
