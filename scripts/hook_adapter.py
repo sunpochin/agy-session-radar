@@ -568,64 +568,339 @@ def _parse_brace_quantifier(pattern: str, start: int) -> Optional[Tuple[int, int
     return (end_idx, min_rep, max_rep)
 
 
+# 將 Unicode 字元空間劃分為 128 個精確 ASCII 位元與 4 個互斥非 ASCII 類別位元，
+# 以單一整數 bitmask 進行 O(1) 交集檢查，確保重複量詞之間的強制分隔字元與前序重複集合完全互斥。
+_BUCKET_NON_ASCII_DIGIT = 1 << 128
+_BUCKET_NON_ASCII_WORD = 1 << 129
+_BUCKET_NON_ASCII_SPACE = 1 << 130
+_BUCKET_NON_ASCII_OTHER = 1 << 131
+_ASCII_BUCKET_MASK = (1 << 128) - 1
+_NON_ASCII_BUCKET_MASK = (
+    _BUCKET_NON_ASCII_DIGIT
+    | _BUCKET_NON_ASCII_WORD
+    | _BUCKET_NON_ASCII_SPACE
+    | _BUCKET_NON_ASCII_OTHER
+)
+_ALL_CHAR_BUCKETS = _ASCII_BUCKET_MASK | _NON_ASCII_BUCKET_MASK
+
+_RE_UNI_DIGIT = re.compile(r"\d")
+_RE_UNI_WORD = re.compile(r"\w")
+_RE_UNI_SPACE = re.compile(r"\s")
+
+_ASCII_DIGIT_MASK = sum(1 << cp for cp in range(ord("0"), ord("9") + 1))
+_ASCII_UPPER_MASK = sum(1 << cp for cp in range(ord("A"), ord("Z") + 1))
+_ASCII_LOWER_MASK = sum(1 << cp for cp in range(ord("a"), ord("z") + 1))
+_ASCII_WORD_MASK = _ASCII_DIGIT_MASK | _ASCII_UPPER_MASK | _ASCII_LOWER_MASK | (1 << ord("_"))
+_ASCII_SPACE_MASK = sum(1 << cp for cp in (9, 10, 11, 12, 13, 32))
+# Python Unicode 模式下的 \s 額外涵蓋 ASCII 檔案/群組/紀錄/單元分隔符 (0x1C..0x1F)
+_UNICODE_ASCII_SPACE_MASK = _ASCII_SPACE_MASK | sum(1 << cp for cp in (28, 29, 30, 31))
+
+_UNICODE_DIGIT_MASK = _ASCII_DIGIT_MASK | _BUCKET_NON_ASCII_DIGIT
+_UNICODE_WORD_MASK = _ASCII_WORD_MASK | _BUCKET_NON_ASCII_DIGIT | _BUCKET_NON_ASCII_WORD
+_UNICODE_SPACE_MASK = _UNICODE_ASCII_SPACE_MASK | _BUCKET_NON_ASCII_SPACE
+# Unicode 大小寫摺疊中 'k'/'K' 與 's'/'S' 會匹配非 ASCII 的 '\u212a' 與 '\u017f'
+_UNICODE_CASEFOLD_BRIDGE_MASK = (
+    (1 << ord("k")) | (1 << ord("K")) | (1 << ord("s")) | (1 << ord("S"))
+)
+
+_SIMPLE_CONTROL_ESCAPES: Dict[str, int] = {
+    "a": 0x07,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+}
+
+
+def _codepoint_bucket(cp: int) -> int:
+    """將單一 Unicode codepoint 對應至 132-bit 互斥字元桶。"""
+    if 0 <= cp < 128:
+        return 1 << cp
+    ch = chr(cp)
+    if _RE_UNI_DIGIT.match(ch):
+        return _BUCKET_NON_ASCII_DIGIT
+    if _RE_UNI_WORD.match(ch):
+        return _BUCKET_NON_ASCII_WORD
+    if _RE_UNI_SPACE.match(ch):
+        return _BUCKET_NON_ASCII_SPACE
+    return _BUCKET_NON_ASCII_OTHER
+
+
+def _fold_case_mask(mask: int, ascii_only: bool) -> int:
+    """在 (?i) 模式下展開大小寫等價字元集合（含 Unicode K/S 跨 ASCII 摺疊保守超集）。"""
+    upper = (mask >> ord("A")) & ((1 << 26) - 1)
+    lower = (mask >> ord("a")) & ((1 << 26) - 1)
+    letters = upper | lower
+    folded = mask | (letters << ord("A")) | (letters << ord("a"))
+    if not ascii_only and (folded & (_UNICODE_CASEFOLD_BRIDGE_MASK | _BUCKET_NON_ASCII_WORD)):
+        folded |= _BUCKET_NON_ASCII_WORD
+    return folded
+
+
+def _range_buckets(lo_cp: int, hi_cp: int) -> Tuple[int, int]:
+    """計算字元區間 [lo-hi] 的正向超集遮罩與可安全取補集的精確遮罩。"""
+    if hi_cp < lo_cp or lo_cp < 0 or hi_cp > 0x10FFFF:
+        raise PolicyEvaluationError("Invalid character range in regex pattern")
+    pos_mask = 0
+    exact_mask = 0
+    if lo_cp < 128:
+        ascii_hi = min(hi_cp, 127)
+        ascii_bits = ((1 << (ascii_hi - lo_cp + 1)) - 1) << lo_cp
+        pos_mask |= ascii_bits
+        exact_mask |= ascii_bits
+    if hi_cp >= 128:
+        non_ascii_lo = max(lo_cp, 128)
+        if non_ascii_lo == 128 and hi_cp >= 0x10FFFF:
+            pos_mask |= _NON_ASCII_BUCKET_MASK
+            exact_mask |= _NON_ASCII_BUCKET_MASK
+        elif hi_cp - non_ascii_lo <= 256:
+            for cp in range(non_ascii_lo, hi_cp + 1):
+                pos_mask |= _codepoint_bucket(cp)
+        else:
+            pos_mask |= _NON_ASCII_BUCKET_MASK
+    return pos_mask, exact_mask
+
+
+def _parse_escape_atom(
+    pattern: str,
+    idx: int,
+    *,
+    in_char_class: bool,
+    ascii_only: bool,
+) -> Tuple[int, int, int, Optional[int], bool]:
+    """解析反斜線跳脫序列，回傳 (next_idx, pos_mask, exact_mask, single_cp, is_zero_width)。"""
+    n = len(pattern)
+    if idx + 1 >= n:
+        raise PolicyEvaluationError("Trailing backslash in regex pattern")
+    nxt = pattern[idx + 1]
+
+    if not in_char_class:
+        if nxt in ("b", "B", "A", "Z"):
+            return idx + 2, 0, 0, None, True
+        # 反向參照（\1..\9）會讓正則匹配退化為 NP-complete，一律拒絕
+        if "1" <= nxt <= "9":
+            raise PolicyEvaluationError("Regex backreferences are disallowed for ReDoS safety")
+
+    if nxt in ("d", "D", "w", "W", "s", "S"):
+        if nxt in ("d", "D"):
+            base = _ASCII_DIGIT_MASK if ascii_only else _UNICODE_DIGIT_MASK
+            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "D" else base
+        elif nxt in ("w", "W"):
+            base = _ASCII_WORD_MASK if ascii_only else _UNICODE_WORD_MASK
+            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "W" else base
+        else:
+            base = _ASCII_SPACE_MASK if ascii_only else _UNICODE_SPACE_MASK
+            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "S" else base
+        return idx + 2, m, m, None, False
+
+    if in_char_class and nxt == "b":
+        cp = 0x08
+        b = 1 << cp
+        return idx + 2, b, b, cp, False
+
+    if nxt in _SIMPLE_CONTROL_ESCAPES:
+        cp = _SIMPLE_CONTROL_ESCAPES[nxt]
+        b = 1 << cp
+        return idx + 2, b, b, cp, False
+
+    if nxt in ("x", "u", "U"):
+        width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+        end_idx = idx + 2 + width
+        hex_part = pattern[idx + 2 : end_idx]
+        if len(hex_part) != width or any(c not in "0123456789abcdefABCDEF" for c in hex_part):
+            raise PolicyEvaluationError(f"Invalid \\{nxt} escape in regex pattern")
+        cp = int(hex_part, 16)
+        if cp > 0x10FFFF:
+            raise PolicyEvaluationError("Unicode escape out of range in regex pattern")
+        b = _codepoint_bucket(cp)
+        return end_idx, b, (b if cp < 128 else 0), cp, False
+
+    if nxt == "N":
+        if idx + 2 >= n or pattern[idx + 2] != "{":
+            raise PolicyEvaluationError("Invalid \\N escape in regex pattern")
+        close_brace = pattern.find("}", idx + 3)
+        if close_brace == -1:
+            raise PolicyEvaluationError("Unterminated \\N escape in regex pattern")
+        char_name = pattern[idx + 3 : close_brace]
+        try:
+            ch = unicodedata.lookup(char_name)
+        except KeyError as exc:
+            raise PolicyEvaluationError(f"Unknown Unicode character name: {char_name}") from exc
+        cp = ord(ch)
+        b = _codepoint_bucket(cp)
+        return close_brace + 1, b, (b if cp < 128 else 0), cp, False
+
+    if "0" <= nxt <= "7":
+        end_idx = idx + 2
+        while end_idx < min(n, idx + 4) and ("0" <= pattern[end_idx] <= "7"):
+            end_idx += 1
+        cp = int(pattern[idx + 1 : end_idx], 8) & 0x1FF
+        b = _codepoint_bucket(cp)
+        return end_idx, b, (b if cp < 128 else 0), cp, False
+
+    cp = ord(nxt)
+    b = _codepoint_bucket(cp)
+    return idx + 2, b, (b if cp < 128 else 0), cp, False
+
+
+def _parse_char_class(
+    pattern: str,
+    start: int,
+    *,
+    ignorecase: bool,
+    ascii_only: bool,
+) -> Tuple[int, int]:
+    """解析 [...] 或 [^...] 字元類，回傳 (next_idx, Sound 字元桶遮罩)。"""
+    n = len(pattern)
+    i = start + 1
+    negated = False
+    if i < n and pattern[i] == "^":
+        negated = True
+        i += 1
+
+    pos_mask = 0
+    exact_mask = 0
+    has_pending_single = False
+    pending_cp = 0
+
+    def _commit_single(cp: int) -> None:
+        nonlocal pos_mask, exact_mask
+        b = _codepoint_bucket(cp)
+        pos_mask |= b
+        if cp < 128:
+            exact_mask |= b
+
+    # 字元類開頭緊鄰 [ 或 [^ 的 ] 為字面字元，非結束符號
+    if i < n and pattern[i] == "]":
+        has_pending_single = True
+        pending_cp = ord("]")
+        i += 1
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "]":
+            if has_pending_single:
+                _commit_single(pending_cp)
+            if not negated:
+                final_mask = _fold_case_mask(pos_mask, ascii_only) if ignorecase else pos_mask
+            else:
+                # 取補集時僅排除能保證 100% 覆蓋整個桶的 exact_mask，確保非 ASCII 負向字元類永不低估重疊
+                if ignorecase:
+                    folded_ascii_excl = _fold_case_mask(
+                        exact_mask & _ASCII_BUCKET_MASK, ascii_only=True
+                    ) & _ASCII_BUCKET_MASK
+                    excl = folded_ascii_excl | (exact_mask & _NON_ASCII_BUCKET_MASK)
+                else:
+                    excl = exact_mask
+                final_mask = _ALL_CHAR_BUCKETS ^ excl
+            return i + 1, final_mask
+
+        if ch == "-" and has_pending_single and i + 1 < n and pattern[i + 1] != "]":
+            i += 1
+            if pattern[i] == "\\":
+                next_i, _, _, hi_cp, _ = _parse_escape_atom(
+                    pattern, i, in_char_class=True, ascii_only=ascii_only
+                )
+                if hi_cp is None:
+                    raise PolicyEvaluationError("Invalid character range in regex pattern")
+                i = next_i
+            else:
+                hi_cp = ord(pattern[i])
+                i += 1
+            r_pos, r_exact = _range_buckets(pending_cp, hi_cp)
+            pos_mask |= r_pos
+            exact_mask |= r_exact
+            has_pending_single = False
+            continue
+
+        if has_pending_single:
+            _commit_single(pending_cp)
+            has_pending_single = False
+
+        if ch == "\\":
+            next_i, e_pos, e_exact, single_cp, _ = _parse_escape_atom(
+                pattern, i, in_char_class=True, ascii_only=ascii_only
+            )
+            i = next_i
+            if single_cp is not None:
+                has_pending_single = True
+                pending_cp = single_cp
+            else:
+                pos_mask |= e_pos
+                exact_mask |= e_exact
+            continue
+
+        has_pending_single = True
+        pending_cp = ord(ch)
+        i += 1
+
+    raise PolicyEvaluationError("Unterminated character class in regex pattern")
+
+
 def _validate_safe_regex(pattern: str) -> Pattern[str]:
-    """靜態驗證正則無巢狀/相鄰重複量詞、多重萬用字元、反向參照或超大重複次數，再安全編譯。"""
+    """靜態驗證正則無巢狀量詞、重疊分隔重複量詞（如 a*aa*b）、反向參照或超大重複次數，再安全編譯。"""
     if not isinstance(pattern, str) or not pattern:
         raise PolicyEvaluationError("Regex pattern must be a non-empty string")
     if len(pattern) > MAX_REGEX_LEN:
         raise PolicyEvaluationError(f"Regex pattern exceeds max length ({MAX_REGEX_LEN})")
 
-    # 以線性掃描追蹤括號群組堆疊：精準跳過跳脫字元與 [...] 字元類，攔截巢狀與相鄰/可空分隔重複量詞
-    def _new_frame() -> Dict[str, Any]:
+    # 追蹤每個括號層級的有效旗標與前序重複量詞字元集：
+    # 唯有遇到與前序重複字元集完全互斥（bitmask 交集為 0）的必填非可空字元，才允許解除重複鏈追蹤，
+    # 藉此阻斷 a*aa*aa*aa*aa*b、\w+a\w+、.*x.*、(?i)a*Aa*b 等多項式/超線性回溯。
+    def _new_frame(
+        *,
+        entry_trailing_mask: int = 0,
+        ignorecase: bool = False,
+        dotall: bool = False,
+        ascii_only: bool = False,
+        is_zero_width: bool = False,
+    ) -> Dict[str, Any]:
         return {
+            "ignorecase": ignorecase,
+            "dotall": dotall,
+            "ascii_only": ascii_only,
+            "is_zero_width": is_zero_width,
+            "entry_trailing_mask": entry_trailing_mask,
+            "trailing_repeating_mask": entry_trailing_mask,
+            "out_trailing_mask": 0,
+            "total_mask": 0,
             "has_quantifier": False,
             "has_repeating": False,
             "has_alternation": False,
-            "trailing_repeating": False,
-            "branch_start": True,
-            "branch_nullable": True,
-            "any_branch_nullable": False,
-            "starts_repeating": False,
-            "repeating_dot_count": 0,
-            "is_zero_width": False,
             "pending_atom": False,
-            "pending_is_dot": False,
+            "pending_atom_mask": 0,
             "pending_is_zero_width": False,
             "pending_closed_group": None,
         }
 
     def _flush_pending(frame: Dict[str, Any]) -> None:
-        """結算前一個未接量詞的原子是否構成非可空強制分隔符。"""
+        """結算前一個未接量詞的原子是否構成與前序重複量詞完全互斥的強制分隔符。"""
         if not frame["pending_atom"]:
             return
         closed_grp = frame["pending_closed_group"]
         if frame["pending_is_zero_width"]:
-            pass
+            # 零寬度斷言（\b、^、$、(?=...)）不消耗輸入字元，不可解除前序重複追蹤；
+            # 若 lookaround 內部自身含重複量詞，保守併入其字元集以防多段 lookaround 疊代回溯。
+            if closed_grp is not None and closed_grp["has_repeating"]:
+                frame["trailing_repeating_mask"] |= closed_grp["total_mask"]
         elif closed_grp is not None:
-            if frame["trailing_repeating"] and closed_grp["starts_repeating"]:
-                raise PolicyEvaluationError(
-                    "Adjacent repeating regex groups are disallowed for ReDoS safety"
-                )
-            if closed_grp["ends_repeating"]:
-                frame["trailing_repeating"] = True
-            elif not closed_grp["nullable"]:
-                frame["trailing_repeating"] = False
-            if not closed_grp["nullable"]:
-                frame["branch_nullable"] = False
-            if frame["branch_start"] and closed_grp["starts_repeating"]:
-                frame["starts_repeating"] = True
+            frame["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
+            frame["total_mask"] |= closed_grp["total_mask"]
         else:
-            # 單一強制字元/跳脫/字元類可視為分隔，重置相鄰重複量詞追蹤
-            frame["trailing_repeating"] = False
-            frame["branch_nullable"] = False
-        frame["branch_start"] = False
+            atom_mask = frame["pending_atom_mask"]
+            frame["total_mask"] |= atom_mask
+            if (
+                frame["trailing_repeating_mask"] != 0
+                and (frame["trailing_repeating_mask"] & atom_mask) == 0
+            ):
+                frame["trailing_repeating_mask"] = 0
         frame["pending_atom"] = False
-        frame["pending_is_dot"] = False
+        frame["pending_atom_mask"] = 0
         frame["pending_is_zero_width"] = False
         frame["pending_closed_group"] = None
 
     stack: List[Dict[str, Any]] = [_new_frame()]
-    in_char_class = False
     n = len(pattern)
     i = 0
 
@@ -633,34 +908,33 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
         ch = pattern[i]
         top = stack[-1]
         if ch == "\\":
-            if i + 1 >= n:
-                raise PolicyEvaluationError("Trailing backslash in regex pattern")
             _flush_pending(top)
-            nxt = pattern[i + 1]
-            # 反向參照（\1..\9）會讓正則匹配退化為 NP-complete，一律拒絕
-            if not in_char_class and ("1" <= nxt <= "9"):
-                raise PolicyEvaluationError("Regex backreferences are disallowed for ReDoS safety")
+            next_i, pos_mask, _, _, is_zw = _parse_escape_atom(
+                pattern,
+                i,
+                in_char_class=False,
+                ascii_only=top["ascii_only"],
+            )
+            if not is_zw and top["ignorecase"]:
+                pos_mask = _fold_case_mask(pos_mask, top["ascii_only"])
             top["pending_atom"] = True
-            top["pending_is_zero_width"] = nxt in ("b", "B", "A", "Z")
-            i += 2
-            continue
-
-        if in_char_class:
-            if ch == "]":
-                in_char_class = False
-                top["pending_atom"] = True
-            i += 1
+            top["pending_atom_mask"] = pos_mask
+            top["pending_is_zero_width"] = is_zw
+            i = next_i
             continue
 
         if ch == "[":
             _flush_pending(top)
-            in_char_class = True
-            # 字元類開頭的 ] 或 ^] 為字面字元，非結束符號
-            i += 1
-            if i < n and pattern[i] == "^":
-                i += 1
-            if i < n and pattern[i] == "]":
-                i += 1
+            next_i, class_mask = _parse_char_class(
+                pattern,
+                i,
+                ignorecase=top["ignorecase"],
+                ascii_only=top["ascii_only"],
+            )
+            top["pending_atom"] = True
+            top["pending_atom_mask"] = class_mask
+            top["pending_is_zero_width"] = False
+            i = next_i
             continue
 
         if ch == "(":
@@ -669,36 +943,97 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 raise PolicyEvaluationError(
                     f"Regex group nesting exceeds max depth ({MAX_REGEX_GROUP_DEPTH})"
                 )
-            # 拒絕具名反向參照 (?P=name)
+            # 拒絕具名反向參照 (?P=name)、內嵌註解 (?#...) 與條件群組 (?(id)...)，消除解析差異與 NP 回溯
             if pattern.startswith("(?P=", i):
                 raise PolicyEvaluationError("Named regex backreferences are disallowed for ReDoS safety")
-            frame = _new_frame()
-            # 跳過 (?...) 群組前綴標記，避免把 (?:...) 中的 ? 誤判成量詞
+            if pattern.startswith("(?#", i):
+                raise PolicyEvaluationError("Regex comment groups (?#...) are disallowed for ReDoS safety")
+            if pattern.startswith("(?(", i):
+                raise PolicyEvaluationError("Conditional regex groups are disallowed for ReDoS safety")
+
+            child_ic = top["ignorecase"]
+            child_dotall = top["dotall"]
+            child_ascii = top["ascii_only"]
+            child_zw = False
+
             if i + 1 < n and pattern[i + 1] == "?":
                 i += 2
-                if i < n and pattern[i] == "P" and i + 1 < n and pattern[i + 1] == "<":
+                if i >= n:
+                    raise PolicyEvaluationError("Unterminated '(?' group in regex pattern")
+                if pattern[i] == "P" and i + 1 < n and pattern[i + 1] == "<":
                     close_name = pattern.find(">", i + 2)
                     if close_name == -1:
                         raise PolicyEvaluationError("Unterminated named group in regex pattern")
                     i = close_name + 1
-                elif i < n and pattern[i] in (":", "=", "!"):
-                    if pattern[i] in ("=", "!"):
-                        frame["is_zero_width"] = True
+                elif pattern[i] in (":", ">"):
                     i += 1
-                elif i + 1 < n and pattern[i] == "<" and pattern[i + 1] in ("=", "!"):
-                    frame["is_zero_width"] = True
+                elif pattern[i] in ("=", "!"):
+                    child_zw = True
+                    i += 1
+                elif pattern[i] == "<" and i + 1 < n and pattern[i + 1] in ("=", "!"):
+                    child_zw = True
                     i += 2
                 else:
-                    # 跳過行內旗標如 (?i:...) 或 (?i)
+                    # 解析全域 (?imsau) 或區間旗標 (?imsau-imsx:...)；拒絕 (?x) verbose 註解模式防偽造分隔符
+                    flag_start = i
                     while i < n and pattern[i] not in (":", ")"):
                         i += 1
-                    if i < n and pattern[i] == ":":
+                    if i >= n:
+                        raise PolicyEvaluationError("Unterminated inline flags in regex pattern")
+                    flag_spec = pattern[flag_start:i]
+                    if not flag_spec:
+                        raise PolicyEvaluationError("Empty inline flag group in regex pattern")
+                    if "-" in flag_spec:
+                        if pattern[i] != ":":
+                            raise PolicyEvaluationError("Negated inline flags require a scoped (?flags:...) group")
+                        add_flags, sub_flags = flag_spec.split("-", 1)
+                    else:
+                        add_flags, sub_flags = flag_spec, ""
+                    if "x" in add_flags:
+                        raise PolicyEvaluationError(
+                            "Verbose (?x) regex flag is disallowed for ReDoS safety"
+                        )
+                    for fc in add_flags:
+                        if fc not in ("a", "i", "m", "s", "u"):
+                            raise PolicyEvaluationError(f"Unsupported inline regex flag: {fc!r}")
+                    for fc in sub_flags:
+                        if fc not in ("i", "m", "s", "x"):
+                            raise PolicyEvaluationError(f"Unsupported negated inline regex flag: -{fc!r}")
+
+                    if "i" in add_flags:
+                        child_ic = True
+                    if "i" in sub_flags:
+                        child_ic = False
+                    if "s" in add_flags:
+                        child_dotall = True
+                    if "s" in sub_flags:
+                        child_dotall = False
+                    if "a" in add_flags:
+                        child_ascii = True
+                    if "u" in add_flags:
+                        child_ascii = False
+
+                    if pattern[i] == ")":
+                        # 全域旗標（如開頭 (?i)）作用於整個外層表達式，不產生子群組原子
+                        for fr in stack:
+                            fr["ignorecase"] = child_ic
+                            fr["dotall"] = child_dotall
+                            fr["ascii_only"] = child_ascii
                         i += 1
-                    elif i < n and pattern[i] == ")":
-                        frame["is_zero_width"] = True
+                        continue
+                    i += 1
             else:
                 i += 1
-            stack.append(frame)
+
+            stack.append(
+                _new_frame(
+                    entry_trailing_mask=top["trailing_repeating_mask"],
+                    ignorecase=child_ic,
+                    dotall=child_dotall,
+                    ascii_only=child_ascii,
+                    is_zero_width=child_zw,
+                )
+            )
             continue
 
         if ch == ")":
@@ -713,32 +1048,28 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 parent["has_repeating"] = True
             if closed["has_alternation"]:
                 parent["has_alternation"] = True
-            if closed["is_zero_width"]:
-                parent["pending_atom"] = True
-                parent["pending_is_zero_width"] = True
-            else:
-                if closed["branch_nullable"]:
-                    closed["any_branch_nullable"] = True
-                parent["pending_atom"] = True
-                parent["pending_closed_group"] = {
-                    "has_quantifier": closed["has_quantifier"],
-                    "has_alternation": closed["has_alternation"],
-                    "starts_repeating": closed["starts_repeating"],
-                    "ends_repeating": closed["trailing_repeating"],
-                    "nullable": closed["any_branch_nullable"],
-                }
+            closed_out_trailing = closed["out_trailing_mask"] | closed["trailing_repeating_mask"]
+            parent["pending_atom"] = True
+            parent["pending_is_zero_width"] = closed["is_zero_width"]
+            parent["pending_closed_group"] = {
+                "has_quantifier": closed["has_quantifier"],
+                "has_repeating": closed["has_repeating"],
+                "has_alternation": closed["has_alternation"],
+                "out_trailing_mask": (
+                    parent["trailing_repeating_mask"]
+                    if closed["is_zero_width"]
+                    else closed_out_trailing
+                ),
+                "total_mask": closed["total_mask"],
+            }
             i += 1
             continue
 
         if ch == "|":
             _flush_pending(top)
-            if top["branch_nullable"]:
-                top["any_branch_nullable"] = True
-            top["branch_nullable"] = True
+            top["out_trailing_mask"] |= top["trailing_repeating_mask"]
+            top["trailing_repeating_mask"] = top["entry_trailing_mask"]
             top["has_alternation"] = True
-            top["trailing_repeating"] = False
-            top["branch_start"] = True
-            top["repeating_dot_count"] = 0
             i += 1
             continue
 
@@ -770,6 +1101,10 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 is_nullable_quant = min_rep == 0
 
         if quant_detected:
+            if not top["pending_atom"] or top["pending_is_zero_width"]:
+                raise PolicyEvaluationError(
+                    "Quantifier applied to empty or zero-width assertion in regex pattern"
+                )
             closed_grp = top["pending_closed_group"]
             # 若被量化的群組內部已含任意量詞，或含分支且受重複量詞修飾，立即視為潛在指數級回溯（ReDoS）
             if closed_grp is not None:
@@ -781,31 +1116,32 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     raise PolicyEvaluationError(
                         "Repeated regex alternation groups are disallowed for ReDoS safety"
                     )
+                atom_mask = closed_grp["total_mask"]
+            else:
+                atom_mask = top["pending_atom_mask"]
+
+            top["total_mask"] |= atom_mask
             if is_repeating_quant:
-                # 拒絕相鄰或僅以可空元素（如 ?、*、錨點）分隔的重複量詞（如 a*a*a*a*a*b、a*b?a*）
-                if top["trailing_repeating"]:
+                # 若前序重複量詞尚未被完全互斥的必填字元隔開（如 a*a*b、a*aa*b、.*x.*、\w+a\w+），一律拒絕
+                if top["trailing_repeating_mask"] != 0:
                     raise PolicyEvaluationError(
-                        "Adjacent repeating regex quantifiers are disallowed for ReDoS safety"
+                        "Overlapping or adjacent repeating regex quantifiers are disallowed for ReDoS safety"
                     )
-                if top["pending_is_dot"]:
-                    top["repeating_dot_count"] += 1
-                    if top["repeating_dot_count"] > 1:
-                        raise PolicyEvaluationError(
-                            "Multiple repeating wildcard '.' quantifiers are disallowed for ReDoS safety"
-                        )
                 top["has_repeating"] = True
-                top["trailing_repeating"] = True
-                if top["branch_start"]:
-                    top["starts_repeating"] = True
-                if not is_nullable_quant:
-                    top["branch_nullable"] = False
+                top["trailing_repeating_mask"] = atom_mask
             elif not is_nullable_quant:
-                top["trailing_repeating"] = False
-                top["branch_nullable"] = False
+                # {1} / {1,1} 等同單次必填原子，僅在與前序重複集合完全互斥時才可解除追蹤
+                if closed_grp is not None:
+                    top["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
+                elif (
+                    top["trailing_repeating_mask"] != 0
+                    and (top["trailing_repeating_mask"] & atom_mask) == 0
+                ):
+                    top["trailing_repeating_mask"] = 0
+
             top["has_quantifier"] = True
-            top["branch_start"] = False
             top["pending_atom"] = False
-            top["pending_is_dot"] = False
+            top["pending_atom_mask"] = 0
             top["pending_is_zero_width"] = False
             top["pending_closed_group"] = None
             i = next_i
@@ -813,10 +1149,26 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
 
         _flush_pending(top)
         top["pending_atom"] = True
-        top["pending_is_dot"] = ch == "."
-        top["pending_is_zero_width"] = ch in ("^", "$")
+        if ch in ("^", "$"):
+            top["pending_atom_mask"] = 0
+            top["pending_is_zero_width"] = True
+        elif ch == ".":
+            top["pending_atom_mask"] = (
+                _ALL_CHAR_BUCKETS
+                if top["dotall"]
+                else (_ALL_CHAR_BUCKETS ^ (1 << ord("\n")))
+            )
+            top["pending_is_zero_width"] = False
+        else:
+            lit_mask = _codepoint_bucket(ord(ch))
+            if top["ignorecase"]:
+                lit_mask = _fold_case_mask(lit_mask, top["ascii_only"])
+            top["pending_atom_mask"] = lit_mask
+            top["pending_is_zero_width"] = False
         i += 1
 
+    if len(stack) != 1:
+        raise PolicyEvaluationError("Unbalanced '(' in regex pattern")
     _flush_pending(stack[-1])
 
     try:
@@ -930,8 +1282,9 @@ BUILTIN_POLICY_PRESETS: Dict[str, HookPolicy] = {
     "destructive-guard": HookPolicy(
         default_pre_tool_action="noop",
         denied_input_patterns=(
-            r"\brm\s+-[A-Za-z]*r[A-Za-z]*f\b",
-            r"\brm\s+-[A-Za-z]*f[A-Za-z]*r\b",
+            # 第一段字元類排除分隔字元 'r'/'f'，保持完全等價匹配語意並消除 16 KiB 長旗標下的 O(n^2) 回溯
+            r"\brm\s+-[A-Za-qs-z]*r[A-Za-z]*f\b",
+            r"\brm\s+-[A-Za-eg-z]*f[A-Za-z]*r\b",
             r"\bgit\s+reset\s+--hard\b",
             r"\bgit\s+clean\s+-[A-Za-z]*f",
             r"(?i)\b(?:drop|truncate)\s+table\b",

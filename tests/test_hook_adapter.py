@@ -935,9 +935,19 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
         )
         patterns = [
             r"a*a*a*a*a*b",
+            r"a*aa*aa*aa*aa*b",
             r"a+a+a+b",
             r"a*b?a*b?a*c",
             r"a*(?:b?)a*c",
+            r"a*(?:b|a)a*c",
+            r"a*(aa*b)",
+            r"(aa)*a(aa)*b",
+            r"(?i)a*Aa*b",
+            r"(?i:a*)Aa*b",
+            r"\w+a\w+!",
+            r"[A-Za-z]*r[A-Za-z]*f",
+            r"a*(?#foo:b)a*a*c",
+            r"(?x)a* # fake separator\n a*c",
             r"(a)+(a)+b",
             r"(a+)(a+)b",
             r".*x.*y",
@@ -953,7 +963,7 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
                     self.assertTrue(dec.fail_closed)
                     self.assertLess(elapsed_ms, 50.0)
 
-        # 含強制非可空分隔字元的多段策略正則仍須正常放行
+        # 含與前序重複字元集完全互斥之強制分隔字元的多段策略正則仍須正常放行
         ok_ev = ha.normalize_event(
             "claude",
             {
@@ -965,7 +975,14 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
         )
         dec_ok = ha.evaluate_policy_decision(
             ok_ev,
-            ha.HookPolicy(denied_input_patterns=(r"git\s+reset\s+--hard", r"git\s+push\s+--force\s+--all")),
+            ha.HookPolicy(
+                denied_input_patterns=(
+                    r"git\s+reset\s+--hard",
+                    r"git\s+push\s+--force\s+--all",
+                    r"\brm\s+-[A-Za-qs-z]*r[A-Za-z]*f\b",
+                    r"[^\n]*\n[^\n]*",
+                )
+            ),
         )
         self.assertEqual(dec_ok.action, "noop")
         self.assertFalse(dec_ok.fail_closed)
