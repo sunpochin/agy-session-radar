@@ -1424,6 +1424,20 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
             self.assertEqual(len(captured_envs), 1)
             self.assertTrue(captured_envs[0]["CLAUDE_CONFIG_DIR"].endswith(os.path.join("claude_allow", "home", ".claude")))
 
+    def test_validate_safe_regex_blocks_unicode_casefold_and_optional_chain_redos(self) -> None:
+        # (?i) 模式下 ASCII i/I 與非 ASCII \u0131/\u0130 跨邊界摺疊，以及長串連續 ? 可空量詞皆須在靜態階段拒絕
+        for redos_pat in (
+            "(?i)i*ıi*ıi*ıi*ıi*b",
+            "a?" * 35 + "a" * 35 + "b",
+            "a?b?c?d?e?",
+        ):
+            with self.subTest(pattern=redos_pat):
+                with self.assertRaises(ha.PolicyEvaluationError):
+                    ha._validate_safe_regex(redos_pat)
+
+        # 正常政策中的少量 ? 量詞（有明確互斥字元隔離）仍可通過
+        self.assertIsNotNone(ha._validate_safe_regex(r"\bhttps?://example\.com\b"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -598,10 +598,17 @@ _UNICODE_ASCII_SPACE_MASK = _ASCII_SPACE_MASK | sum(1 << cp for cp in (28, 29, 3
 _UNICODE_DIGIT_MASK = _ASCII_DIGIT_MASK | _BUCKET_NON_ASCII_DIGIT
 _UNICODE_WORD_MASK = _ASCII_WORD_MASK | _BUCKET_NON_ASCII_DIGIT | _BUCKET_NON_ASCII_WORD
 _UNICODE_SPACE_MASK = _UNICODE_ASCII_SPACE_MASK | _BUCKET_NON_ASCII_SPACE
-# Unicode 大小寫摺疊中 'k'/'K' 與 's'/'S' 會匹配非 ASCII 的 '\u212a' 與 '\u017f'
+# Unicode 大小寫摺疊中 'i'/'I'、'k'/'K' 與 's'/'S' 會跨邊界匹配非 ASCII（\u0130/\u0131、\u212a、\u017f）
 _UNICODE_CASEFOLD_BRIDGE_MASK = (
-    (1 << ord("k")) | (1 << ord("K")) | (1 << ord("s")) | (1 << ord("S"))
+    (1 << ord("i"))
+    | (1 << ord("I"))
+    | (1 << ord("k"))
+    | (1 << ord("K"))
+    | (1 << ord("s"))
+    | (1 << ord("S"))
 )
+MAX_REGEX_TRAILING_NULLABLE = 4
+MAX_REGEX_TOTAL_QUANTIFIERS = 16
 
 _SIMPLE_CONTROL_ESCAPES: Dict[str, int] = {
     "a": 0x07,
@@ -851,6 +858,8 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
     def _new_frame(
         *,
         entry_trailing_mask: int = 0,
+        entry_nullable_mask: int = 0,
+        entry_nullable_count: int = 0,
         ignorecase: bool = False,
         dotall: bool = False,
         ascii_only: bool = False,
@@ -864,6 +873,12 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             "entry_trailing_mask": entry_trailing_mask,
             "trailing_repeating_mask": entry_trailing_mask,
             "out_trailing_mask": 0,
+            "entry_nullable_mask": entry_nullable_mask,
+            "entry_nullable_count": entry_nullable_count,
+            "trailing_nullable_mask": entry_nullable_mask,
+            "trailing_nullable_count": entry_nullable_count,
+            "out_nullable_mask": 0,
+            "out_nullable_count": 0,
             "total_mask": 0,
             "has_quantifier": False,
             "has_repeating": False,
@@ -886,6 +901,8 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 frame["trailing_repeating_mask"] |= closed_grp["total_mask"]
         elif closed_grp is not None:
             frame["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
+            frame["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
+            frame["trailing_nullable_count"] = closed_grp["out_nullable_count"]
             frame["total_mask"] |= closed_grp["total_mask"]
         else:
             atom_mask = frame["pending_atom_mask"]
@@ -895,12 +912,19 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 and (frame["trailing_repeating_mask"] & atom_mask) == 0
             ):
                 frame["trailing_repeating_mask"] = 0
+            if (
+                frame["trailing_nullable_mask"] != 0
+                and (frame["trailing_nullable_mask"] & atom_mask) == 0
+            ):
+                frame["trailing_nullable_mask"] = 0
+                frame["trailing_nullable_count"] = 0
         frame["pending_atom"] = False
         frame["pending_atom_mask"] = 0
         frame["pending_is_zero_width"] = False
         frame["pending_closed_group"] = None
 
     stack: List[Dict[str, Any]] = [_new_frame()]
+    total_quantifiers = 0
     n = len(pattern)
     i = 0
 
@@ -1028,6 +1052,8 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             stack.append(
                 _new_frame(
                     entry_trailing_mask=top["trailing_repeating_mask"],
+                    entry_nullable_mask=top["trailing_nullable_mask"],
+                    entry_nullable_count=top["trailing_nullable_count"],
                     ignorecase=child_ic,
                     dotall=child_dotall,
                     ascii_only=child_ascii,
@@ -1049,6 +1075,8 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             if closed["has_alternation"]:
                 parent["has_alternation"] = True
             closed_out_trailing = closed["out_trailing_mask"] | closed["trailing_repeating_mask"]
+            closed_out_nullable_mask = closed["out_nullable_mask"] | closed["trailing_nullable_mask"]
+            closed_out_nullable_count = max(closed["out_nullable_count"], closed["trailing_nullable_count"])
             parent["pending_atom"] = True
             parent["pending_is_zero_width"] = closed["is_zero_width"]
             parent["pending_closed_group"] = {
@@ -1060,6 +1088,16 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     if closed["is_zero_width"]
                     else closed_out_trailing
                 ),
+                "out_nullable_mask": (
+                    parent["trailing_nullable_mask"]
+                    if closed["is_zero_width"]
+                    else closed_out_nullable_mask
+                ),
+                "out_nullable_count": (
+                    parent["trailing_nullable_count"]
+                    if closed["is_zero_width"]
+                    else closed_out_nullable_count
+                ),
                 "total_mask": closed["total_mask"],
             }
             i += 1
@@ -1069,6 +1107,10 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             _flush_pending(top)
             top["out_trailing_mask"] |= top["trailing_repeating_mask"]
             top["trailing_repeating_mask"] = top["entry_trailing_mask"]
+            top["out_nullable_mask"] |= top["trailing_nullable_mask"]
+            top["out_nullable_count"] = max(top["out_nullable_count"], top["trailing_nullable_count"])
+            top["trailing_nullable_mask"] = top["entry_nullable_mask"]
+            top["trailing_nullable_count"] = top["entry_nullable_count"]
             top["has_alternation"] = True
             i += 1
             continue
@@ -1101,6 +1143,11 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 is_nullable_quant = min_rep == 0
 
         if quant_detected:
+            total_quantifiers += 1
+            if total_quantifiers > MAX_REGEX_TOTAL_QUANTIFIERS:
+                raise PolicyEvaluationError(
+                    f"Regex quantifier count exceeds max ({MAX_REGEX_TOTAL_QUANTIFIERS}) for ReDoS safety"
+                )
             if not top["pending_atom"] or top["pending_is_zero_width"]:
                 raise PolicyEvaluationError(
                     "Quantifier applied to empty or zero-width assertion in regex pattern"
@@ -1133,11 +1180,29 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 # {1} / {1,1} 等同單次必填原子，僅在與前序重複集合完全互斥時才可解除追蹤
                 if closed_grp is not None:
                     top["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
-                elif (
-                    top["trailing_repeating_mask"] != 0
-                    and (top["trailing_repeating_mask"] & atom_mask) == 0
-                ):
-                    top["trailing_repeating_mask"] = 0
+                    top["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
+                    top["trailing_nullable_count"] = closed_grp["out_nullable_count"]
+                else:
+                    if (
+                        top["trailing_repeating_mask"] != 0
+                        and (top["trailing_repeating_mask"] & atom_mask) == 0
+                    ):
+                        top["trailing_repeating_mask"] = 0
+                    if (
+                        top["trailing_nullable_mask"] != 0
+                        and (top["trailing_nullable_mask"] & atom_mask) == 0
+                    ):
+                        top["trailing_nullable_mask"] = 0
+                        top["trailing_nullable_count"] = 0
+
+            # 追蹤連續可空量詞（如 a?a?a?...），避免指數級回溯（2^n）繞過 * / + 檢查
+            if is_nullable_quant:
+                top["trailing_nullable_count"] += 1
+                top["trailing_nullable_mask"] |= atom_mask
+                if top["trailing_nullable_count"] > MAX_REGEX_TRAILING_NULLABLE:
+                    raise PolicyEvaluationError(
+                        f"Excessive unseparated nullable regex quantifiers (> {MAX_REGEX_TRAILING_NULLABLE}) are disallowed for ReDoS safety"
+                    )
 
             top["has_quantifier"] = True
             top["pending_atom"] = False
