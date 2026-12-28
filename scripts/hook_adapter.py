@@ -1042,6 +1042,7 @@ def load_policy_file(
     path: Union[str, os.PathLike[str]],
     *,
     max_bytes: int = MAX_POLICY_FILE_BYTES,
+    base_policy: Optional[HookPolicy] = None,
 ) -> HookPolicy:
     """以 O_NOFOLLOW 與權限檢查安全載入 JSON 策略檔，拒絕符號連結、全域可寫檔、重複鍵與不安全正則。"""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
@@ -1095,11 +1096,30 @@ def load_policy_file(
 
     file_fields = dict(parsed)
     preset_name = file_fields.pop("preset", _MISSING)
-    base_policy = HookPolicy()
+    effective_base = HookPolicy() if base_policy is None else base_policy
     if preset_name is not _MISSING:
-        base_policy = get_builtin_policy_preset(preset_name)
+        file_preset = get_builtin_policy_preset(preset_name)
+        if base_policy is None:
+            effective_base = file_preset
+        else:
+            # 僅當策略檔顯式指定 preset 時才覆寫基底純量欄位，避免未指定 preset 的檔案洗掉 CLI --preset 設定
+            effective_base = merge_hook_policies(
+                effective_base,
+                {
+                    "default_pre_tool_action": file_preset.default_pre_tool_action,
+                    "denied_tools": file_preset.denied_tools,
+                    "ask_tools": file_preset.ask_tools,
+                    "allowed_tools": file_preset.allowed_tools,
+                    "denied_input_patterns": file_preset.denied_input_patterns,
+                    "ask_input_patterns": file_preset.ask_input_patterns,
+                    "stop_action": file_preset.stop_action,
+                    "post_tool_action": file_preset.post_tool_action,
+                    "session_start_action": file_preset.session_start_action,
+                    "remediation_hint": file_preset.remediation_hint,
+                },
+            )
 
-    return merge_hook_policies(base_policy, file_fields)
+    return merge_hook_policies(effective_base, file_fields)
 
 
 def _strip_invisible_for_matching(text: str) -> str:
@@ -1632,6 +1652,21 @@ def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
     return None
 
 
+def _resolve_event_from_raw_bytes(
+    host: str,
+    raw_bytes: bytes,
+    fallback_event: str,
+    *,
+    max_bytes: int,
+) -> str:
+    """在策略載入失敗時從有界且合法的 stdin payload 推導正規化事件，無法解析則回退 safe_fallback。"""
+    try:
+        parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
+        return normalize_event(host, parsed).event
+    except HookAdapterError:
+        return fallback_event
+
+
 def _emit_wire_json(payload: Dict[str, Any]) -> None:
     """強制使用 ensure_ascii=True 輸出單行 JSON，防止非 UTF-8 管線拋出 UnicodeEncodeError 造成 fail-open。"""
     sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
@@ -1780,24 +1815,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return code
 
         try:
+            raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
+        except HookAdapterError as exc:
+            decision = _fail_closed_decision(
+                safe_fallback,
+                f"Hook stdin rejected fail-closed: {exc}",
+                rule_id="fail_closed_bounded_read",
+            )
+            code, payload = render_host_response(args.host, safe_fallback, decision)
+            _emit_wire_json(payload)
+            if code != 0 or decision.fail_closed:
+                sys.stderr.write(_format_decision_message(decision) + "\n")
+            return code
+
+        try:
             policy = get_builtin_policy_preset(args.preset) if args.preset else HookPolicy()
             if args.policy_file is not None:
-                file_policy = load_policy_file(args.policy_file)
-                policy = merge_hook_policies(
-                    policy,
-                    {
-                        "default_pre_tool_action": file_policy.default_pre_tool_action,
-                        "denied_tools": file_policy.denied_tools,
-                        "ask_tools": file_policy.ask_tools,
-                        "allowed_tools": file_policy.allowed_tools,
-                        "denied_input_patterns": file_policy.denied_input_patterns,
-                        "ask_input_patterns": file_policy.ask_input_patterns,
-                        "stop_action": file_policy.stop_action,
-                        "post_tool_action": file_policy.post_tool_action,
-                        "session_start_action": file_policy.session_start_action,
-                        "remediation_hint": file_policy.remediation_hint or policy.remediation_hint,
-                    },
-                )
+                # 傳入 base_policy 保留檔案省略欄位（例如 read-only-audit 的 default_pre_tool_action="deny"）
+                policy = load_policy_file(args.policy_file, base_policy=policy)
             cli_overrides: Dict[str, Any] = {
                 "denied_tools": tuple(args.deny_tool),
                 "ask_tools": tuple(args.ask_tool),
@@ -1809,26 +1844,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cli_overrides["default_pre_tool_action"] = args.default_pre_tool
             policy = merge_hook_policies(policy, cli_overrides)
         except HookAdapterError as exc:
-            decision = _fail_closed_decision(
+            # 先從已通過上限檢查的 stdin 解析實際事件（例如 Stop），避免未傳 --event 時誤用 PreToolUse 阻擋 Stop
+            error_event = _resolve_event_from_raw_bytes(
+                args.host,
+                raw_bytes,
                 safe_fallback,
+                max_bytes=args.max_bytes,
+            )
+            decision = _fail_closed_decision(
+                error_event,
                 f"Hook policy load failed closed: {exc}",
                 rule_id="fail_closed_policy_load",
             )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
-            _emit_wire_json(payload)
-            if code != 0 or decision.fail_closed:
-                sys.stderr.write(_format_decision_message(decision) + "\n")
-            return code
-
-        try:
-            raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
-        except HookAdapterError as exc:
-            decision = _fail_closed_decision(
-                safe_fallback,
-                f"Hook stdin rejected fail-closed: {exc}",
-                rule_id="fail_closed_bounded_read",
-            )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
+            code, payload = render_host_response(args.host, error_event, decision)
             _emit_wire_json(payload)
             if code != 0 or decision.fail_closed:
                 sys.stderr.write(_format_decision_message(decision) + "\n")

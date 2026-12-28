@@ -1290,6 +1290,123 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
             with self.assertRaises(ha.PolicyEvaluationError):
                 ha.load_policy_file(dup_path)
 
+            # --preset read-only-audit 搭配省略 default_pre_tool_action 的 --policy-file 仍必須維持 deny 預設行為
+            ro_override_path = os.path.join(tmpdir, "ro-override.json")
+            with open(ro_override_path, "w", encoding="utf-8") as fh:
+                json.dump({"ask_tools": ["WebFetch"]}, fh)
+            os.chmod(ro_override_path, 0o600)
+
+            ro_shell = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "gemini",
+                    "--preset",
+                    "read-only-audit",
+                    "--policy-file",
+                    ro_override_path,
+                ],
+                input=b'{"hook_event_name":"BeforeTool","session_id":"s-ro-pf-1","tool_name":"run_shell_command","tool_input":{"command":"ls"}}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(ro_shell.returncode, 0)
+            ro_out = json.loads(ro_shell.stdout.decode("utf-8"))
+            self.assertEqual(ro_out["decision"], "deny")
+            self.assertIn("Read-only audit preset active", ro_out["reason"])
+
+            # 顯式指定 default_pre_tool_action 或 preset 時才覆寫基底純量欄位
+            explicit_noop_path = os.path.join(tmpdir, "explicit-noop.json")
+            with open(explicit_noop_path, "w", encoding="utf-8") as fh:
+                json.dump({"default_pre_tool_action": "noop", "ask_tools": ["WebFetch"]}, fh)
+            os.chmod(explicit_noop_path, 0o600)
+            explicit_loaded = ha.load_policy_file(
+                explicit_noop_path,
+                base_policy=ha.get_builtin_policy_preset("read-only-audit"),
+            )
+            self.assertEqual(explicit_loaded.default_pre_tool_action, "noop")
+
+            # 未傳 --event 且策略載入失敗時，仍必須從合法 stdin 解析 Stop 事件避免誤阻擋
+            bad_regex_stop = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "antigravity",
+                    "--deny-pattern",
+                    "[",
+                ],
+                input=b'{"hookEventName":"Stop","conversationId":"c-policy-err"}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(bad_regex_stop.returncode, 0)
+            self.assertEqual(json.loads(bad_regex_stop.stdout.decode("utf-8")), {"decision": "stop"})
+
+            bad_regex_malformed = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "antigravity",
+                    "--deny-pattern",
+                    "[",
+                ],
+                input=b"{broken-json",
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(bad_regex_malformed.returncode, 2)
+            self.assertEqual(json.loads(bad_regex_malformed.stdout.decode("utf-8")), {"decision": "deny"})
+
+    def test_verify_live_hooks_timeout_isolation_and_failure_text_formatter(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import verify_live_hooks as vlh
+
+        # 1. 文字格式化器必須能處理失敗的 antigravity 結果（含缺少 in_process_avg_ms 與延遲超標）
+        for ag_report in (
+            {"host": "antigravity", "stop_output": {"wrong": True}, "passed": False, "error": "Unexpected Stop output"},
+            {"host": "antigravity", "stop_output": {"decision": "stop"}, "in_process_avg_ms": 9.5, "passed": False, "error": "Latency budget exceeded"},
+        ):
+            fake_report = {"hosts": {}, "antigravity": ag_report, "all_passed": False}
+            buf = io.StringIO()
+            with mock.patch.object(vlh, "run_verification", return_value=fake_report):
+                with contextlib.redirect_stdout(buf):
+                    rc = vlh.main([])
+            self.assertEqual(rc, 1)
+            out_text = buf.getvalue()
+            self.assertIn("[FAIL] antigravity:", out_text)
+            self.assertIn(ag_report["error"], out_text)
+
+        # 2. _run_cmd_with_session_timeout 超時時必須回收 process group 並回傳 124
+        rc_timeout = vlh._run_cmd_with_session_timeout(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            cwd=os.getcwd(),
+            env=dict(os.environ),
+            timeout_sec=0.1,
+        )
+        self.assertEqual(rc_timeout, 124)
+
+        # 3. Claude runner 必須覆寫 CLAUDE_CONFIG_DIR 至暫存 home_dir/.claude
+        with tempfile.TemporaryDirectory() as tmpdir:
+            captured_envs = []
+
+            def fake_runner(cmd, *, cwd, env, timeout_sec=25):
+                captured_envs.append(dict(env))
+                return 0
+
+            with mock.patch.object(vlh.shutil, "which", return_value="/usr/bin/true"):
+                with mock.patch.object(vlh.subprocess, "run", return_value=mock.Mock(stdout="1.0.0\n")):
+                    with mock.patch.object(vlh, "_run_cmd_with_session_timeout", side_effect=fake_runner):
+                        info = vlh._run_host_pair("claude", 12345, tmpdir, "/tmp/wrapper.py")
+                        info["runner"]("allow", "")
+            self.assertEqual(len(captured_envs), 1)
+            self.assertTrue(captured_envs[0]["CLAUDE_CONFIG_DIR"].endswith(os.path.join("claude_allow", "home", ".claude")))
+
 
 if __name__ == "__main__":
     unittest.main()

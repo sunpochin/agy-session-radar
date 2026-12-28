@@ -11,13 +11,14 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ADAPTER_SCRIPT = os.path.join(SCRIPT_DIR, "hook_adapter.py")
@@ -326,18 +327,17 @@ def _verify_claude(port: int, tmp_dir: str, wrapper: str) -> Dict[str, Any]:
         env = dict(
             os.environ,
             HOME=home_dir,
+            CLAUDE_CONFIG_DIR=os.path.join(home_dir, ".claude"),
             ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}",
             ANTHROPIC_API_KEY="sk-ant-mock-synthetic",
         )
-        proc = subprocess.run(
+        rc = _run_cmd_with_session_timeout(
             [binary, "-p", "--settings", settings, "--setting-sources", "user", "--permission-mode", "bypassPermissions", "Run tool"],
             cwd=ws_dir,
             env=env,
-            capture_output=True,
-            text=True,
-            timeout=25,
+            timeout_sec=25,
         )
-        return proc.returncode, _read_tap_log(log_file), os.path.exists(os.path.join(ws_dir, "__RAN__"))
+        return rc, _read_tap_log(log_file), os.path.exists(os.path.join(ws_dir, "__RAN__"))
 
     rc_allow, logs_allow, ran_allow = _read_or_run(
         lambda: _run_case("allow", "")
@@ -355,6 +355,39 @@ def _verify_claude(port: int, tmp_dir: str, wrapper: str) -> Dict[str, Any]:
 
 def _read_or_run(fn: Any) -> Any:
     return fn()
+
+
+def _run_cmd_with_session_timeout(
+    cmd: Sequence[str],
+    *,
+    cwd: str,
+    env: Dict[str, str],
+    timeout_sec: float = 25,
+) -> int:
+    """在獨立 session 執行宿主 CLI；超時時回收整個 process group 並回傳 124，避免中止整體驗證或遺留子行程。"""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        proc.communicate(timeout=timeout_sec)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        # 獨立 session 下 pgid 等於 proc.pid，先回收整個群組防止孫行程繼續寫入暫存工作區
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return 124
 
 
 def _run_host_pair(host: str, port: int, tmp_dir: str, wrapper: str) -> Dict[str, Any]:
@@ -389,6 +422,8 @@ def _run_host_pair(host: str, port: int, tmp_dir: str, wrapper: str) -> Dict[str
             env = dict(
                 os.environ,
                 HOME=home_dir,
+                # 覆寫 CLAUDE_CONFIG_DIR 避免 --setting-sources user 讀取呼叫端既有使用者設定與 hook
+                CLAUDE_CONFIG_DIR=os.path.join(home_dir, ".claude"),
                 ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}",
                 ANTHROPIC_API_KEY="sk-ant-mock-synthetic",
             )
@@ -452,8 +487,8 @@ def _run_host_pair(host: str, port: int, tmp_dir: str, wrapper: str) -> Dict[str
                 "Run tool",
             ]
 
-        proc = subprocess.run(cmd, cwd=ws_dir, env=env, capture_output=True, text=True, timeout=25)
-        return proc.returncode, _read_tap_log(log_file), os.path.exists(os.path.join(ws_dir, "__RAN__"))
+        rc = _run_cmd_with_session_timeout(cmd, cwd=ws_dir, env=env, timeout_sec=25)
+        return rc, _read_tap_log(log_file), os.path.exists(os.path.join(ws_dir, "__RAN__"))
 
     return {"host": host, "version": ver, "runner": _run_one}
 
@@ -621,7 +656,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             status = "PASS" if info.get("passed") else "FAIL"
             print(f"[{status}] {host} ({info.get('version', 'n/a')}): events={info.get('allow_events')} deny_executed={info.get('deny_executed')}")
         ag = report["antigravity"]
-        print(f"[PASS] antigravity: stop={ag['stop_output']} avg_ms={ag['in_process_avg_ms']}")
+        ag_status = "PASS" if ag.get("passed") else "FAIL"
+        ag_avg = ag.get("in_process_avg_ms", "n/a")
+        ag_err = f" error={ag['error']}" if ag.get("error") else ""
+        print(f"[{ag_status}] antigravity: stop={ag.get('stop_output')} avg_ms={ag_avg}{ag_err}")
     return 0 if report["all_passed"] else 1
 
 
