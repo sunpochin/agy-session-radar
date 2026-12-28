@@ -109,3 +109,16 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 ## 4. Synthetic 3-Piece Harness Benchmark
 
 `scripts/benchmark_3piece_harness.py` (covered by `tests/test_3piece_harness_benchmark.py` and documented in [docs/3-piece-harness-benchmark.md](docs/3-piece-harness-benchmark.md)) provides an offline, CI-safe synthetic integration harness positioned around the 3 self-built harness repositories (`sunpochin/agent-verification-skills` Layer 1 methodology, `sunpochin/antigravity-session-radar` / `agy-session-radar` Layer 2 session continuity, and `sunpochin/reviewlatch` Layer 3 delivery enforcement). Currently the script executes Session Radar's `audit_sessions()`/`select_targets()`/`auto_archive_hook.py` protojson fast path and simplified synthetic ReviewLatch `agy-review-state:v1` stop-loss/stale-head transition scenarios, plus optional `--compaction-guard-dir` (third-party handoff-artifact adapter) and `--reviewlatch-dir` live sibling CLI cross-checks; Layer 1 (`agent-verification-skills`) structural/playbook checks remain separate (`python3 scripts/check.py` in that repo) unless explicitly wired in.
+
+## 5. Portable Lifecycle Hook Adapter (`scripts/hook_adapter.py`)
+
+`scripts/hook_adapter.py` separates wire parsing, pure policy evaluation, and host-specific rendering across Antigravity, Claude Code, Codex CLI, and Gemini CLI (see [docs/PORTABLE_HOOKS_SPEC.md](docs/PORTABLE_HOOKS_SPEC.md)):
+
+- **Capability-Degradation & Fail-Closed Design**:
+  - `PreToolUse` defaults to `noop` (`{}`) so unmatched calls defer to native host confirmation rather than silently auto-approving.
+  - Unsupported host capabilities (`ask` / `stop` on Codex `PreToolUse` and Gemini `BeforeTool`, `ask` on Antigravity) degrade fail-closed to `deny` (exit `2`) rather than emitting unsupported fields that could fail open (CWE-636); Gemini `SessionStart` degrades explicitly to `(0, {})` because it cannot block startup.
+  - Static ReDoS AST validation (`_validate_safe_regex`) rejects nested quantifiers, repeated alternations, backreferences, excessive nesting (`> 8`), and large bounds (`> 100`) before `re.compile(...)` (catching `(re.error, OverflowError, RecursionError)`) so evaluation stays well below the 5-second hook budget.
+- **Integration with `scripts/auto_archive_hook.py`**:
+  - `auto_archive_hook.py` delegates JSON boundary parsing and Antigravity protojson rendering (`Stop` -> `{"decision":"stop"}`, `SessionStart` -> `{}`) to `hook_adapter` while keeping its O(1) single-stat `.relays` / `.bindings` check (`< 0.1 ms` in-process).
+- **Rejected Alternative (Live Vendor OAuth in CI/Local Smoke)**:
+  - *Rejected*: Invoking `claude`/`codex`/`gemini` against live upstream OAuth endpoints fails in offline environments or hits vendor usage caps. `scripts/verify_live_hooks.py` isolates `HOME` / `CODEX_HOME` and points each real host binary at an ephemeral localhost mock LLM SSE server, verifying real hook dispatch and blocking without touching global user configs (documented in [docs/PORTABLE_HOOKS_LIVE_VERIFICATION.md](docs/PORTABLE_HOOKS_LIVE_VERIFICATION.md)).

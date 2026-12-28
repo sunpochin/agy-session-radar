@@ -25,7 +25,7 @@ printf '{"hook_event_name":"BeforeTool","session_id":"sess-demo-001","tool_name"
   | python3 scripts/hook_adapter.py --host gemini --event BeforeTool --allow-tool read_file
 ```
 
-> **Phase 1 Scope & Honest Boundary**: Upstream hook schemas across Claude Code, Codex CLI, Gemini CLI, and Antigravity evolve independently. Phase 1 verifies the documented synthetic fixture schemas offline via `tests/test_hook_adapter.py` and does **not** perform live invocation inside Claude Code, Codex CLI, or Gemini CLI binaries, nor does it modify the installed `hooks.json` or `scripts/auto_archive_hook.py`.
+> **Verification Scope & Honest Boundary**: `tests/test_hook_adapter.py` verifies all policy invariants, fail-closed parsing, and capability degradation offline, while `scripts/verify_live_hooks.py` invokes real `claude`, `codex`, and `gemini` CLI binaries against isolated localhost mock LLM SSE servers (never mutating `~/.claude/`, `~/.codex/`, or `~/.gemini/`). Live verification results are recorded in [PORTABLE_HOOKS_LIVE_VERIFICATION.md](./PORTABLE_HOOKS_LIVE_VERIFICATION.md).
 
 ---
 
@@ -160,8 +160,7 @@ All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-
 - **`AfterAgent`** (`Stop`):
   - All decisions (including fail-closed) -> `(0, {"decision": "allow"})` (explicitly permits turn completion; never emits `"deny"`, which would trigger a retry loop).
 - **`SessionStart`**:
-  - `allow` / `noop` -> `(0, {})`
-  - `deny` / `stop` -> degrades explicitly to `(0, {"systemMessage": "..."})` warning (Gemini CLI `SessionStart` ignores `continue: false` / `decision` and cannot block startup; all blocking checks MUST be attached to `BeforeTool`).
+  - All decisions (`allow` / `noop` / `deny` / `stop`) -> `(0, {})` (explicit no-op degradation; Gemini CLI `SessionStart` ignores `continue: false` / `decision` and cannot block startup, so all blocking checks MUST be attached to `BeforeTool`).
 
 ---
 
@@ -192,7 +191,7 @@ All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-
 | `PreToolUse` `ask` interactive confirmation | Degrades fail-closed to `deny` (`exit 2`, `{"decision":"deny"}`) | Native `permissionDecision: "ask"` | Degrades fail-closed to `deny` (`exit 2`, `permissionDecision: "deny"`) | Degrades fail-closed to `deny` (`exit 2`, `decision: "deny"`) |
 | `PreToolUse` `stop` halt | Degrades fail-closed to `deny` (`exit 2`, `{"decision":"deny"}`) | Native `continue: false` + `permissionDecision: "deny"` | Degrades fail-closed to `deny` (`exit 2`, `permissionDecision: "deny"`) | Degrades fail-closed to `deny` (`exit 2`, `decision: "deny"`) |
 | `PostToolUse` advisory feedback (`deny`/`block`) | Degrades to `{}` (strict protojson) | Native `decision: "block"` | Native `decision: "block"` | Native `decision: "deny"` |
-| `SessionStart` blocking (`deny`/`stop`) | Degrades to `{}` (strict protojson) | Native `continue: false` | Degrades to `{}` (enforce on `PreToolUse`) | Degrades to `{"systemMessage": "..."}` warning (cannot block startup; enforce on `BeforeTool`) |
+| `SessionStart` blocking (`deny`/`stop`) | Degrades to `{}` (strict protojson) | Native `continue: false` | Degrades to `{}` (enforce on `PreToolUse`) | Degrades to `{}` (cannot block startup; enforce on `BeforeTool`) |
 | Remediation text on `PreToolUse` `deny` | Written to `stderr` only (never adds non-protojson stdout keys) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr` on exit `2`) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr`) | Top-level `reason` (+ `stderr` on exit `2`) |
 
 ---
@@ -206,7 +205,7 @@ All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-
 4. **Identifier & Bidi Hygiene**: Rejects Unicode `Cc`, `Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp`, variation selectors, and invisible Hangul/Braille fillers before any string normalization.
 5. **ASCII-Safe Wire Output & Zero Side Effects**: Stdout uses `ensure_ascii=True` to avoid `UnicodeEncodeError` fail-open on non-UTF-8 pipes; `scripts/hook_adapter.py` performs zero RPC calls, zero filesystem writes, and zero subprocess invocations.
 
-### Honest Limitations (Phase 1)
-- **Offline Synthetic Verification Only**: All tests in `tests/test_hook_adapter.py` exercise synthetic JSON fixtures matching the documented host contracts above. Live execution inside real Claude Code, Codex CLI, Gemini CLI, or Antigravity runtimes is out of scope for Phase 1.
+### Honest Limitations & Scope
+- **Localhost Mock LLM Backends in Live Hook Verification**: `scripts/verify_live_hooks.py` executes the real `claude`, `codex`, and `gemini` CLI binaries end-to-end with isolated `HOME` / `CODEX_HOME` directories and localhost mock LLM SSE servers so hook firing and tool-call blocking are deterministic without requiring live vendor OAuth or burning API quota.
 - **Upstream Schema Evolution & Field Handling**: Host CLIs may introduce new event names, rename fields, or alter exit-code precedence in future versions. Unknown extra top-level payload fields are ignored during normalization (and recorded by key name in `raw_keys` for auditability), whereas unknown event names and missing or invalid validated fields (such as `session_id`, `tool_name`, `tool_input`, `stop_hook_active`, or conflicting aliases) fail closed by design.
-- **No Existing Hook Migration Yet**: `hooks.json`, `scripts/auto_archive_hook.py`, and `scripts/resume_paused.py` remain untouched in Phase 1 to preserve 100% compatibility with installed plugins.
+- **Existing Plugin Compatibility**: `scripts/auto_archive_hook.py` delegates Antigravity `Stop` / `SessionStart` wire rendering through `scripts/hook_adapter.py` while preserving its O(1) `<5ms` single-stat fast path and strict `{"decision":"stop"}` protojson invariant; `hooks.json` and `scripts/resume_paused.py` remain unchanged for installed plugin compatibility.

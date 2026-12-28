@@ -563,7 +563,7 @@ class TestPolicyAndHostRendering(unittest.TestCase):
             (0, {}),
         )
 
-        # 3. Gemini CLI：BeforeTool ask/stop 皆 fail-closed 降級為 exit 2 + deny；SessionStart 不可阻斷採 systemMessage 警示
+        # 3. Gemini CLI：BeforeTool ask/stop 皆 fail-closed 降級為 exit 2 + deny；SessionStart 不可阻斷明確降級為 (0, {})
         gem_pre = ha.normalize_event("gemini", _make_synthetic_payload("gemini", "PreToolUse"))
         code_g_allow, payload_g_allow = ha.render_host_response(
             "gemini", gem_pre, ha.HookDecision(action="allow", reason="explicit allow")
@@ -587,14 +587,12 @@ class TestPolicyAndHostRendering(unittest.TestCase):
                 self.assertNotIn("continue", payload_g)
 
         gem_ss = ha.normalize_event("gemini", _make_synthetic_payload("gemini", "SessionStart"))
-        for ss_action in ("deny", "stop"):
+        for ss_action in ("allow", "noop", "deny", "stop"):
             code_ss, payload_ss = ha.render_host_response(
                 "gemini", gem_ss, ha.HookDecision(action=ss_action, reason="check")
             )
             self.assertEqual(code_ss, 0)
-            self.assertNotIn("continue", payload_ss)
-            self.assertNotIn("decision", payload_ss)
-            self.assertIn("BeforeTool", payload_ss["systemMessage"])
+            self.assertEqual(payload_ss, {})
 
         # Stop 防無窮迴圈（Claude/Codex -> {}, Gemini AfterAgent -> {"decision":"allow"}）
         for host in ("claude", "codex"):
@@ -775,7 +773,7 @@ class TestCliSubprocessContract(unittest.TestCase):
             self.assertEqual(proc_noop.returncode, 0)
             self.assertEqual(json.loads(proc_noop.stdout.decode("utf-8")), {})
 
-        # PostToolUse 策略 deny 跨宿主渲染；Claude SessionStart 支援 continue:false，Gemini 採 systemMessage 警示
+        # PostToolUse 策略 deny 跨宿主渲染；Claude SessionStart 支援 continue:false，Gemini 降級為 (0, {})
         for host in ("claude", "codex", "gemini"):
             post_ev = ha.normalize_event(host, _make_synthetic_payload(host, "PostToolUse"))
             code_deny, out_deny = ha.render_host_response(
@@ -791,6 +789,120 @@ class TestCliSubprocessContract(unittest.TestCase):
         )
         self.assertEqual(code_stop, 0)
         self.assertIs(out_stop["continue"], False)
+
+
+class TestAutoArchiveAndCapturedWireSchemas(unittest.TestCase):
+    """驗證 auto_archive_hook.py 整合 hook_adapter 後的 O(1) <5ms 效能與真實線材格式相容性。"""
+
+    def test_auto_archive_hook_stop_invariant_and_sub_5ms_latency(self) -> None:
+        import auto_archive_hook as aah
+
+        stop_bytes = json.dumps(
+            {"hookEventName": "Stop", "conversationId": "conv-synth-001"}
+        ).encode("utf-8")
+        # 先暖機一次後量測 20 次平均耗時，確保單次呼叫遠低於 5ms
+        aah.handle_raw_payload(stop_bytes)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            code, payload = aah.handle_raw_payload(stop_bytes)
+            self.assertEqual(code, 0)
+            self.assertEqual(payload, {"decision": "stop"})
+        avg_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
+        self.assertLess(avg_ms, 5.0)
+
+        # SessionStart 與損毀 JSON 皆安全退出
+        self.assertEqual(
+            aah.handle_raw_payload(
+                json.dumps({"hookEventName": "SessionStart", "conversationId": "conv-synth-001"}).encode("utf-8")
+            ),
+            (0, {}),
+        )
+        self.assertEqual(aah.handle_raw_payload(b"{broken"), (0, {}))
+
+    def test_auto_archive_hook_spawns_detached_archiver_on_relay(self) -> None:
+        import tempfile
+        from unittest import mock
+        import auto_archive_hook as aah
+
+        with tempfile.TemporaryDirectory() as tmp:
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            cid = "cid-0123456789abcdef01234567"
+            relay_fp = os.path.join(anc, ".relays", f"relay-{cid}.json")
+            with open(relay_fp, "w", encoding="utf-8") as f:
+                json.dump({"source_cid": cid, "spawned_cid": "cid-ffffffffffffffffffffffff"}, f)
+
+            old_env = os.environ.get("COMPACTION_GUARD_ANCHOR_ROOT")
+            os.environ["COMPACTION_GUARD_ANCHOR_ROOT"] = anc
+            try:
+                with mock.patch.object(aah, "spawn_detached_archiver") as m_spawn:
+                    code, out = aah.handle_raw_payload(
+                        json.dumps({"hookEventName": "Stop", "conversationId": cid}).encode("utf-8")
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(out, {"decision": "stop"})
+                m_spawn.assert_called_once_with(cid, "cid-ffffffffffffffffffffffff")
+            finally:
+                if old_env is None:
+                    os.environ.pop("COMPACTION_GUARD_ANCHOR_ROOT", None)
+                else:
+                    os.environ["COMPACTION_GUARD_ANCHOR_ROOT"] = old_env
+
+    def test_captured_live_wire_schemas_normalize_and_evaluate_cleanly(self) -> None:
+        # 驗證從真實 Claude Code / Codex CLI / Gemini CLI 側錄之線材鍵名集合（純合成值）
+        captured_cases = [
+            (
+                "claude",
+                {
+                    "session_id": "sess-claude-01",
+                    "transcript_path": "/tmp/synth/claude.jsonl",
+                    "cwd": "/tmp/synth/ws",
+                    "prompt_id": "p-01",
+                    "permission_mode": "bypassPermissions",
+                    "effort": {"level": "medium"},
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo ok"},
+                    "tool_use_id": "toolu_01",
+                },
+                (0, {}),
+            ),
+            (
+                "codex",
+                {
+                    "session_id": "sess-codex-01",
+                    "turn_id": "turn-01",
+                    "transcript_path": "/tmp/synth/codex.jsonl",
+                    "cwd": "/tmp/synth/ws",
+                    "hook_event_name": "PostToolUse",
+                    "model": "gpt-5",
+                    "permission_mode": "bypassPermissions",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo ok"},
+                    "tool_response": "ok\n",
+                    "tool_use_id": "call_01",
+                },
+                (0, {}),
+            ),
+            (
+                "gemini",
+                {
+                    "session_id": "sess-gemini-01",
+                    "transcript_path": "/tmp/synth/gemini.json",
+                    "cwd": "/tmp/synth/ws",
+                    "hook_event_name": "AfterAgent",
+                    "timestamp": "2026-12-28T21:21:47.444Z",
+                    "prompt": "Run echo ok",
+                    "prompt_response": "[no response text]",
+                    "stop_hook_active": False,
+                },
+                (0, {"decision": "allow"}),
+            ),
+        ]
+        for host, payload, expected in captured_cases:
+            with self.subTest(captured_host=host):
+                code, out, _ = ha.process_hook_bytes(host, json.dumps(payload).encode("utf-8"))
+                self.assertEqual((code, out), expected)
 
 
 if __name__ == "__main__":

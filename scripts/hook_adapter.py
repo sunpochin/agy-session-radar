@@ -1228,12 +1228,7 @@ def render_host_response(
         # Gemini AfterAgent：回傳 {"decision":"allow"} 允許結束；回傳 deny 會強制重試造成無窮迴圈
         return (0, {"decision": "allow"})
     if canonical_event == "SessionStart":
-        # Gemini CLI SessionStart 無法阻斷啟動（會忽略 continue:false / decision）；採安全警示降級，阻斷必須掛載於 BeforeTool
-        if action in ("deny", "stop"):
-            warning = _sanitize_text(
-                f"Gemini SessionStart cannot block startup; enforce blocking rules on BeforeTool. {msg}"
-            )
-            return (0, {"systemMessage": warning})
+        # Gemini CLI SessionStart 無法阻斷啟動（會忽略 continue:false / decision）；一律明確降級為 (0, {}) noop，強制檢查應掛載於 BeforeTool
         return (0, {})
     if canonical_event == "PostToolUse":
         if action == "deny":
