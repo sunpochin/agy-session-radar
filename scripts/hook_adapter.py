@@ -1,0 +1,1132 @@
+#!/usr/bin/env python3
+"""
+檔案用途：提供跨宿主（Antigravity / Claude Code / Codex CLI / Gemini CLI）可攜式 Lifecycle Hook 轉接層，負責嚴格邊界讀取、重複鍵拒絕、事件正規化、純函式策略評估與宿主原生回應序列化；所在層：scripts/；主要關聯：docs/PORTABLE_HOOKS_SPEC.md、tests/test_hook_adapter.py、scripts/auto_archive_hook.py、hooks.json。
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import re
+import sys
+from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import unicodedata
+
+SCHEMA_VERSION = "portable-hook-envelope/v1"
+# 與 TECHNICAL.md 的 MAX_RPC_BYTES 一致，防止惡意或失控 stdin 撐爆記憶體
+MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_IDENTIFIER_LEN = 256
+MAX_PATH_LEN = 4096
+MAX_REASON_LEN = 1024
+MAX_JSON_DEPTH = 32
+MAX_INPUT_WALK_DEPTH = 16
+MAX_INPUT_WALK_NODES = 1024
+
+SUPPORTED_HOSTS = frozenset({"antigravity", "claude", "codex", "gemini"})
+CANONICAL_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SessionStart"})
+CANONICAL_DECISIONS = frozenset({"allow", "deny", "ask", "stop", "noop"})
+
+# 各宿主原生事件名稱對應到中立事件；僅接受各宿主明確支援的名稱，避免跨宿主語意混淆
+HOST_EVENT_TO_CANONICAL: Dict[str, Dict[str, str]] = {
+    "antigravity": {
+        "PreToolUse": "PreToolUse",
+        "PostToolUse": "PostToolUse",
+        "Stop": "Stop",
+        "SessionStart": "SessionStart",
+    },
+    "claude": {
+        "PreToolUse": "PreToolUse",
+        "PostToolUse": "PostToolUse",
+        "Stop": "Stop",
+        "SessionStart": "SessionStart",
+    },
+    "codex": {
+        "PreToolUse": "PreToolUse",
+        "PostToolUse": "PostToolUse",
+        "Stop": "Stop",
+        "SessionStart": "SessionStart",
+    },
+    "gemini": {
+        "BeforeTool": "PreToolUse",
+        "AfterTool": "PostToolUse",
+        "AfterAgent": "Stop",
+        "SessionStart": "SessionStart",
+    },
+}
+
+CANONICAL_TO_HOST_EVENT: Dict[str, Dict[str, str]] = {
+    host: {canonical: native for native, canonical in mapping.items()}
+    for host, mapping in HOST_EVENT_TO_CANONICAL.items()
+}
+
+# 額外封鎖常見視覺空白 / 偽裝字元，避免工具名或 session_id 遭 homoglyph / 隱形填充繞過策略比對
+_EXTRA_INVISIBLE_CODEPOINTS = frozenset(
+    {
+        0x115F,  # HANGUL CHOSEONG FILLER
+        0x1160,  # HANGUL JUNGSEONG FILLER
+        0x2800,  # BRAILLE PATTERN BLANK
+        0x3164,  # HANGUL FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
+    }
+)
+
+
+class HookAdapterError(ValueError):
+    """轉接層驗證或解析失敗的基底例外，呼叫端一律以 fail-closed 處置。"""
+
+
+class UnsupportedHostError(HookAdapterError):
+    """宿主不在明確白名單內時拋出。"""
+
+
+class PayloadTooLargeError(HookAdapterError):
+    """輸入位元組超過 MAX_PAYLOAD_BYTES 上限時拋出。"""
+
+
+class MalformedPayloadError(HookAdapterError):
+    """輸入非合法 UTF-8、非嚴格 JSON 物件或型別不符時拋出。"""
+
+
+class DuplicateKeyError(MalformedPayloadError):
+    """JSON 物件含重複鍵時拋出，防止前解析器與後評估器讀到不同值（key-shadowing）。"""
+
+
+class UnknownEventError(HookAdapterError):
+    """事件名稱不在該宿主允許清單內時拋出。"""
+
+
+class MissingFieldError(HookAdapterError):
+    """缺少必要欄位（如 session_id / conversationId 或 tool_name）時拋出。"""
+
+
+class InvalidIdentifierError(HookAdapterError):
+    """識別字包含控制字元、雙向排版字元、隱形字元、空白或超長時拋出。"""
+
+
+class PolicyEvaluationError(HookAdapterError):
+    """策略物件不合法或工具輸入結構超出安全遍歷上限時拋出。"""
+
+
+@dataclass(frozen=True)
+class NormalizedHookEvent:
+    """跨宿主中立的 Lifecycle Hook 事件封套（純資料、無 I/O）。"""
+
+    host: str
+    event: str
+    native_event: str
+    session_id: str
+    tool_name: Optional[str] = None
+    tool_input: Optional[Dict[str, Any]] = None
+    tool_output: Any = None
+    tool_use_id: Optional[str] = None
+    cwd: Optional[str] = None
+    stop_hook_active: bool = False
+    reason: Optional[str] = None
+    raw_keys: Tuple[str, ...] = ()
+    schema_version: str = SCHEMA_VERSION
+
+
+@dataclass(frozen=True)
+class HookPolicy:
+    """最小純函式策略定義，供 evaluate_policy_decision 做確定性判定。"""
+
+    default_pre_tool_action: str = "allow"
+    denied_tools: Tuple[str, ...] = ()
+    ask_tools: Tuple[str, ...] = ()
+    allowed_tools: Tuple[str, ...] = ()
+    denied_input_patterns: Tuple[str, ...] = ()
+    ask_input_patterns: Tuple[str, ...] = ()
+    stop_action: str = "stop"
+    post_tool_action: str = "noop"
+    session_start_action: str = "noop"
+    remediation_hint: str = ""
+
+
+@dataclass(frozen=True)
+class HookDecision:
+    """中立決策結果；fail_closed=True 代表因輸入或策略異常而觸發安全預設封鎖。"""
+
+    action: str
+    reason: str
+    remediation: str = ""
+    rule_id: str = "default"
+    fail_closed: bool = False
+
+
+def _is_variation_selector(cp: int) -> bool:
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
+
+
+def contains_invisible_or_control_chars(text: str) -> bool:
+    """檢查字串是否含控制字元、雙向控制碼、隱形格式字元、行分隔符或變體選擇符。"""
+    for ch in text:
+        cp = ord(ch)
+        if cp in _EXTRA_INVISIBLE_CODEPOINTS or _is_variation_selector(cp):
+            return True
+        cat = unicodedata.category(ch)
+        # Cc/Cf 涵蓋 NUL、換行、ANSI ESC、ZWSP、BOM 與 Bidi override/isolate；Zl/Zp 防斷行注入
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+            return True
+    return False
+
+
+def validate_identifier(
+    value: Any,
+    *,
+    field_name: str,
+    required: bool = False,
+    max_len: int = MAX_IDENTIFIER_LEN,
+) -> Optional[str]:
+    """嚴格驗證識別字（session_id / tool_name / tool_use_id），不自動 strip 掩蓋控制字元。"""
+    if value is None:
+        if required:
+            raise MissingFieldError(f"Missing required field: {field_name}")
+        return None
+    if not isinstance(value, str):
+        raise InvalidIdentifierError(f"Field '{field_name}' must be a string")
+    if not value:
+        if required:
+            raise MissingFieldError(f"Empty required field: {field_name}")
+        return None
+    if len(value) > max_len:
+        raise InvalidIdentifierError(f"Field '{field_name}' exceeds max length ({max_len})")
+    # 在任何正規化前先檢查原始字元，防止頭尾空白或隱形字元被靜默吞掉
+    if contains_invisible_or_control_chars(value):
+        raise InvalidIdentifierError(
+            f"Field '{field_name}' contains invisible, bidi, or control characters"
+        )
+    if any(ch.isspace() for ch in value):
+        raise InvalidIdentifierError(f"Field '{field_name}' must not contain whitespace")
+    return value
+
+
+def _validate_safe_path(value: Any, *, field_name: str) -> Optional[str]:
+    """驗證工作目錄路徑：允許一般空格，但嚴格拒絕控制字元、換行與雙向/隱形字元。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise MalformedPayloadError(f"Field '{field_name}' must be a string")
+    if not value:
+        return None
+    if len(value) > MAX_PATH_LEN:
+        raise MalformedPayloadError(f"Field '{field_name}' exceeds max length ({MAX_PATH_LEN})")
+    if contains_invisible_or_control_chars(value):
+        raise InvalidIdentifierError(
+            f"Field '{field_name}' contains invisible, bidi, or control characters"
+        )
+    return value
+
+
+def _sanitize_text(text: str, *, max_len: int = MAX_REASON_LEN) -> str:
+    """清理回應訊息中的控制與隱形字元，確保序列化到宿主訊息欄位時不破壞版面或終端。"""
+    cleaned_chars: List[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if cp in _EXTRA_INVISIBLE_CODEPOINTS or _is_variation_selector(cp):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+            if ch in ("\n", "\r", "\t"):
+                cleaned_chars.append(" ")
+            continue
+        cleaned_chars.append(ch)
+    collapsed = " ".join("".join(cleaned_chars).split())
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 3] + "..."
+    return collapsed
+
+
+def _validate_host(host: Any) -> str:
+    if not isinstance(host, str) or host not in SUPPORTED_HOSTS:
+        raise UnsupportedHostError(
+            f"Unsupported host {host!r}; allowed hosts: {', '.join(sorted(SUPPORTED_HOSTS))}"
+        )
+    return host
+
+
+def _reject_json_constant(token: str) -> Any:
+    # Python json.loads 預設接受 NaN/Infinity，但跨語言 protojson/JSON Schema 皆不合法
+    raise MalformedPayloadError(f"Non-standard JSON constant rejected: {token}")
+
+
+def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DuplicateKeyError(f"Duplicate JSON key rejected: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def read_bounded_bytes(stream: BinaryIO, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
+    """以固定上限分塊讀取二進位串流，超過上限立刻中止而不載入整份超長輸入。"""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise MalformedPayloadError("max_bytes must be a positive integer")
+    chunks: List[bytes] = []
+    total = 0
+    limit = max_bytes + 1
+    while total < limit:
+        chunk = stream.read(min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
+    return b"".join(chunks)
+
+
+def _assert_bounded_json_depth(obj: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """顯式檢查解析後 JSON 結構深度，避免不同 Python 版本的 _json C 堆疊行為不一致。"""
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise MalformedPayloadError(f"JSON nesting exceeds max depth ({max_depth})")
+        if isinstance(current, dict):
+            for value in current.values():
+                if isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+
+
+def parse_strict_json_object(
+    raw: Union[bytes, str],
+    *,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> Dict[str, Any]:
+    """嚴格解析單一 JSON 物件：檢查大小上限、UTF-8、重複鍵、深度上限、非法常數與頂層型別。"""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise MalformedPayloadError("max_bytes must be a positive integer")
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MalformedPayloadError(f"Invalid UTF-8 payload: {exc}") from exc
+    elif isinstance(raw, str):
+        if len(raw.encode("utf-8")) > max_bytes:
+            raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
+        text = raw
+    else:
+        raise MalformedPayloadError("Raw payload must be bytes or str")
+
+    if not text.strip():
+        raise MalformedPayloadError("Empty hook payload")
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except DuplicateKeyError:
+        raise
+    except MalformedPayloadError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise MalformedPayloadError(f"Malformed JSON payload: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise MalformedPayloadError("Hook payload top-level JSON value must be an object")
+    _assert_bounded_json_depth(parsed)
+    return parsed
+
+
+def _get_single_alias(
+    payload: Mapping[str, Any],
+    keys: Sequence[str],
+    *,
+    logical_name: str,
+) -> Any:
+    """讀取欄位並禁止同一語意的多個 camelCase/snake_case 別名同時出現，防止別名夾帶繞過。"""
+    present = [k for k in keys if k in payload]
+    if len(present) > 1:
+        raise MalformedPayloadError(
+            f"Conflicting alias keys for '{logical_name}': {', '.join(present)}"
+        )
+    if not present:
+        return None
+    return payload[present[0]]
+
+
+def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHookEvent:
+    """將各宿主原生 Hook 物件正規化為中立封套（純函式、零 I/O、缺漏即失敗）。"""
+    validated_host = _validate_host(host)
+    if not isinstance(raw_payload, Mapping):
+        raise MalformedPayloadError("raw_payload must be a mapping")
+    if any(not isinstance(k, str) for k in raw_payload.keys()):
+        raise MalformedPayloadError("raw_payload keys must all be strings")
+
+    # 依各宿主實際 wire schema 定義欄位映射，避免模糊猜測造成跨宿主誤判
+    if validated_host == "antigravity":
+        event_raw = _get_single_alias(
+            raw_payload, ("hookEventName", "hook_event_name"), logical_name="event"
+        )
+        session_raw = _get_single_alias(
+            raw_payload, ("conversationId", "conversation_id"), logical_name="session_id"
+        )
+        tool_name_raw = _get_single_alias(
+            raw_payload, ("toolName", "tool_name"), logical_name="tool_name"
+        )
+        tool_input_raw = _get_single_alias(
+            raw_payload, ("toolInput", "tool_input"), logical_name="tool_input"
+        )
+        tool_output_raw = _get_single_alias(
+            raw_payload,
+            ("toolOutput", "tool_output", "toolResponse", "tool_response"),
+            logical_name="tool_output",
+        )
+        tool_use_id_raw = _get_single_alias(
+            raw_payload, ("toolUseId", "tool_use_id"), logical_name="tool_use_id"
+        )
+        cwd_raw = _get_single_alias(
+            raw_payload, ("cwd", "workspacePath", "workspace_path"), logical_name="cwd"
+        )
+        stop_active_raw = _get_single_alias(
+            raw_payload, ("stopHookActive", "stop_hook_active"), logical_name="stop_hook_active"
+        )
+        reason_raw = _get_single_alias(raw_payload, ("reason", "source"), logical_name="reason")
+    else:
+        # Claude Code、Codex CLI、Gemini CLI 均採 snake_case 欄位（Gemini 以事件名稱區分）
+        event_raw = raw_payload.get("hook_event_name")
+        session_raw = raw_payload.get("session_id")
+        tool_name_raw = raw_payload.get("tool_name")
+        tool_input_raw = raw_payload.get("tool_input")
+        tool_output_raw = _get_single_alias(
+            raw_payload, ("tool_response", "tool_output"), logical_name="tool_output"
+        )
+        tool_use_id_raw = raw_payload.get("tool_use_id")
+        cwd_raw = raw_payload.get("cwd")
+        stop_active_raw = raw_payload.get("stop_hook_active")
+        reason_raw = _get_single_alias(raw_payload, ("reason", "source"), logical_name="reason")
+
+    native_event = validate_identifier(event_raw, field_name="event", required=True)
+    assert native_event is not None  # required=True 保證非 None
+    host_event_map = HOST_EVENT_TO_CANONICAL[validated_host]
+    if native_event not in host_event_map:
+        raise UnknownEventError(
+            f"Unknown event {native_event!r} for host {validated_host!r}"
+        )
+    canonical_event = host_event_map[native_event]
+
+    session_id = validate_identifier(session_raw, field_name="session_id", required=True)
+    assert session_id is not None
+
+    is_tool_event = canonical_event in ("PreToolUse", "PostToolUse")
+    tool_name = validate_identifier(
+        tool_name_raw, field_name="tool_name", required=is_tool_event
+    )
+
+    tool_input: Optional[Dict[str, Any]]
+    if tool_input_raw is None:
+        tool_input = {} if is_tool_event else None
+    elif isinstance(tool_input_raw, dict):
+        # 淺複製避免呼叫端在後續修改原始 dict 影響已正規化物件
+        tool_input = dict(tool_input_raw)
+    else:
+        raise MalformedPayloadError("Field 'tool_input' must be a JSON object")
+
+    tool_use_id = validate_identifier(tool_use_id_raw, field_name="tool_use_id", required=False)
+    cwd = _validate_safe_path(cwd_raw, field_name="cwd")
+
+    if stop_active_raw is None:
+        stop_hook_active = False
+    elif isinstance(stop_active_raw, bool):
+        stop_hook_active = stop_active_raw
+    else:
+        # 嚴格拒絕字串 "false" 等真值陷阱
+        raise MalformedPayloadError("Field 'stop_hook_active' must be a boolean")
+
+    if reason_raw is None:
+        reason = None
+    elif isinstance(reason_raw, str):
+        reason = _sanitize_text(reason_raw)
+    else:
+        raise MalformedPayloadError("Field 'reason' must be a string")
+
+    raw_keys = tuple(sorted(str(k) for k in raw_payload.keys()))
+
+    return NormalizedHookEvent(
+        host=validated_host,
+        event=canonical_event,
+        native_event=native_event,
+        session_id=session_id,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=tool_output_raw if canonical_event == "PostToolUse" else None,
+        tool_use_id=tool_use_id,
+        cwd=cwd,
+        stop_hook_active=stop_hook_active,
+        reason=reason,
+        raw_keys=raw_keys,
+    )
+
+
+def _fail_closed_decision(
+    canonical_event: Optional[str],
+    reason: str,
+    *,
+    rule_id: str,
+    remediation: str = "",
+) -> HookDecision:
+    """依事件型別選擇最安全的失敗封閉決策：PreToolUse 必 deny、Stop 必安全停止不循環。"""
+    clean_reason = _sanitize_text(reason)
+    clean_remediation = _sanitize_text(remediation) if remediation else ""
+    if canonical_event == "Stop":
+        return HookDecision(
+            action="stop",
+            reason=clean_reason,
+            remediation=clean_remediation
+            or "Halt turn safely without retrying; inspect hook payload logs.",
+            rule_id=rule_id,
+            fail_closed=True,
+        )
+    if canonical_event in ("PostToolUse", "SessionStart"):
+        return HookDecision(
+            action="noop",
+            reason=clean_reason,
+            remediation=clean_remediation
+            or "No-op fallback applied; inspect hook input schema and adapter diagnostics.",
+            rule_id=rule_id,
+            fail_closed=True,
+        )
+    # 未知事件或 PreToolUse 一律視為高風險工具授權邊界，拒絕放行
+    return HookDecision(
+        action="deny",
+        reason=clean_reason,
+        remediation=clean_remediation
+        or "Tool call blocked fail-closed; fix malformed hook payload or policy configuration.",
+        rule_id=rule_id,
+        fail_closed=True,
+    )
+
+
+def _validate_policy(policy: Any) -> HookPolicy:
+    """驗證策略物件欄位與型別；支援 HookPolicy 或嚴格鍵值 dict，違法即拋錯由呼叫端 fail-closed。"""
+    allowed_fields = {
+        "default_pre_tool_action",
+        "denied_tools",
+        "ask_tools",
+        "allowed_tools",
+        "denied_input_patterns",
+        "ask_input_patterns",
+        "stop_action",
+        "post_tool_action",
+        "session_start_action",
+        "remediation_hint",
+    }
+    if isinstance(policy, Mapping):
+        unknown_keys = set(policy.keys()) - allowed_fields
+        if unknown_keys:
+            raise PolicyEvaluationError(
+                f"Unknown policy fields: {', '.join(sorted(str(k) for k in unknown_keys))}"
+            )
+        kwargs: Dict[str, Any] = {}
+        for k, v in policy.items():
+            if k in (
+                "denied_tools",
+                "ask_tools",
+                "allowed_tools",
+                "denied_input_patterns",
+                "ask_input_patterns",
+            ):
+                if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
+                    raise PolicyEvaluationError(f"Policy field '{k}' must be a sequence of strings")
+                kwargs[k] = tuple(v)
+            else:
+                kwargs[k] = v
+        try:
+            policy_obj = HookPolicy(**kwargs)
+        except TypeError as exc:
+            raise PolicyEvaluationError(f"Invalid policy definition: {exc}") from exc
+    elif isinstance(policy, HookPolicy):
+        policy_obj = policy
+    else:
+        raise PolicyEvaluationError("Policy must be a HookPolicy or mapping")
+
+    if policy_obj.default_pre_tool_action not in ("allow", "deny", "ask"):
+        raise PolicyEvaluationError(
+            f"Invalid default_pre_tool_action: {policy_obj.default_pre_tool_action!r}"
+        )
+    if policy_obj.stop_action not in ("stop", "noop"):
+        raise PolicyEvaluationError(f"Invalid stop_action: {policy_obj.stop_action!r}")
+    if policy_obj.post_tool_action not in ("noop", "allow", "deny", "stop"):
+        raise PolicyEvaluationError(f"Invalid post_tool_action: {policy_obj.post_tool_action!r}")
+    if policy_obj.session_start_action not in ("noop", "allow", "deny", "stop"):
+        raise PolicyEvaluationError(
+            f"Invalid session_start_action: {policy_obj.session_start_action!r}"
+        )
+    if not isinstance(policy_obj.remediation_hint, str):
+        raise PolicyEvaluationError("remediation_hint must be a string")
+
+    for seq_name in ("denied_tools", "ask_tools", "allowed_tools"):
+        seq = getattr(policy_obj, seq_name)
+        if isinstance(seq, (str, bytes)) or not isinstance(seq, Sequence):
+            raise PolicyEvaluationError(f"Policy field '{seq_name}' must be a sequence of strings")
+        for item in seq:
+            validate_identifier(item, field_name=seq_name, required=True)
+
+    for pat_name in ("denied_input_patterns", "ask_input_patterns"):
+        pats = getattr(policy_obj, pat_name)
+        if isinstance(pats, (str, bytes)) or not isinstance(pats, Sequence):
+            raise PolicyEvaluationError(f"Policy field '{pat_name}' must be a sequence of strings")
+        for pat in pats:
+            if not isinstance(pat, str) or not pat:
+                raise PolicyEvaluationError(f"Policy field '{pat_name}' entries must be non-empty strings")
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise PolicyEvaluationError(f"Invalid regex in '{pat_name}': {exc}") from exc
+
+    return policy_obj
+
+
+def _strip_invisible_for_matching(text: str) -> str:
+    """移除零寬與雙向隱形字元產出比對副本，防止攻擊者在危險指令中插入 ZWSP 繞過正則檢查。"""
+    return "".join(
+        ch
+        for ch in text
+        if ord(ch) not in _EXTRA_INVISIBLE_CODEPOINTS
+        and not _is_variation_selector(ord(ch))
+        and unicodedata.category(ch) != "Cf"
+    )
+
+
+def _extract_input_strings(
+    obj: Any,
+    *,
+    max_depth: int = MAX_INPUT_WALK_DEPTH,
+    max_nodes: int = MAX_INPUT_WALK_NODES,
+) -> List[str]:
+    """以顯式堆疊遍歷 tool_input 葉節點字串，防深層遞迴與大型物件造成 DoS。"""
+    results: List[str] = []
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    visited = 0
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PolicyEvaluationError(f"tool_input nesting exceeds max depth ({max_depth})")
+        visited += 1
+        if visited > max_nodes:
+            raise PolicyEvaluationError(f"tool_input node count exceeds max limit ({max_nodes})")
+        if isinstance(current, str):
+            results.append(current)
+            stripped = _strip_invisible_for_matching(current)
+            if stripped != current:
+                results.append(stripped)
+        elif isinstance(current, dict):
+            for k, v in current.items():
+                if isinstance(k, str):
+                    results.append(k)
+                stack.append((v, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                stack.append((item, depth + 1))
+    return results
+
+
+def _validate_normalized_event(event: Any) -> NormalizedHookEvent:
+    """再次驗證傳入策略評估的事件物件，避免呼叫端手動建構缺漏欄位的實例繞過防護。"""
+    if not isinstance(event, NormalizedHookEvent):
+        raise MalformedPayloadError("event must be a NormalizedHookEvent")
+    _validate_host(event.host)
+    if event.event not in CANONICAL_EVENTS:
+        raise UnknownEventError(f"Invalid canonical event: {event.event!r}")
+    validate_identifier(event.session_id, field_name="session_id", required=True)
+    if event.event in ("PreToolUse", "PostToolUse"):
+        validate_identifier(event.tool_name, field_name="tool_name", required=True)
+        if event.tool_input is not None and not isinstance(event.tool_input, dict):
+            raise MalformedPayloadError("tool_input must be a dict")
+    if not isinstance(event.stop_hook_active, bool):
+        raise MalformedPayloadError("stop_hook_active must be a bool")
+    return event
+
+
+def evaluate_policy_decision(
+    event: Any,
+    policy: Any,
+) -> HookDecision:
+    """純函式策略評估：支援 allow/deny/ask/stop/noop 與補救提示，遇無效輸入或策略一律 fail-closed。"""
+    event_hint = event.event if isinstance(event, NormalizedHookEvent) and isinstance(event.event, str) else None
+    if event_hint not in CANONICAL_EVENTS:
+        event_hint = None
+
+    try:
+        valid_event = _validate_normalized_event(event)
+    except HookAdapterError as exc:
+        return _fail_closed_decision(
+            event_hint,
+            f"Invalid hook event: {exc}",
+            rule_id="fail_closed_invalid_event",
+        )
+
+    try:
+        valid_policy = _validate_policy(policy)
+    except HookAdapterError as exc:
+        return _fail_closed_decision(
+            valid_event.event,
+            f"Invalid hook policy: {exc}",
+            rule_id="fail_closed_invalid_policy",
+        )
+
+    hint = _sanitize_text(valid_policy.remediation_hint) if valid_policy.remediation_hint else ""
+
+    if valid_event.event == "PreToolUse":
+        tool_name = valid_event.tool_name or ""
+        # 優先順序：deny 工具 > deny 輸入樣式 > ask 工具 > ask 輸入樣式 > allowlist > 預設動作
+        if tool_name in valid_policy.denied_tools:
+            return HookDecision(
+                action="deny",
+                reason=f"Tool '{tool_name}' is denied by policy.",
+                remediation=hint or f"Do not invoke '{tool_name}'; use an approved alternative.",
+                rule_id="policy_denied_tool",
+            )
+
+        try:
+            input_strings = _extract_input_strings(valid_event.tool_input or {})
+        except PolicyEvaluationError as exc:
+            return _fail_closed_decision(
+                "PreToolUse",
+                f"Unable to inspect tool_input safely: {exc}",
+                rule_id="fail_closed_input_inspection",
+            )
+
+        for pat in valid_policy.denied_input_patterns:
+            rx = re.compile(pat)
+            if any(rx.search(val) for val in input_strings):
+                return HookDecision(
+                    action="deny",
+                    reason=f"Tool '{tool_name}' input matched denied pattern.",
+                    remediation=hint or "Remove restricted arguments or obtain explicit manual approval.",
+                    rule_id="policy_denied_input_pattern",
+                )
+
+        if tool_name in valid_policy.ask_tools:
+            return HookDecision(
+                action="ask",
+                reason=f"Tool '{tool_name}' requires user confirmation.",
+                remediation=hint or f"Confirm before executing '{tool_name}'.",
+                rule_id="policy_ask_tool",
+            )
+
+        for pat in valid_policy.ask_input_patterns:
+            rx = re.compile(pat)
+            if any(rx.search(val) for val in input_strings):
+                return HookDecision(
+                    action="ask",
+                    reason=f"Tool '{tool_name}' input requires user confirmation.",
+                    remediation=hint or "Review the flagged tool arguments before proceeding.",
+                    rule_id="policy_ask_input_pattern",
+                )
+
+        if tool_name in valid_policy.allowed_tools:
+            return HookDecision(
+                action="allow",
+                reason=f"Tool '{tool_name}' explicitly allowed by policy.",
+                rule_id="policy_allowed_tool",
+            )
+
+        default_action = valid_policy.default_pre_tool_action
+        if default_action == "deny":
+            return HookDecision(
+                action="deny",
+                reason=f"Tool '{tool_name}' denied by default PreToolUse policy.",
+                remediation=hint or f"Add '{tool_name}' to allowed_tools if execution is intended.",
+                rule_id="policy_default_deny",
+            )
+        if default_action == "ask":
+            return HookDecision(
+                action="ask",
+                reason=f"Tool '{tool_name}' requires confirmation under default policy.",
+                remediation=hint or f"Approve or reject '{tool_name}' interactively.",
+                rule_id="policy_default_ask",
+            )
+        return HookDecision(
+            action="allow",
+            reason=f"Tool '{tool_name}' allowed under default policy.",
+            rule_id="policy_default_allow",
+        )
+
+    if valid_event.event == "Stop":
+        # 防循環保護：stop_hook_active=True 時無條件回傳 stop，絕不觸發再次續跑
+        if valid_event.stop_hook_active:
+            return HookDecision(
+                action="stop",
+                reason="Stop hook already active; halting to prevent infinite loop.",
+                remediation="Allow agent turn to terminate.",
+                rule_id="stop_anti_loop",
+            )
+        return HookDecision(
+            action=valid_policy.stop_action,
+            reason="Safe stop acknowledged.",
+            rule_id="stop_default",
+        )
+
+    if valid_event.event == "PostToolUse":
+        return HookDecision(
+            action=valid_policy.post_tool_action,
+            reason="PostToolUse evaluated.",
+            remediation=hint if valid_policy.post_tool_action in ("deny", "stop") else "",
+            rule_id="post_tool_default",
+        )
+
+    return HookDecision(
+        action=valid_policy.session_start_action,
+        reason="SessionStart evaluated.",
+        remediation=hint if valid_policy.session_start_action in ("deny", "stop") else "",
+        rule_id="session_start_default",
+    )
+
+
+def _format_decision_message(decision: HookDecision) -> str:
+    reason = _sanitize_text(decision.reason)
+    remediation = _sanitize_text(decision.remediation)
+    if reason and remediation and remediation not in reason:
+        return _sanitize_text(f"{reason} Remediation: {remediation}")
+    return reason or remediation
+
+
+def render_host_response(
+    host: str,
+    event: Union[NormalizedHookEvent, str],
+    decision: HookDecision,
+) -> Tuple[int, Dict[str, Any]]:
+    """將中立決策序列化為各宿主精確 wire contract（回傳 (exit_code, json_payload)）。"""
+    validated_host = _validate_host(host)
+
+    if isinstance(event, NormalizedHookEvent):
+        canonical_event = event.event
+    elif isinstance(event, str) and event in CANONICAL_EVENTS:
+        canonical_event = event
+    else:
+        canonical_event = "PreToolUse"
+        decision = _fail_closed_decision(
+            "PreToolUse",
+            "Unknown canonical event supplied to render_host_response.",
+            rule_id="fail_closed_render_event",
+        )
+
+    if not isinstance(decision, HookDecision) or decision.action not in CANONICAL_DECISIONS:
+        decision = _fail_closed_decision(
+            canonical_event,
+            "Invalid HookDecision supplied to render_host_response.",
+            rule_id="fail_closed_render_decision",
+        )
+
+    action = decision.action
+    msg = _format_decision_message(decision)
+
+    # 1. Antigravity：嚴格 protojson，禁止輸出任何未定義欄位；Stop 永遠輸出 {"decision":"stop"}
+    if validated_host == "antigravity":
+        if canonical_event == "Stop":
+            # 不變量：無論決策為何，Antigravity Stop 永遠只輸出 {"decision":"stop"}，杜絕 parse error 與無窮迴圈
+            return (0, {"decision": "stop"})
+        if canonical_event == "SessionStart":
+            return (0, {})
+        if canonical_event == "PostToolUse":
+            return (0, {})
+        # PreToolUse：allow/noop 採空物件放行；deny/stop/ask（降級為 deny）皆以 exit 2 + 精簡 protojson 阻斷
+        if action in ("allow", "noop"):
+            return (0, {})
+        return (2, {"decision": "deny"})
+
+    # 2. Claude Code & 3. Codex CLI：共用 hooks.json JSON 介面（PreToolUse 用 hookSpecificOutput）
+    if validated_host in ("claude", "codex"):
+        if canonical_event == "Stop":
+            # Claude/Codex 語意與 Antigravity 相反：回傳 {} (exit 0) 才是允許停止；回傳 block 會強制續跑造成迴圈
+            return (0, {})
+        if canonical_event == "SessionStart":
+            if action in ("deny", "stop"):
+                return (0, {"continue": False, "stopReason": msg or "SessionStart stopped by policy."})
+            return (0, {})
+        if canonical_event == "PostToolUse":
+            if action == "deny":
+                return (0, {"decision": "block", "reason": msg or "PostToolUse flagged by policy."})
+            if action == "stop":
+                return (0, {"continue": False, "stopReason": msg or "Stopped after tool execution."})
+            return (0, {})
+        # PreToolUse
+        if action == "noop":
+            return (0, {})
+        if action == "allow":
+            out: Dict[str, Any] = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                }
+            }
+            if msg:
+                out["hookSpecificOutput"]["permissionDecisionReason"] = msg
+            return (0, out)
+        if action == "ask":
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": msg or "User confirmation required.",
+                }
+            }
+            return (0, out)
+        if action == "stop":
+            out = {
+                "continue": False,
+                "stopReason": msg or "Execution halted by PreToolUse policy.",
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": msg or "Execution halted by PreToolUse policy.",
+                },
+            }
+            return (2 if decision.fail_closed else 0, out)
+        # deny
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": msg or "Tool call denied by policy.",
+            }
+        }
+        return (2 if decision.fail_closed else 0, out)
+
+    # 4. Gemini CLI：BeforeTool / AfterTool / AfterAgent / SessionStart 頂層 decision 格式
+    if canonical_event == "Stop":
+        # Gemini AfterAgent：回傳 {"decision":"allow"} 允許結束；回傳 deny 會強制重試造成無窮迴圈
+        return (0, {"decision": "allow"})
+    if canonical_event == "SessionStart":
+        if action in ("deny", "stop"):
+            return (0, {"continue": False, "stopReason": msg or "SessionStart stopped by policy."})
+        return (0, {})
+    if canonical_event == "PostToolUse":
+        if action == "deny":
+            return (0, {"decision": "deny", "reason": msg or "AfterTool flagged by policy."})
+        if action == "stop":
+            return (0, {"continue": False, "stopReason": msg or "Stopped after tool execution."})
+        return (0, {})
+    # BeforeTool (PreToolUse)
+    if action == "noop":
+        return (0, {})
+    if action == "allow":
+        payload: Dict[str, Any] = {"decision": "allow"}
+        if msg:
+            payload["reason"] = msg
+        return (0, payload)
+    if action == "ask":
+        return (0, {"decision": "ask", "reason": msg or "User confirmation required."})
+    if action == "stop":
+        return (
+            2 if decision.fail_closed else 0,
+            {
+                "continue": False,
+                "stopReason": msg or "Execution halted by BeforeTool policy.",
+                "decision": "deny",
+                "reason": msg or "Execution halted by BeforeTool policy.",
+            },
+        )
+    return (
+        2 if decision.fail_closed else 0,
+        {"decision": "deny", "reason": msg or "Tool call denied by policy."},
+    )
+
+
+def resolve_fallback_event(host: str, event_arg: Optional[str]) -> str:
+    """解析 CLI --event 備援事件（接受中立名稱或宿主原生名稱），未提供時預設最高風險 PreToolUse。"""
+    validated_host = _validate_host(host)
+    if event_arg is None:
+        return "PreToolUse"
+    clean = validate_identifier(event_arg, field_name="event", required=True)
+    assert clean is not None
+    if clean in CANONICAL_EVENTS:
+        return clean
+    host_map = HOST_EVENT_TO_CANONICAL[validated_host]
+    if clean in host_map:
+        return host_map[clean]
+    raise UnknownEventError(f"Invalid fallback event {event_arg!r} for host {validated_host!r}")
+
+
+def process_hook_bytes(
+    host: str,
+    raw_bytes: bytes,
+    *,
+    policy: Optional[Union[HookPolicy, Mapping[str, Any]]] = None,
+    fallback_event: Optional[str] = None,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> Tuple[int, Dict[str, Any], HookDecision]:
+    """端到端純處理流程：嚴格解析 -> 正規化 -> 策略評估 -> 宿主回應序列化（零副作用）。"""
+    validated_host = _validate_host(host)
+    try:
+        safe_fallback = resolve_fallback_event(validated_host, fallback_event)
+    except HookAdapterError as exc:
+        decision = _fail_closed_decision(
+            "PreToolUse",
+            f"Invalid fallback event: {exc}",
+            rule_id="fail_closed_invalid_fallback_event",
+        )
+        code, payload = render_host_response(validated_host, "PreToolUse", decision)
+        return (code, payload, decision)
+
+    effective_policy: Union[HookPolicy, Mapping[str, Any]] = HookPolicy() if policy is None else policy
+
+    try:
+        parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
+        normalized = normalize_event(validated_host, parsed)
+    except HookAdapterError as exc:
+        decision = _fail_closed_decision(
+            safe_fallback,
+            f"Hook payload rejected fail-closed: {exc}",
+            rule_id="fail_closed_payload_error",
+        )
+        code, payload = render_host_response(validated_host, safe_fallback, decision)
+        return (code, payload, decision)
+
+    decision = evaluate_policy_decision(normalized, effective_policy)
+    code, payload = render_host_response(validated_host, normalized, decision)
+    return (code, payload, decision)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hook_adapter.py",
+        description="Portable, zero-dependency, fail-closed Lifecycle Hook adapter across Antigravity, Claude Code, Codex CLI, and Gemini CLI.",
+    )
+    parser.add_argument(
+        "--host",
+        required=True,
+        help="Target host wire protocol (antigravity, claude, codex, gemini).",
+    )
+    parser.add_argument(
+        "--event",
+        default=None,
+        help="Fallback canonical or host-native event used when stdin is malformed/oversized.",
+    )
+    parser.add_argument(
+        "--default-pre-tool",
+        default="allow",
+        choices=("allow", "deny", "ask"),
+        help="Default decision for PreToolUse when no explicit rule matches (default: allow).",
+    )
+    parser.add_argument(
+        "--deny-tool",
+        action="append",
+        default=[],
+        help="Tool name to deny on PreToolUse (repeatable).",
+    )
+    parser.add_argument(
+        "--ask-tool",
+        action="append",
+        default=[],
+        help="Tool name requiring confirmation on PreToolUse (repeatable).",
+    )
+    parser.add_argument(
+        "--allow-tool",
+        action="append",
+        default=[],
+        help="Tool name explicitly allowed on PreToolUse (repeatable).",
+    )
+    parser.add_argument(
+        "--deny-pattern",
+        action="append",
+        default=[],
+        help="Regex pattern denied when matched in PreToolUse tool_input (repeatable).",
+    )
+    parser.add_argument(
+        "--ask-pattern",
+        action="append",
+        default=[],
+        help="Regex pattern escalated to ask when matched in PreToolUse tool_input (repeatable).",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=MAX_PAYLOAD_BYTES,
+        help=f"Maximum stdin payload bytes (1..{MAX_PAYLOAD_BYTES}, default: {MAX_PAYLOAD_BYTES}).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_arg_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if args.host not in SUPPORTED_HOSTS:
+        sys.stderr.write(
+            f"Unsupported host {args.host!r}; expected one of: {', '.join(sorted(SUPPORTED_HOSTS))}\n"
+        )
+        return 2
+
+    try:
+        safe_fallback = resolve_fallback_event(args.host, args.event)
+    except HookAdapterError as exc:
+        decision = _fail_closed_decision(
+            "PreToolUse",
+            f"Invalid --event argument: {exc}",
+            rule_id="fail_closed_invalid_fallback_event",
+        )
+        code, payload = render_host_response(args.host, "PreToolUse", decision)
+        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(_format_decision_message(decision) + "\n")
+        return code
+
+    if args.max_bytes <= 0 or args.max_bytes > MAX_PAYLOAD_BYTES:
+        decision = _fail_closed_decision(
+            safe_fallback,
+            f"--max-bytes must be between 1 and {MAX_PAYLOAD_BYTES}.",
+            rule_id="fail_closed_invalid_max_bytes",
+        )
+        code, payload = render_host_response(args.host, safe_fallback, decision)
+        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(_format_decision_message(decision) + "\n")
+        return code
+
+    policy = HookPolicy(
+        default_pre_tool_action=args.default_pre_tool,
+        denied_tools=tuple(args.deny_tool),
+        ask_tools=tuple(args.ask_tool),
+        allowed_tools=tuple(args.allow_tool),
+        denied_input_patterns=tuple(args.deny_pattern),
+        ask_input_patterns=tuple(args.ask_pattern),
+    )
+
+    try:
+        raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
+    except HookAdapterError as exc:
+        decision = _fail_closed_decision(
+            safe_fallback,
+            f"Hook stdin rejected fail-closed: {exc}",
+            rule_id="fail_closed_bounded_read",
+        )
+        code, payload = render_host_response(args.host, safe_fallback, decision)
+        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        if code != 0 or decision.fail_closed:
+            sys.stderr.write(_format_decision_message(decision) + "\n")
+        return code
+
+    code, payload, decision = process_hook_bytes(
+        args.host,
+        raw_bytes,
+        policy=policy,
+        fallback_event=safe_fallback,
+        max_bytes=args.max_bytes,
+    )
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if code != 0 or decision.fail_closed:
+        msg = _format_decision_message(decision)
+        if msg:
+            sys.stderr.write(msg + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
