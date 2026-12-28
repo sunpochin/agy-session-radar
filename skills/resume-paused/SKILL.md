@@ -35,10 +35,10 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --scan --mobile
   ```
 
-Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
+Optional read-only cross-layer probe, SVG fleet card, and offline interactive HTML fleet dashboard (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash
-python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg
+python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg --export-html /tmp/fleet.html
 ```
 
 If a terminal sandbox blocks loopback HTTP (`SANDBOX_BLOCKED` / `SERVICE_OFFLINE`

@@ -33,6 +33,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_html as rh  # noqa: E402
 
 MAX_RPC_BYTES = 256 * 1024
 RESUMED_FROM_PREFIX = "resumed-from:"
@@ -2579,6 +2580,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--enrich", action="store_true", help="Opt-in read-only probe for git freshness, Compaction Guard .state-v4, and drift.")
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
+    parser.add_argument("--export-html", default="", help="Write offline interactive HTML fleet dashboard to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
@@ -2651,6 +2653,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         auto_resumable_states=AUTO_RESUMABLE_STATES,
     )
 
+    if args.export_html:
+        html_dir = os.path.dirname(os.path.abspath(args.export_html))
+        if html_dir:
+            os.makedirs(html_dir, exist_ok=True)
+        with open(args.export_html, "w", encoding="utf-8") as html_f:
+            html_f.write(
+                rh.render_fleet_html(
+                    items,
+                    stats,
+                    elapsed_ms,
+                    script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
+                    conflicts_map=conflicts_fallback,
+                )
+            )
+
     if not args.resume:
         if args.json:
             sessions_payload = []
@@ -2680,6 +2699,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
             if args.export_svg:
                 out_obj["svg_path"] = args.export_svg
+            if args.export_html:
+                out_obj["html_path"] = args.export_html
             if args.mobile:
                 out_obj["mobile_brief"] = format_mobile_brief(
                     items,
@@ -2703,6 +2724,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
             if args.export_svg:
                 print(f"\nSVG exported: `{args.export_svg}`")
+            if args.export_html:
+                print(f"\nHTML exported: `{args.export_html}`")
         return 0
 
     try:
@@ -2938,6 +2961,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if args.export_svg:
             out_resume["svg_path"] = args.export_svg
+        if args.export_html:
+            out_resume["html_path"] = args.export_html
         if args.mobile:
             out_resume["mobile_brief"] = format_mobile_resume_results(
                 results,

@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/radar_html.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -89,6 +89,16 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
 
+### 2.9 Zero-Dependency Offline Interactive Fleet HTML Dashboard (`--export-html` / `radar_html.py`)
+
+When managing 15+ active and paused repositories simultaneously, static terminal tables or fixed SVG cards cannot interactively slice by project/state or copy per-session resume commands. `render_fleet_html()` in `scripts/radar_html.py` generates a 100% offline, single-file HTML5 dashboard:
+- **Strict Offline Content Security Policy**: Embeds `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">` with inline CSS and vanilla JS, zero external CDNs/fonts/network requests, and zero inline `on*=` event attributes.
+- **Dual-Context XSS & Encoding Hardening**: Untrusted session fields (`cid`, `title`, `project_name`, `workspace_path`, `reason`, `model`, conflict peers, and enrichment metadata) strip C0/non-character controls and replace lone UTF-16 surrogates before escaping:
+  - HTML markup escapes `&`, `<`, `>`, `"`, `'`, and encodes U+2028/U+2029 as `&#x2028;` / `&#x2029;`.
+  - Embedded JSON inside `<script id="radar-fleet-data" type="application/json">` normalizes non-finite floats (`NaN`/`Inf` -> `0.0`) and escapes `&`, `<`, `>`, `/`, `'`, U+2028, and U+2029 to `\uXXXX` sequences so `</script>`, `<!--`, `-->`, and JS line-terminator vectors can never break out of `<script>`. Client-side filtering uses `hidden` / `textContent` / `setAttribute` exclusively with zero `innerHTML` or `eval` sinks.
+- **Interactive Fleet Controls & Modern Web Patterns**: Includes a FOUC-guarded dark/light theme toggle (`<meta name="color-scheme" content="light dark">` + CSS custom properties + `try/catch`-wrapped `localStorage` for `file://` compatibility), 6-state summary cards, state & project filter pills, live text search, and lineage depth (`gen#N`), worktree conflict (`CONFLICT:<peer>`), and enrichment badges.
+- **Fail-Closed Defensive CID Command Builder**: One-click copy buttons validate CIDs against strict allowlist `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` on both Python generation and client-side clipboard copy (blocking leading-dash flag injection, whitespace/line separators, and shell metacharacters), preserve non-default `--limit` / `--max-age-hours` scope flags, and pair `navigator.clipboard.writeText` with a `readonly` `<textarea>` fallback for local `file://` origins.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -105,6 +115,8 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
    - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
 7. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
    - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.
+8. **Loading External CSS/JS Frameworks or Using `innerHTML` in `--export-html`**:
+   - *Rejected*: External CDN assets fail offline, leak referrer metadata, and widen supply-chain attack surface, while concatenating untrusted conversation titles into client-side `innerHTML` risks DOM XSS. Bundling inline CSS + vanilla JS under `default-src 'none'` with pre-escaped static cards and `\uXXXX`-escaped `application/json` keeps the dashboard 100% offline and XSS-safe.
 
 ## 4. Synthetic 3-Piece Harness Benchmark
 

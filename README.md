@@ -103,9 +103,9 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid a1b2c3d4 --cross-vendor-review --prompt "Continue fixing and re-reviewing"
 
-# 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG export
+# 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG / interactive HTML export
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
-  --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg
+  --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg --export-html /tmp/fleet-dashboard.html
 
 # 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
