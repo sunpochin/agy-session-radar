@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-檔案用途：提供跨宿主（Antigravity / Claude Code / Codex CLI / Gemini CLI）可攜式 Lifecycle Hook 轉接層，負責嚴格邊界讀取、重複鍵拒絕、事件正規化、純函式策略評估與宿主原生回應序列化；所在層：scripts/；主要關聯：docs/PORTABLE_HOOKS_SPEC.md、tests/test_hook_adapter.py、scripts/auto_archive_hook.py、hooks.json。
+檔案用途：提供跨宿主（Antigravity / Claude Code / Codex CLI / Gemini CLI）可攜式 Lifecycle Hook 轉接層，負責嚴格邊界讀取、重複鍵與非有限數值拒絕、靜態 ReDoS 防護、事件正規化、純函式策略評估與宿主原生回應序列化；所在層：scripts/；主要關聯：docs/PORTABLE_HOOKS_SPEC.md、tests/test_hook_adapter.py、scripts/auto_archive_hook.py、hooks.json。
 """
 
 from __future__ import annotations
@@ -8,9 +8,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import re
+import shlex
 import sys
-from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Pattern, Sequence, Tuple, Union
 import unicodedata
 
 SCHEMA_VERSION = "portable-hook-envelope/v1"
@@ -22,10 +24,18 @@ MAX_REASON_LEN = 1024
 MAX_JSON_DEPTH = 32
 MAX_INPUT_WALK_DEPTH = 16
 MAX_INPUT_WALK_NODES = 1024
+MAX_JOINED_STRING_LEN = 16 * 1024
+# 靜態 ReDoS 防護上限，確保單次 Hook 評估遠低於 5 秒超時預算
+MAX_REGEX_LEN = 512
+MAX_REGEX_GROUP_DEPTH = 8
+MAX_REGEX_QUANTIFIER_BOUND = 100
 
 SUPPORTED_HOSTS = frozenset({"antigravity", "claude", "codex", "gemini"})
 CANONICAL_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SessionStart"})
 CANONICAL_DECISIONS = frozenset({"allow", "deny", "ask", "stop", "noop"})
+
+# 區分 JSON 鍵缺席與顯式 null，防止 {"tool_input": null} 混過物件型別檢查
+_MISSING = object()
 
 # 各宿主原生事件名稱對應到中立事件；僅接受各宿主明確支援的名稱，避免跨宿主語意混淆
 HOST_EVENT_TO_CANONICAL: Dict[str, Dict[str, str]] = {
@@ -59,6 +69,12 @@ CANONICAL_TO_HOST_EVENT: Dict[str, Dict[str, str]] = {
     host: {canonical: native for native, canonical in mapping.items()}
     for host, mapping in HOST_EVENT_TO_CANONICAL.items()
 }
+
+# 常見指令鍵與參數鍵配對，用來偵測 {"cmd": "rm", "args": ["-rf", "/"]} 拆分繞過
+_COMMAND_FIELD_NAMES = frozenset(
+    {"command", "cmd", "program", "executable", "bin", "binary", "file", "shell"}
+)
+_ARGS_FIELD_NAMES = frozenset({"args", "arguments", "argv", "flags", "params", "options"})
 
 # 額外封鎖常見視覺空白 / 偽裝字元，避免工具名或 session_id 遭 homoglyph / 隱形填充繞過策略比對
 _EXTRA_INVISIBLE_CODEPOINTS = frozenset(
@@ -105,7 +121,7 @@ class InvalidIdentifierError(HookAdapterError):
 
 
 class PolicyEvaluationError(HookAdapterError):
-    """策略物件不合法或工具輸入結構超出安全遍歷上限時拋出。"""
+    """策略物件不合法、正則存在 ReDoS 風險或工具輸入結構超出安全遍歷上限時拋出。"""
 
 
 @dataclass(frozen=True)
@@ -129,9 +145,9 @@ class NormalizedHookEvent:
 
 @dataclass(frozen=True)
 class HookPolicy:
-    """最小純函式策略定義，供 evaluate_policy_decision 做確定性判定。"""
+    """最小純函式策略定義；default_pre_tool_action 預設為 noop，絕不靜默繞過宿主原生人工確認。"""
 
-    default_pre_tool_action: str = "allow"
+    default_pre_tool_action: str = "noop"
     denied_tools: Tuple[str, ...] = ()
     ask_tools: Tuple[str, ...] = ()
     allowed_tools: Tuple[str, ...] = ()
@@ -250,6 +266,14 @@ def _reject_json_constant(token: str) -> Any:
     raise MalformedPayloadError(f"Non-standard JSON constant rejected: {token}")
 
 
+def _parse_finite_float(token: str) -> float:
+    # 拒絕溢位成 inf/-inf 的浮點數（如 1e999），確保跨語言 JSON 數值邊界一致
+    value = float(token)
+    if not math.isfinite(value):
+        raise MalformedPayloadError(f"Non-finite JSON number rejected: {token}")
+    return value
+
+
 def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     obj: Dict[str, Any] = {}
     for key, value in pairs:
@@ -299,7 +323,7 @@ def parse_strict_json_object(
     *,
     max_bytes: int = MAX_PAYLOAD_BYTES,
 ) -> Dict[str, Any]:
-    """嚴格解析單一 JSON 物件：檢查大小上限、UTF-8、重複鍵、深度上限、非法常數與頂層型別。"""
+    """嚴格解析單一 JSON 物件：檢查大小上限、UTF-8、重複鍵、深度上限、非有限數值與頂層型別。"""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
         raise MalformedPayloadError("max_bytes must be a positive integer")
     if isinstance(raw, bytes):
@@ -324,6 +348,7 @@ def parse_strict_json_object(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
         )
     except DuplicateKeyError:
         raise
@@ -343,6 +368,7 @@ def _get_single_alias(
     keys: Sequence[str],
     *,
     logical_name: str,
+    default: Any = None,
 ) -> Any:
     """讀取欄位並禁止同一語意的多個 camelCase/snake_case 別名同時出現，防止別名夾帶繞過。"""
     present = [k for k in keys if k in payload]
@@ -351,12 +377,12 @@ def _get_single_alias(
             f"Conflicting alias keys for '{logical_name}': {', '.join(present)}"
         )
     if not present:
-        return None
+        return default
     return payload[present[0]]
 
 
 def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHookEvent:
-    """將各宿主原生 Hook 物件正規化為中立封套（純函式、零 I/O、缺漏即失敗）。"""
+    """將各宿主原生 Hook 物件正規化為中立封套（純函式、零 I/O、缺漏或型別不符即失敗）。"""
     validated_host = _validate_host(host)
     if not isinstance(raw_payload, Mapping):
         raise MalformedPayloadError("raw_payload must be a mapping")
@@ -375,7 +401,7 @@ def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHook
             raw_payload, ("toolName", "tool_name"), logical_name="tool_name"
         )
         tool_input_raw = _get_single_alias(
-            raw_payload, ("toolInput", "tool_input"), logical_name="tool_input"
+            raw_payload, ("toolInput", "tool_input"), logical_name="tool_input", default=_MISSING
         )
         tool_output_raw = _get_single_alias(
             raw_payload,
@@ -397,7 +423,7 @@ def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHook
         event_raw = raw_payload.get("hook_event_name")
         session_raw = raw_payload.get("session_id")
         tool_name_raw = raw_payload.get("tool_name")
-        tool_input_raw = raw_payload.get("tool_input")
+        tool_input_raw = raw_payload.get("tool_input", _MISSING)
         tool_output_raw = _get_single_alias(
             raw_payload, ("tool_response", "tool_output"), logical_name="tool_output"
         )
@@ -407,7 +433,7 @@ def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHook
         reason_raw = _get_single_alias(raw_payload, ("reason", "source"), logical_name="reason")
 
     native_event = validate_identifier(event_raw, field_name="event", required=True)
-    assert native_event is not None  # required=True 保證非 None
+    assert native_event is not None
     host_event_map = HOST_EVENT_TO_CANONICAL[validated_host]
     if native_event not in host_event_map:
         raise UnknownEventError(
@@ -424,7 +450,8 @@ def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHook
     )
 
     tool_input: Optional[Dict[str, Any]]
-    if tool_input_raw is None:
+    if tool_input_raw is _MISSING:
+        # 鍵未出現時允許無參數工具預設為空物件，但顯式傳入 null 視為非物件格式錯誤
         tool_input = {} if is_tool_event else None
     elif isinstance(tool_input_raw, dict):
         # 淺複製避免呼叫端在後續修改原始 dict 影響已正規化物件
@@ -450,7 +477,7 @@ def normalize_event(host: str, raw_payload: Mapping[str, Any]) -> NormalizedHook
     else:
         raise MalformedPayloadError("Field 'reason' must be a string")
 
-    raw_keys = tuple(sorted(str(k) for k in raw_payload.keys()))
+    raw_keys = tuple(sorted(raw_payload.keys()))
 
     return NormalizedHookEvent(
         host=validated_host,
@@ -507,8 +534,182 @@ def _fail_closed_decision(
     )
 
 
-def _validate_policy(policy: Any) -> HookPolicy:
-    """驗證策略物件欄位與型別；支援 HookPolicy 或嚴格鍵值 dict，違法即拋錯由呼叫端 fail-closed。"""
+def _parse_brace_quantifier(pattern: str, start: int) -> Optional[Tuple[int, int, Optional[int]]]:
+    """解析 {m}、{m,}、{m,n} 量詞；若非合法量詞語法則回傳 None 視為字面大括號。"""
+    n = len(pattern)
+    i = start + 1
+    if i >= n or not pattern[i].isdigit():
+        return None
+    m_start = i
+    while i < n and pattern[i].isdigit():
+        i += 1
+    min_rep = int(pattern[m_start:i])
+    max_rep: Optional[int] = min_rep
+    if i < n and pattern[i] == ",":
+        i += 1
+        n_start = i
+        while i < n and pattern[i].isdigit():
+            i += 1
+        if i == n_start:
+            max_rep = None
+        else:
+            max_rep = int(pattern[n_start:i])
+    if i >= n or pattern[i] != "}":
+        return None
+    end_idx = i + 1
+    # 吸收惰性 (? ) 或佔有 (+ ) 修飾符
+    if end_idx < n and pattern[end_idx] in ("?", "+"):
+        end_idx += 1
+    return (end_idx, min_rep, max_rep)
+
+
+def _validate_safe_regex(pattern: str) -> Pattern[str]:
+    """靜態驗證正則無巢狀量詞、反向參照或超大重複次數（防 ReDoS 超出 5 秒 Hook 預算），再安全編譯。"""
+    if not isinstance(pattern, str) or not pattern:
+        raise PolicyEvaluationError("Regex pattern must be a non-empty string")
+    if len(pattern) > MAX_REGEX_LEN:
+        raise PolicyEvaluationError(f"Regex pattern exceeds max length ({MAX_REGEX_LEN})")
+
+    # 以線性掃描追蹤括號群組堆疊：精準跳過跳脫字元與 [...] 字元類，不誤殺合法正則
+    stack: List[Dict[str, bool]] = [{"has_quantifier": False, "has_alternation": False}]
+    last_closed_group: Optional[Dict[str, bool]] = None
+    in_char_class = False
+    n = len(pattern)
+    i = 0
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise PolicyEvaluationError("Trailing backslash in regex pattern")
+            nxt = pattern[i + 1]
+            # 反向參照（\1..\9）會讓正則匹配退化為 NP-complete，一律拒絕
+            if not in_char_class and nxt.isdigit() and nxt != "0":
+                raise PolicyEvaluationError("Regex backreferences are disallowed for ReDoS safety")
+            last_closed_group = None
+            i += 2
+            continue
+
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            last_closed_group = None
+            # 字元類開頭的 ] 或 ^] 為字面字元，非結束符號
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            continue
+
+        if ch == "(":
+            if len(stack) > MAX_REGEX_GROUP_DEPTH:
+                raise PolicyEvaluationError(
+                    f"Regex group nesting exceeds max depth ({MAX_REGEX_GROUP_DEPTH})"
+                )
+            # 拒絕具名反向參照 (?P=name)
+            if pattern.startswith("(?P=", i):
+                raise PolicyEvaluationError("Named regex backreferences are disallowed for ReDoS safety")
+            stack.append({"has_quantifier": False, "has_alternation": False})
+            last_closed_group = None
+            # 跳過 (?...) 群組前綴標記，避免把 (?:...) 中的 ? 誤判成量詞
+            if i + 1 < n and pattern[i + 1] == "?":
+                i += 2
+                if i < n and pattern[i] == "P" and i + 1 < n and pattern[i + 1] == "<":
+                    close_name = pattern.find(">", i + 2)
+                    if close_name == -1:
+                        raise PolicyEvaluationError("Unterminated named group in regex pattern")
+                    i = close_name + 1
+                elif i < n and pattern[i] in (":", "=", "!"):
+                    i += 1
+                elif i + 1 < n and pattern[i] == "<" and pattern[i + 1] in ("=", "!"):
+                    i += 2
+                else:
+                    # 跳過行內旗標如 (?i:...) 或 (?i)
+                    while i < n and pattern[i] not in (":", ")"):
+                        i += 1
+                    if i < n and pattern[i] == ":":
+                        i += 1
+            else:
+                i += 1
+            continue
+
+        if ch == ")":
+            if len(stack) <= 1:
+                raise PolicyEvaluationError("Unbalanced ')' in regex pattern")
+            closed = stack.pop()
+            if closed["has_quantifier"]:
+                stack[-1]["has_quantifier"] = True
+            if closed["has_alternation"]:
+                stack[-1]["has_alternation"] = True
+            last_closed_group = closed
+            i += 1
+            continue
+
+        if ch == "|":
+            stack[-1]["has_alternation"] = True
+            last_closed_group = None
+            i += 1
+            continue
+
+        quant_detected = False
+        is_repeating_quant = False
+        next_i = i + 1
+
+        if ch in ("+", "*", "?"):
+            quant_detected = True
+            is_repeating_quant = ch in ("+", "*")
+            if next_i < n and pattern[next_i] in ("?", "+"):
+                next_i += 1
+        elif ch == "{":
+            parsed_brace = _parse_brace_quantifier(pattern, i)
+            if parsed_brace is not None:
+                next_i, min_rep, max_rep = parsed_brace
+                if min_rep > MAX_REGEX_QUANTIFIER_BOUND or (
+                    max_rep is not None and max_rep > MAX_REGEX_QUANTIFIER_BOUND
+                ):
+                    raise PolicyEvaluationError(
+                        f"Regex repetition bound exceeds max ({MAX_REGEX_QUANTIFIER_BOUND})"
+                    )
+                if max_rep is not None and max_rep < min_rep:
+                    raise PolicyEvaluationError("Regex quantifier max < min")
+                quant_detected = True
+                is_repeating_quant = (max_rep is None) or (max_rep > 1)
+
+        if quant_detected:
+            # 若被量化的群組內部已含任意量詞，或含分支且受重複量詞修飾，立即視為潛在指數級回溯（ReDoS）
+            if last_closed_group is not None:
+                if last_closed_group["has_quantifier"]:
+                    raise PolicyEvaluationError(
+                        "Nested regex quantifiers are disallowed for ReDoS safety"
+                    )
+                if last_closed_group["has_alternation"] and is_repeating_quant:
+                    raise PolicyEvaluationError(
+                        "Repeated regex alternation groups are disallowed for ReDoS safety"
+                    )
+            stack[-1]["has_quantifier"] = True
+            last_closed_group = None
+            i = next_i
+            continue
+
+        last_closed_group = None
+        i += 1
+
+    try:
+        return re.compile(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise PolicyEvaluationError(f"Invalid or unsafe regex pattern: {exc}") from exc
+
+
+def _validate_policy_and_compile(
+    policy: Any,
+) -> Tuple[HookPolicy, Tuple[Pattern[str], ...], Tuple[Pattern[str], ...]]:
+    """驗證策略欄位並預先靜態檢查與編譯所有正則，任何異常由呼叫端 fail-closed。"""
     allowed_fields = {
         "default_pre_tool_action",
         "denied_tools",
@@ -550,15 +751,30 @@ def _validate_policy(policy: Any) -> HookPolicy:
     else:
         raise PolicyEvaluationError("Policy must be a HookPolicy or mapping")
 
-    if policy_obj.default_pre_tool_action not in ("allow", "deny", "ask"):
+    if not isinstance(policy_obj.default_pre_tool_action, str) or policy_obj.default_pre_tool_action not in (
+        "noop",
+        "allow",
+        "deny",
+        "ask",
+    ):
         raise PolicyEvaluationError(
             f"Invalid default_pre_tool_action: {policy_obj.default_pre_tool_action!r}"
         )
-    if policy_obj.stop_action not in ("stop", "noop"):
+    if not isinstance(policy_obj.stop_action, str) or policy_obj.stop_action not in ("stop", "noop"):
         raise PolicyEvaluationError(f"Invalid stop_action: {policy_obj.stop_action!r}")
-    if policy_obj.post_tool_action not in ("noop", "allow", "deny", "stop"):
+    if not isinstance(policy_obj.post_tool_action, str) or policy_obj.post_tool_action not in (
+        "noop",
+        "allow",
+        "deny",
+        "stop",
+    ):
         raise PolicyEvaluationError(f"Invalid post_tool_action: {policy_obj.post_tool_action!r}")
-    if policy_obj.session_start_action not in ("noop", "allow", "deny", "stop"):
+    if not isinstance(policy_obj.session_start_action, str) or policy_obj.session_start_action not in (
+        "noop",
+        "allow",
+        "deny",
+        "stop",
+    ):
         raise PolicyEvaluationError(
             f"Invalid session_start_action: {policy_obj.session_start_action!r}"
         )
@@ -572,19 +788,19 @@ def _validate_policy(policy: Any) -> HookPolicy:
         for item in seq:
             validate_identifier(item, field_name=seq_name, required=True)
 
-    for pat_name in ("denied_input_patterns", "ask_input_patterns"):
+    compiled_deny: List[Pattern[str]] = []
+    compiled_ask: List[Pattern[str]] = []
+    for pat_name, bucket in (
+        ("denied_input_patterns", compiled_deny),
+        ("ask_input_patterns", compiled_ask),
+    ):
         pats = getattr(policy_obj, pat_name)
         if isinstance(pats, (str, bytes)) or not isinstance(pats, Sequence):
             raise PolicyEvaluationError(f"Policy field '{pat_name}' must be a sequence of strings")
         for pat in pats:
-            if not isinstance(pat, str) or not pat:
-                raise PolicyEvaluationError(f"Policy field '{pat_name}' entries must be non-empty strings")
-            try:
-                re.compile(pat)
-            except re.error as exc:
-                raise PolicyEvaluationError(f"Invalid regex in '{pat_name}': {exc}") from exc
+            bucket.append(_validate_safe_regex(pat))
 
-    return policy_obj
+    return policy_obj, tuple(compiled_deny), tuple(compiled_ask)
 
 
 def _strip_invisible_for_matching(text: str) -> str:
@@ -598,16 +814,30 @@ def _strip_invisible_for_matching(text: str) -> str:
     )
 
 
+def _append_candidate_string(results: List[str], value: str) -> None:
+    """將候選字串（及去隱形字元副本）加入比對清單，並限制單字串最大長度。"""
+    if not value:
+        return
+    clipped = value[:MAX_JOINED_STRING_LEN]
+    results.append(clipped)
+    stripped = _strip_invisible_for_matching(clipped)
+    if stripped != clipped:
+        results.append(stripped)
+
+
 def _extract_input_strings(
     obj: Any,
     *,
     max_depth: int = MAX_INPUT_WALK_DEPTH,
     max_nodes: int = MAX_INPUT_WALK_NODES,
 ) -> List[str]:
-    """以顯式堆疊遍歷 tool_input 葉節點字串，防深層遞迴與大型物件造成 DoS。"""
+    """遍歷 tool_input 並額外合成字串陣列與 cmd+args 串接視圖，防拆分參數繞過正則檢查。"""
     results: List[str] = []
+    ordered_leaves: List[str] = []
+    total_leaf_chars = 0
     stack: List[Tuple[Any, int]] = [(obj, 0)]
     visited = 0
+
     while stack:
         current, depth = stack.pop()
         if depth > max_depth:
@@ -615,28 +845,64 @@ def _extract_input_strings(
         visited += 1
         if visited > max_nodes:
             raise PolicyEvaluationError(f"tool_input node count exceeds max limit ({max_nodes})")
+
         if isinstance(current, str):
-            results.append(current)
-            stripped = _strip_invisible_for_matching(current)
-            if stripped != current:
-                results.append(stripped)
+            _append_candidate_string(results, current)
+            if total_leaf_chars < MAX_JOINED_STRING_LEN:
+                remaining = MAX_JOINED_STRING_LEN - total_leaf_chars
+                piece = current[:remaining]
+                ordered_leaves.append(piece)
+                total_leaf_chars += len(piece)
         elif isinstance(current, dict):
+            # 針對 {"cmd": "rm", "args": ["-rf", "/"]} 等結構合成指令視圖（不受 JSON 鍵順序影響）
+            cmd_parts: List[str] = []
+            arg_parts: List[str] = []
             for k, v in current.items():
-                if isinstance(k, str):
-                    results.append(k)
+                if not isinstance(k, str):
+                    continue
+                k_lower = k.lower()
+                if k_lower in _COMMAND_FIELD_NAMES:
+                    if isinstance(v, str):
+                        cmd_parts.append(v)
+                    elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+                        cmd_parts.extend(v)
+                elif k_lower in _ARGS_FIELD_NAMES:
+                    if isinstance(v, str):
+                        arg_parts.append(v)
+                    elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+                        arg_parts.extend(v)
+            if cmd_parts and arg_parts:
+                combined = cmd_parts + arg_parts
+                _append_candidate_string(results, " ".join(combined))
+                _append_candidate_string(results, shlex.join(combined))
+
+            # 反序壓棧以維持原始插入順序遍歷
+            items = list(current.items())
+            for k, v in reversed(items):
                 stack.append((v, depth + 1))
+                if isinstance(k, str):
+                    _append_candidate_string(results, k)
         elif isinstance(current, (list, tuple)):
-            for item in current:
+            # 針對 {"command": ["rm", "-rf", "/"]} 合成空白串接與 shlex.join 視圖
+            if current and all(isinstance(item, str) for item in current):
+                _append_candidate_string(results, " ".join(current))
+                _append_candidate_string(results, shlex.join(current))
+            for item in reversed(current):
                 stack.append((item, depth + 1))
+
+    # 最後附上整份 tool_input 依序串接摘要，涵蓋非標準鍵名的跨欄位拆分
+    if len(ordered_leaves) > 1:
+        _append_candidate_string(results, " ".join(ordered_leaves))
+
     return results
 
 
 def _validate_normalized_event(event: Any) -> NormalizedHookEvent:
-    """再次驗證傳入策略評估的事件物件，避免呼叫端手動建構缺漏欄位的實例繞過防護。"""
+    """再次驗證傳入策略評估的事件物件，避免手動建構或塞入不可雜湊型別繞過防護。"""
     if not isinstance(event, NormalizedHookEvent):
         raise MalformedPayloadError("event must be a NormalizedHookEvent")
     _validate_host(event.host)
-    if event.event not in CANONICAL_EVENTS:
+    if not isinstance(event.event, str) or event.event not in CANONICAL_EVENTS:
         raise UnknownEventError(f"Invalid canonical event: {event.event!r}")
     validate_identifier(event.session_id, field_name="session_id", required=True)
     if event.event in ("PreToolUse", "PostToolUse"):
@@ -653,9 +919,10 @@ def evaluate_policy_decision(
     policy: Any,
 ) -> HookDecision:
     """純函式策略評估：支援 allow/deny/ask/stop/noop 與補救提示，遇無效輸入或策略一律 fail-closed。"""
-    event_hint = event.event if isinstance(event, NormalizedHookEvent) and isinstance(event.event, str) else None
-    if event_hint not in CANONICAL_EVENTS:
-        event_hint = None
+    event_hint: Optional[str] = None
+    if isinstance(event, NormalizedHookEvent) and isinstance(event.event, str):
+        if event.event in CANONICAL_EVENTS:
+            event_hint = event.event
 
     try:
         valid_event = _validate_normalized_event(event)
@@ -667,7 +934,7 @@ def evaluate_policy_decision(
         )
 
     try:
-        valid_policy = _validate_policy(policy)
+        valid_policy, compiled_deny, compiled_ask = _validate_policy_and_compile(policy)
     except HookAdapterError as exc:
         return _fail_closed_decision(
             valid_event.event,
@@ -679,7 +946,7 @@ def evaluate_policy_decision(
 
     if valid_event.event == "PreToolUse":
         tool_name = valid_event.tool_name or ""
-        # 優先順序：deny 工具 > deny 輸入樣式 > ask 工具 > ask 輸入樣式 > allowlist > 預設動作
+        # 優先順序：deny 工具 > deny 輸入樣式 > ask 工具 > ask 輸入樣式 > allowlist > 預設動作（預設 noop）
         if tool_name in valid_policy.denied_tools:
             return HookDecision(
                 action="deny",
@@ -697,8 +964,7 @@ def evaluate_policy_decision(
                 rule_id="fail_closed_input_inspection",
             )
 
-        for pat in valid_policy.denied_input_patterns:
-            rx = re.compile(pat)
+        for rx in compiled_deny:
             if any(rx.search(val) for val in input_strings):
                 return HookDecision(
                     action="deny",
@@ -715,8 +981,7 @@ def evaluate_policy_decision(
                 rule_id="policy_ask_tool",
             )
 
-        for pat in valid_policy.ask_input_patterns:
-            rx = re.compile(pat)
+        for rx in compiled_ask:
             if any(rx.search(val) for val in input_strings):
                 return HookDecision(
                     action="ask",
@@ -747,10 +1012,17 @@ def evaluate_policy_decision(
                 remediation=hint or f"Approve or reject '{tool_name}' interactively.",
                 rule_id="policy_default_ask",
             )
+        if default_action == "allow":
+            return HookDecision(
+                action="allow",
+                reason=f"Tool '{tool_name}' allowed under explicit default-allow policy.",
+                rule_id="policy_default_allow",
+            )
+        # 預設 noop：回傳 {} 交回宿主原生權限審批流程，不自動繞過互動式確認
         return HookDecision(
-            action="allow",
-            reason=f"Tool '{tool_name}' allowed under default policy.",
-            rule_id="policy_default_allow",
+            action="noop",
+            reason=f"Tool '{tool_name}' deferred to host native permission policy.",
+            rule_id="policy_default_noop",
         )
 
     if valid_event.event == "Stop":
@@ -800,11 +1072,14 @@ def render_host_response(
     """將中立決策序列化為各宿主精確 wire contract（回傳 (exit_code, json_payload)）。"""
     validated_host = _validate_host(host)
 
+    canonical_event: Optional[str] = None
     if isinstance(event, NormalizedHookEvent):
-        canonical_event = event.event
+        if isinstance(event.event, str) and event.event in CANONICAL_EVENTS:
+            canonical_event = event.event
     elif isinstance(event, str) and event in CANONICAL_EVENTS:
         canonical_event = event
-    else:
+
+    if canonical_event is None:
         canonical_event = "PreToolUse"
         decision = _fail_closed_decision(
             "PreToolUse",
@@ -812,7 +1087,11 @@ def render_host_response(
             rule_id="fail_closed_render_event",
         )
 
-    if not isinstance(decision, HookDecision) or decision.action not in CANONICAL_DECISIONS:
+    if (
+        not isinstance(decision, HookDecision)
+        or not isinstance(decision.action, str)
+        or decision.action not in CANONICAL_DECISIONS
+    ):
         decision = _fail_closed_decision(
             canonical_event,
             "Invalid HookDecision supplied to render_host_response.",
@@ -836,10 +1115,10 @@ def render_host_response(
             return (0, {})
         return (2, {"decision": "deny"})
 
-    # 2. Claude Code & 3. Codex CLI：共用 hooks.json JSON 介面（PreToolUse 用 hookSpecificOutput）
-    if validated_host in ("claude", "codex"):
+    # 2. Claude Code：唯一原生支援 PreToolUse permissionDecision="ask" 與 continue=false 的宿主
+    if validated_host == "claude":
         if canonical_event == "Stop":
-            # Claude/Codex 語意與 Antigravity 相反：回傳 {} (exit 0) 才是允許停止；回傳 block 會強制續跑造成迴圈
+            # Claude 語意與 Antigravity 相反：回傳 {} (exit 0) 才是允許停止；回傳 block 會強制續跑造成迴圈
             return (0, {})
         if canonical_event == "SessionStart":
             if action in ("deny", "stop"):
@@ -865,42 +1144,96 @@ def render_host_response(
                 out["hookSpecificOutput"]["permissionDecisionReason"] = msg
             return (0, out)
         if action == "ask":
-            out = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "ask",
-                    "permissionDecisionReason": msg or "User confirmation required.",
-                }
-            }
-            return (0, out)
+            return (
+                0,
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": msg or "User confirmation required.",
+                    }
+                },
+            )
         if action == "stop":
-            out = {
-                "continue": False,
-                "stopReason": msg or "Execution halted by PreToolUse policy.",
+            return (
+                2 if decision.fail_closed else 0,
+                {
+                    "continue": False,
+                    "stopReason": msg or "Execution halted by PreToolUse policy.",
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": msg or "Execution halted by PreToolUse policy.",
+                    },
+                },
+            )
+        return (
+            2 if decision.fail_closed else 0,
+            {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": msg or "Execution halted by PreToolUse policy.",
-                },
+                    "permissionDecisionReason": msg or "Tool call denied by policy.",
+                }
+            },
+        )
+
+    # 3. Codex CLI：不支援 PreToolUse ask 或 continue:false，一律安全降級為 exit 2 + deny 防止 fail-open
+    if validated_host == "codex":
+        if canonical_event == "Stop":
+            return (0, {})
+        if canonical_event == "SessionStart":
+            # Codex CLI SessionStart 可用性視版本而定且不可靠阻斷；採安全 noop 降級，強制規則應掛載於 PreToolUse
+            return (0, {})
+        if canonical_event == "PostToolUse":
+            if action == "deny":
+                return (0, {"decision": "block", "reason": msg or "PostToolUse flagged by policy."})
+            return (0, {})
+        # PreToolUse
+        if action == "noop":
+            return (0, {})
+        if action == "allow":
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                }
             }
-            return (2 if decision.fail_closed else 0, out)
-        # deny
-        out = {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": msg or "Tool call denied by policy.",
-            }
-        }
-        return (2 if decision.fail_closed else 0, out)
+            if msg:
+                out["hookSpecificOutput"]["permissionDecisionReason"] = msg
+            return (0, out)
+        # deny / ask（不支援，fail-closed 降級為 deny）/ stop（不支援 continue:false，降級為 deny）一律 exit 2 阻斷
+        degraded_note = msg or "Tool call denied by policy."
+        if action == "ask":
+            degraded_note = _sanitize_text(
+                f"Codex CLI does not support PreToolUse 'ask'; degraded fail-closed to deny. {degraded_note}"
+            )
+        elif action == "stop":
+            degraded_note = _sanitize_text(
+                f"Codex CLI does not support PreToolUse 'continue:false'; degraded fail-closed to deny. {degraded_note}"
+            )
+        return (
+            2,
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": degraded_note,
+                }
+            },
+        )
 
     # 4. Gemini CLI：BeforeTool / AfterTool / AfterAgent / SessionStart 頂層 decision 格式
     if canonical_event == "Stop":
         # Gemini AfterAgent：回傳 {"decision":"allow"} 允許結束；回傳 deny 會強制重試造成無窮迴圈
         return (0, {"decision": "allow"})
     if canonical_event == "SessionStart":
+        # Gemini CLI SessionStart 無法阻斷啟動（會忽略 continue:false / decision）；採安全警示降級，阻斷必須掛載於 BeforeTool
         if action in ("deny", "stop"):
-            return (0, {"continue": False, "stopReason": msg or "SessionStart stopped by policy."})
+            warning = _sanitize_text(
+                f"Gemini SessionStart cannot block startup; enforce blocking rules on BeforeTool. {msg}"
+            )
+            return (0, {"systemMessage": warning})
         return (0, {})
     if canonical_event == "PostToolUse":
         if action == "deny":
@@ -908,7 +1241,7 @@ def render_host_response(
         if action == "stop":
             return (0, {"continue": False, "stopReason": msg or "Stopped after tool execution."})
         return (0, {})
-    # BeforeTool (PreToolUse)
+    # BeforeTool (PreToolUse)：僅支援 allow / deny；ask 與 stop 均 fail-closed 降級為 exit 2 + deny
     if action == "noop":
         return (0, {})
     if action == "allow":
@@ -917,17 +1250,15 @@ def render_host_response(
             payload["reason"] = msg
         return (0, payload)
     if action == "ask":
-        return (0, {"decision": "ask", "reason": msg or "User confirmation required."})
-    if action == "stop":
-        return (
-            2 if decision.fail_closed else 0,
-            {
-                "continue": False,
-                "stopReason": msg or "Execution halted by BeforeTool policy.",
-                "decision": "deny",
-                "reason": msg or "Execution halted by BeforeTool policy.",
-            },
+        degraded_note = _sanitize_text(
+            f"Gemini CLI BeforeTool 'ask' degraded fail-closed to deny. {msg or 'User confirmation required.'}"
         )
+        return (2, {"decision": "deny", "reason": degraded_note})
+    if action == "stop":
+        degraded_note = _sanitize_text(
+            f"Gemini CLI BeforeTool 'stop' degraded fail-closed to deny. {msg or 'Execution halted by policy.'}"
+        )
+        return (2, {"decision": "deny", "reason": degraded_note})
     return (
         2 if decision.fail_closed else 0,
         {"decision": "deny", "reason": msg or "Tool call denied by policy."},
@@ -989,6 +1320,48 @@ def process_hook_bytes(
     return (code, payload, decision)
 
 
+def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
+    """在 argparse 失敗前掃描原始參數，讓 --host antigravity --event Stop 遇到旗標錯誤時仍能輸出安全 protojson。"""
+    prefix = f"{flag}="
+    for idx, token in enumerate(argv):
+        if token == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(prefix):
+            return token[len(prefix) :]
+    return None
+
+
+def _emit_wire_json(payload: Dict[str, Any]) -> None:
+    """強制使用 ensure_ascii=True 輸出單行 JSON，防止非 UTF-8 管線拋出 UnicodeEncodeError 造成 fail-open。"""
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def _emit_cli_fallback_on_error(
+    raw_argv: Sequence[str],
+    reason: str,
+    *,
+    rule_id: str,
+) -> int:
+    """當 CLI 參數解析或未預期例外發生時，若能辨識合法宿主仍輸出 fail-closed wire JSON（確保 Antigravity Stop 不中斷）。"""
+    raw_host = _extract_raw_argv_option(raw_argv, "--host")
+    if not isinstance(raw_host, str) or raw_host not in SUPPORTED_HOSTS:
+        sys.stderr.write(_sanitize_text(reason) + "\n")
+        return 2
+
+    raw_event = _extract_raw_argv_option(raw_argv, "--event")
+    try:
+        fallback_event = resolve_fallback_event(raw_host, raw_event)
+    except HookAdapterError:
+        fallback_event = "PreToolUse"
+
+    decision = _fail_closed_decision(fallback_event, reason, rule_id=rule_id)
+    code, payload = render_host_response(raw_host, fallback_event, decision)
+    _emit_wire_json(payload)
+    sys.stderr.write(_format_decision_message(decision) + "\n")
+    return code
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hook_adapter.py",
@@ -1006,9 +1379,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--default-pre-tool",
-        default="allow",
-        choices=("allow", "deny", "ask"),
-        help="Default decision for PreToolUse when no explicit rule matches (default: allow).",
+        default="noop",
+        choices=("noop", "allow", "deny", "ask"),
+        help="Default decision for PreToolUse when no explicit rule matches (default: noop, deferring to host native approvals).",
     )
     parser.add_argument(
         "--deny-tool",
@@ -1020,7 +1393,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--ask-tool",
         action="append",
         default=[],
-        help="Tool name requiring confirmation on PreToolUse (repeatable).",
+        help="Tool name requiring confirmation on PreToolUse (repeatable; degrades to deny on non-Claude hosts).",
     )
     parser.add_argument(
         "--allow-tool",
@@ -1050,82 +1423,93 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_arg_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
-
-    if args.host not in SUPPORTED_HOSTS:
-        sys.stderr.write(
-            f"Unsupported host {args.host!r}; expected one of: {', '.join(sorted(SUPPORTED_HOSTS))}\n"
+        if exc.code == 0:
+            return 0
+        return _emit_cli_fallback_on_error(
+            raw_argv,
+            "Invalid CLI arguments supplied to hook_adapter.py.",
+            rule_id="fail_closed_cli_args",
         )
-        return 2
 
     try:
-        safe_fallback = resolve_fallback_event(args.host, args.event)
-    except HookAdapterError as exc:
-        decision = _fail_closed_decision(
-            "PreToolUse",
-            f"Invalid --event argument: {exc}",
-            rule_id="fail_closed_invalid_fallback_event",
-        )
-        code, payload = render_host_response(args.host, "PreToolUse", decision)
-        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        sys.stderr.write(_format_decision_message(decision) + "\n")
-        return code
+        if args.host not in SUPPORTED_HOSTS:
+            sys.stderr.write(
+                f"Unsupported host {args.host!r}; expected one of: {', '.join(sorted(SUPPORTED_HOSTS))}\n"
+            )
+            return 2
 
-    if args.max_bytes <= 0 or args.max_bytes > MAX_PAYLOAD_BYTES:
-        decision = _fail_closed_decision(
-            safe_fallback,
-            f"--max-bytes must be between 1 and {MAX_PAYLOAD_BYTES}.",
-            rule_id="fail_closed_invalid_max_bytes",
-        )
-        code, payload = render_host_response(args.host, safe_fallback, decision)
-        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        sys.stderr.write(_format_decision_message(decision) + "\n")
-        return code
-
-    policy = HookPolicy(
-        default_pre_tool_action=args.default_pre_tool,
-        denied_tools=tuple(args.deny_tool),
-        ask_tools=tuple(args.ask_tool),
-        allowed_tools=tuple(args.allow_tool),
-        denied_input_patterns=tuple(args.deny_pattern),
-        ask_input_patterns=tuple(args.ask_pattern),
-    )
-
-    try:
-        raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
-    except HookAdapterError as exc:
-        decision = _fail_closed_decision(
-            safe_fallback,
-            f"Hook stdin rejected fail-closed: {exc}",
-            rule_id="fail_closed_bounded_read",
-        )
-        code, payload = render_host_response(args.host, safe_fallback, decision)
-        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        if code != 0 or decision.fail_closed:
+        try:
+            safe_fallback = resolve_fallback_event(args.host, args.event)
+        except HookAdapterError as exc:
+            decision = _fail_closed_decision(
+                "PreToolUse",
+                f"Invalid --event argument: {exc}",
+                rule_id="fail_closed_invalid_fallback_event",
+            )
+            code, payload = render_host_response(args.host, "PreToolUse", decision)
+            _emit_wire_json(payload)
             sys.stderr.write(_format_decision_message(decision) + "\n")
-        return code
+            return code
 
-    code, payload, decision = process_hook_bytes(
-        args.host,
-        raw_bytes,
-        policy=policy,
-        fallback_event=safe_fallback,
-        max_bytes=args.max_bytes,
-    )
-    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-    if code != 0 or decision.fail_closed:
-        msg = _format_decision_message(decision)
-        if msg:
-            sys.stderr.write(msg + "\n")
-    return code
+        if args.max_bytes <= 0 or args.max_bytes > MAX_PAYLOAD_BYTES:
+            decision = _fail_closed_decision(
+                safe_fallback,
+                f"--max-bytes must be between 1 and {MAX_PAYLOAD_BYTES}.",
+                rule_id="fail_closed_invalid_max_bytes",
+            )
+            code, payload = render_host_response(args.host, safe_fallback, decision)
+            _emit_wire_json(payload)
+            sys.stderr.write(_format_decision_message(decision) + "\n")
+            return code
+
+        policy = HookPolicy(
+            default_pre_tool_action=args.default_pre_tool,
+            denied_tools=tuple(args.deny_tool),
+            ask_tools=tuple(args.ask_tool),
+            allowed_tools=tuple(args.allow_tool),
+            denied_input_patterns=tuple(args.deny_pattern),
+            ask_input_patterns=tuple(args.ask_pattern),
+        )
+
+        try:
+            raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
+        except HookAdapterError as exc:
+            decision = _fail_closed_decision(
+                safe_fallback,
+                f"Hook stdin rejected fail-closed: {exc}",
+                rule_id="fail_closed_bounded_read",
+            )
+            code, payload = render_host_response(args.host, safe_fallback, decision)
+            _emit_wire_json(payload)
+            if code != 0 or decision.fail_closed:
+                sys.stderr.write(_format_decision_message(decision) + "\n")
+            return code
+
+        code, payload, decision = process_hook_bytes(
+            args.host,
+            raw_bytes,
+            policy=policy,
+            fallback_event=safe_fallback,
+            max_bytes=args.max_bytes,
+        )
+        _emit_wire_json(payload)
+        if code != 0 or decision.fail_closed:
+            msg = _format_decision_message(decision)
+            if msg:
+                sys.stderr.write(msg + "\n")
+        return code
+    except Exception as exc:
+        # 頂層兜底：即使遇到非預期系統錯誤也不外洩 traceback，且對 Antigravity Stop 維持安全輸出
+        return _emit_cli_fallback_on_error(
+            raw_argv,
+            f"Unexpected adapter error: {exc}",
+            rule_id="fail_closed_unexpected_error",
+        )
 
 
 if __name__ == "__main__":

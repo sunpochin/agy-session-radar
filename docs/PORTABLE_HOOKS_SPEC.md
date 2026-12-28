@@ -5,22 +5,24 @@
 
 `scripts/hook_adapter.py` is a zero-dependency (Python 3.9+ standard library only), read-only CLI and library adapter that normalizes host-specific Lifecycle Hook payloads into a vendor-neutral envelope, evaluates a pure deterministic policy, and renders each host's exact wire response.
 
+By default, `PreToolUse` defaults to **`noop`** (emitting `{}` with exit `0`), transparently deferring unmatched tool calls to each host's native interactive approval prompts so the adapter never silently auto-approves arbitrary commands. Explicit `allow` is emitted **only** when a tool matches `allowed_tools` or the caller explicitly sets `--default-pre-tool allow`.
+
 ```sh
 # Antigravity Stop hook (always emits strict protojson {"decision":"stop"})
 printf '{"hookEventName":"Stop","conversationId":"conv-demo-001"}' \
   | python3 scripts/hook_adapter.py --host antigravity --event Stop
 
-# Claude Code PreToolUse hook denying a specific tool
+# Claude Code PreToolUse hook denying a dangerous pattern (unmatched commands defer with {})
 printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}' \
   | python3 scripts/hook_adapter.py --host claude --event PreToolUse --deny-pattern 'rm\s+-rf'
 
-# Codex CLI PreToolUse hook requiring confirmation
-printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name":"shell","tool_input":{"cmd":"git push"}}' \
+# Codex CLI PreToolUse hook (ask degrades fail-closed to deny with exit 2 because Codex lacks ask)
+printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name":"shell","tool_input":{"cmd":"git","args":["push"]}}' \
   | python3 scripts/hook_adapter.py --host codex --event PreToolUse --ask-tool shell
 
-# Gemini CLI BeforeTool hook
-printf '{"hook_event_name":"BeforeTool","session_id":"sess-demo-001","tool_name":"run_shell_command","tool_input":{"command":"ls"}}' \
-  | python3 scripts/hook_adapter.py --host gemini --event BeforeTool
+# Gemini CLI BeforeTool hook with explicit allowlist
+printf '{"hook_event_name":"BeforeTool","session_id":"sess-demo-001","tool_name":"read_file","tool_input":{"path":"README.md"}}' \
+  | python3 scripts/hook_adapter.py --host gemini --event BeforeTool --allow-tool read_file
 ```
 
 > **Phase 1 Scope & Honest Boundary**: Upstream hook schemas across Claude Code, Codex CLI, Gemini CLI, and Antigravity evolve independently. Phase 1 verifies the documented synthetic fixture schemas offline via `tests/test_hook_adapter.py` and does **not** perform live invocation inside Claude Code, Codex CLI, or Gemini CLI binaries, nor does it modify the installed `hooks.json` or `scripts/auto_archive_hook.py`.
@@ -35,9 +37,10 @@ printf '{"hook_event_name":"BeforeTool","session_id":"sess-demo-001","tool_name"
   - In **Antigravity**, `Stop` MUST emit `{"decision":"stop"}` (exit `0`); emitting `"continue"` causes infinite continuation loops, and emitting unknown keys causes protojson parse errors.
   - In **Claude Code** and **Codex CLI**, `Stop` MUST emit `{}` (exit `0`) to allow the turn to stop; emitting `{"decision":"block"}` prevents stopping and forces another turn.
   - In **Gemini CLI**, `AfterAgent` MUST emit `{"decision":"allow"}` (exit `0`) to allow finishing; emitting `{"decision":"deny"}` forces a retry turn.
-- **Permission Decision Wire Format Differences**:
-  - **Claude Code / Codex CLI** use `hookSpecificOutput.permissionDecision` (`allow` / `deny` / `ask`).
-  - **Gemini CLI** uses top-level `decision` (`allow` / `deny` / `ask`) on `BeforeTool`.
+- **Permission Decision & Capability Differences**:
+  - **Claude Code** is the only host supporting native `hookSpecificOutput.permissionDecision: "ask"` and `continue: false` on `PreToolUse`.
+  - **Codex CLI** does **not** support `permissionDecision: "ask"` or `continue: false` on `PreToolUse`; emitting unsupported `"ask"` risks failing open, so `ask` and `stop` degrade fail-closed to `deny` (exit `2`).
+  - **Gemini CLI** `BeforeTool` uses top-level `decision` (`allow` / `deny`); `ask` and `stop` degrade fail-closed to `deny` (exit `2`), and `SessionStart` cannot block startup (blocking checks must attach to `BeforeTool`).
   - **Antigravity** requires strict protojson with zero unknown keys (`{}` for allow/noop, exit `2` + `{"decision":"deny"}` for deny/stop/degraded ask).
 
 Separating **wire parsing**, **pure policy evaluation**, and **wire rendering** keeps all safety decisions host-independent while strictly honoring every host's protocol invariants.
@@ -56,7 +59,7 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
 | `native_event` | `str` | Always | Exact wire event name received from the host (e.g., `BeforeTool`, `AfterAgent`) |
 | `session_id` | `str` | Always | Validated session / conversation identifier (`conversationId` on Antigravity, `session_id` elsewhere) |
 | `tool_name` | `str \| None` | `PreToolUse`, `PostToolUse` | Validated tool identifier |
-| `tool_input` | `dict \| None` | Optional (`{}` default on tool events) | Shallow-copied tool arguments object (non-dict values fail closed) |
+| `tool_input` | `dict \| None` | Optional (absent defaults to `{}` on tool events; explicit `null` fails closed) | Shallow-copied tool arguments object (non-dict values including explicit `null` fail closed) |
 | `tool_output` | `Any` | Optional (`PostToolUse` only) | Observed tool response / output |
 | `tool_use_id` | `str \| None` | Optional | Validated invocation correlation ID |
 | `cwd` | `str \| None` | Optional | Workspace path (spaces allowed; control/bidi/invisible chars rejected) |
@@ -68,11 +71,11 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
 
 | Action | Meaning |
 | --- | --- |
-| `allow` | Explicitly allow the tool call or lifecycle step |
+| `noop` | Transparent pass-through (`{}`); defers to host native permission flow (default for unmatched `PreToolUse`) |
+| `allow` | Explicitly allow the tool call (emitted only when `allowed_tools` or explicit `default_pre_tool_action="allow"` matches) |
 | `deny` | Block the tool call (or flag `PostToolUse`) with remediation message |
-| `ask` | Escalate to interactive user confirmation (degrades fail-closed to `deny` on hosts without `ask`) |
+| `ask` | Escalate to interactive user confirmation (native on Claude Code; degrades fail-closed to `deny` with exit `2` on Antigravity, Codex CLI, and Gemini CLI) |
 | `stop` | Halt execution / complete turn safely without looping |
-| `noop` | Transparent pass-through; defer to host default behavior |
 
 ---
 
@@ -96,24 +99,26 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
 
 ### 4.2 Output Wire Contract (`render_host_response`)
 
+All stdout JSON is emitted with `ensure_ascii=True` on a single line so non-UTF-8 pipes cannot raise `UnicodeEncodeError` and fail open.
+
 #### Antigravity (`antigravity`) — Protojson Contract
 - **Timeout budget**: `<= 5s` (existing `hooks.json` sets `"timeout": 5`; fast path `< 5ms`).
 - **Strict key discipline**: Never emit non-protojson keys on stdout. Diagnostics are written only to `stderr`.
-- **`Stop`**: **Always** returns `(0, {"decision": "stop"})` regardless of decision action (`allow`, `deny`, `ask`, `stop`, `noop`, or fail-closed).
+- **`Stop`**: **Always** returns `(0, {"decision": "stop"})` regardless of decision action (`allow`, `deny`, `ask`, `stop`, `noop`, fail-closed, or CLI argument error when `--host antigravity --event Stop` is supplied).
 - **`SessionStart`**: **Always** returns `(0, {})`.
 - **`PostToolUse`**: **Always** returns `(0, {})` (advisory post-tool feedback degrades to no-op rather than risking protojson parse errors).
 - **`PreToolUse`**:
-  - `allow` / `noop` -> `(0, {})`
+  - `noop` / `allow` -> `(0, {})`
   - `deny` / `stop` -> `(2, {"decision": "deny"})`
   - `ask` -> degrades fail-closed to `(2, {"decision": "deny"})`
 
 #### Claude Code (`claude`) — Hook JSON stdin/stdout
 - **`PreToolUse`**:
+  - `noop` -> `(0, {})` (defers to Claude Code's native approval prompts)
   - `allow` -> `(0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", ...}})`
   - `ask` -> `(0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": ...}})`
   - `deny` -> `(0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": ...}})` (exit `2` + stderr remediation when `fail_closed=True`)
   - `stop` -> `(0, {"continue": false, "stopReason": ..., "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", ...}})` (exit `2` when `fail_closed=True`)
-  - `noop` -> `(0, {})`
 - **`PostToolUse`**:
   - `allow` / `noop` / `ask` -> `(0, {})`
   - `deny` -> `(0, {"decision": "block", "reason": ...})`
@@ -125,18 +130,29 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
   - `deny` / `stop` -> `(0, {"continue": false, "stopReason": ...})`
 
 #### Codex CLI (`codex`) — `hooks.json` Lifecycle Events
-- Shares the `hooks.json` JSON stdin/stdout decision structure (`PreToolUse`, `PostToolUse`, `Stop`, `SessionStart`) and exit code `0`/`2` semantics with Claude Code above.
+- **`PreToolUse`**:
+  - `noop` -> `(0, {})` (defers to Codex CLI's native approval and sandbox policy)
+  - `allow` -> `(0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", ...}})`
+  - `deny` -> `(2, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": ...}})` (+ stderr remediation)
+  - `ask` -> degrades fail-closed to `(2, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": ...}})` (Codex CLI does not support `permissionDecision: "ask"`)
+  - `stop` -> degrades fail-closed to `(2, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": ...}})` (Codex CLI does not support `continue: false` on `PreToolUse`)
+- **`PostToolUse`**:
+  - `allow` / `noop` / `ask` / `stop` -> `(0, {})`
+  - `deny` -> `(0, {"decision": "block", "reason": ...})`
+- **`Stop`**:
+  - All decisions (including fail-closed) -> `(0, {})` (permits turn completion; never emits `decision: "block"`).
+- **`SessionStart`**:
+  - Always `(0, {})` (version-dependent availability; blocking policies MUST be enforced on `PreToolUse`).
 - **Strict Workspace Boundary Notes**:
   - Codex CLI enforces its own OS sandbox and approval policy independently of hooks; a hook returning `allow` can **never** weaken Codex's sandbox or expand write boundaries outside the configured workspace.
-  - Because `SessionStart` hook availability varies across Codex CLI versions, policies requiring session initialization checks should be enforced idempotently on `PreToolUse` as well.
 
 #### Gemini CLI (`gemini`) — Hook JSON Events
 - **`BeforeTool`** (`PreToolUse`):
-  - `allow` -> `(0, {"decision": "allow", ...})`
-  - `ask` -> `(0, {"decision": "ask", "reason": ...})`
-  - `deny` -> `(0, {"decision": "deny", "reason": ...})` (exit `2` + stderr remediation when `fail_closed=True`)
-  - `stop` -> `(0, {"continue": false, "stopReason": ..., "decision": "deny", "reason": ...})` (exit `2` when `fail_closed=True`)
   - `noop` -> `(0, {})` (transparent fallback to Gemini CLI's native policy)
+  - `allow` -> `(0, {"decision": "allow", ...})`
+  - `deny` -> `(0, {"decision": "deny", "reason": ...})` (exit `2` + stderr remediation when `fail_closed=True`)
+  - `ask` -> degrades fail-closed to `(2, {"decision": "deny", "reason": ...})` (never emits unsupported `"ask"`)
+  - `stop` -> degrades fail-closed to `(2, {"decision": "deny", "reason": ...})`
 - **`AfterTool`** (`PostToolUse`):
   - `allow` / `noop` / `ask` -> `(0, {})`
   - `deny` -> `(0, {"decision": "deny", "reason": ...})`
@@ -145,7 +161,7 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
   - All decisions (including fail-closed) -> `(0, {"decision": "allow"})` (explicitly permits turn completion; never emits `"deny"`, which would trigger a retry loop).
 - **`SessionStart`**:
   - `allow` / `noop` -> `(0, {})`
-  - `deny` / `stop` -> `(0, {"continue": false, "stopReason": ...})`
+  - `deny` / `stop` -> degrades explicitly to `(0, {"systemMessage": "..."})` warning (Gemini CLI `SessionStart` ignores `continue: false` / `decision` and cannot block startup; all blocking checks MUST be attached to `BeforeTool`).
 
 ---
 
@@ -157,37 +173,40 @@ All 4 supported hosts (`antigravity`, `claude`, `codex`, `gemini` — explicit a
 | --- | --- | --- | --- |
 | Oversized payload (`> 256 KiB`) | `deny` (`fail_closed=True`, exit `2`) | `stop` (Antigravity: `{"decision":"stop"}`, Claude/Codex: `{}`, Gemini: `{"decision":"allow"}`, exit `0`) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
 | Malformed / truncated / empty / non-UTF-8 JSON | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
-| Non-object top-level JSON (`[]`, `null`, `"x"`, `1`) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
+| Non-object top-level JSON (`[]`, `null`, `"x"`, `1`) or explicit `tool_input: null` | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
 | Duplicate JSON keys (top-level or nested) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
-| Non-standard JSON constants (`NaN`, `Infinity`) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
+| Non-standard JSON constants (`NaN`, `Infinity`) or non-finite floats (`1e999`) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
 | Unknown event name for host | `deny` (`fail_closed=True`, exit `2`) | Safe halt if `--event Stop` fallback set; else `deny` | Safe `noop` if fallback is `PostToolUse`/`SessionStart`; else `deny` |
 | Missing `conversationId` / `session_id` or `tool_name` | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
 | Invisible / bidi / control chars in identifiers or `cwd` | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
-| Invalid `HookPolicy` or invalid regex or overly deep `tool_input` (`> 16` levels / `> 1024` nodes) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
+| Invalid `HookPolicy`, invalid/ReDoS regex (nested quantifiers, backrefs, huge bounds, `OverflowError`), or overly deep `tool_input` (`> 16` levels / `> 1024` nodes) | `deny` (`fail_closed=True`, exit `2`) | Safe halt (exit `0`, host stop-safe JSON) | `noop` (`fail_closed=True`, exit `0`, `{}` + stderr diagnostic) |
+| Invalid CLI flags when `--host` is recognized | `deny` (`fail_closed=True`, exit `2`) | Safe halt (Antigravity emits `{"decision":"stop"}`, exit `0`) | Safe `noop` (`{}`, exit `0`) |
 | `stop_hook_active: true` | N/A | Forced `stop` (`rule_id="stop_anti_loop"`) | N/A |
 | Unknown `--host` | CLI rejects immediately with exit `2` (no fabricated stdout JSON) | CLI rejects immediately with exit `2` | CLI rejects immediately with exit `2` |
-| Host hook timeout (`> 5s` on Antigravity) | Host enforces timeout; adapter performs zero I/O/network/subprocesses so runtime stays `< 10ms` | Same (`< 10ms`) | Same (`< 10ms`) |
+| Host hook timeout (`> 5s` on Antigravity) | Adapter performs zero I/O/network/subprocesses and rejects ReDoS patterns statically so runtime stays `< 50ms` | Same (`< 50ms`) | Same (`< 50ms`) |
 
 ### 5.2 Capability Degradation Matrix
 
 | Capability | Antigravity | Claude Code | Codex CLI | Gemini CLI |
 | --- | --- | --- | --- | --- |
-| `PreToolUse` `ask` interactive confirmation | Degrades fail-closed to `deny` (`exit 2`, `{"decision":"deny"}`) | Native `permissionDecision: "ask"` | Native `permissionDecision: "ask"` | Native `decision: "ask"` |
+| `PreToolUse` `ask` interactive confirmation | Degrades fail-closed to `deny` (`exit 2`, `{"decision":"deny"}`) | Native `permissionDecision: "ask"` | Degrades fail-closed to `deny` (`exit 2`, `permissionDecision: "deny"`) | Degrades fail-closed to `deny` (`exit 2`, `decision: "deny"`) |
+| `PreToolUse` `stop` halt | Degrades fail-closed to `deny` (`exit 2`, `{"decision":"deny"}`) | Native `continue: false` + `permissionDecision: "deny"` | Degrades fail-closed to `deny` (`exit 2`, `permissionDecision: "deny"`) | Degrades fail-closed to `deny` (`exit 2`, `decision: "deny"`) |
 | `PostToolUse` advisory feedback (`deny`/`block`) | Degrades to `{}` (strict protojson) | Native `decision: "block"` | Native `decision: "block"` | Native `decision: "deny"` |
-| `SessionStart` hook availability | Native (`{}`) | Native (`{}`) | Version-dependent; enforce policies on `PreToolUse` too | Native (`{}`) |
-| Remediation text on `PreToolUse` `deny` | Written to `stderr` only (never adds non-protojson stdout keys) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr` on exit `2`) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr` on exit `2`) | Top-level `reason` (+ `stderr` on exit `2`) |
+| `SessionStart` blocking (`deny`/`stop`) | Degrades to `{}` (strict protojson) | Native `continue: false` | Degrades to `{}` (enforce on `PreToolUse`) | Degrades to `{"systemMessage": "..."}` warning (cannot block startup; enforce on `BeforeTool`) |
+| Remediation text on `PreToolUse` `deny` | Written to `stderr` only (never adds non-protojson stdout keys) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr` on exit `2`) | `hookSpecificOutput.permissionDecisionReason` (+ `stderr`) | Top-level `reason` (+ `stderr` on exit `2`) |
 
 ---
 
 ## 6. Security Invariants & Honest Limitations
 
 ### Security Invariants
-1. **Bounded Memory & Depth**: Stdin reading stops immediately at `MAX_PAYLOAD_BYTES + 1` (`256 KiB + 1`), and parsed JSON nesting depth is capped at `MAX_JSON_DEPTH = 32` deterministically across Python versions.
-2. **Duplicate-Key Immunity**: `json.loads(..., object_pairs_hook=_reject_duplicate_keys)` rejects duplicate keys at every nesting depth, eliminating parser-differential smuggling.
-3. **Identifier & Bidi Hygiene**: Rejects Unicode `Cc`, `Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp`, variation selectors, and invisible Hangul/Braille fillers before any string normalization.
-4. **Zero Side Effects**: `scripts/hook_adapter.py` performs zero RPC calls, zero filesystem writes, and zero subprocess invocations.
+1. **Safe Default Pass-Through (`noop`)**: Unmatched `PreToolUse` events return `{}` by default so native host approval prompts are never silently bypassed.
+2. **Bounded Memory, Depth & Regex Complexity**: Stdin reading stops immediately at `MAX_PAYLOAD_BYTES + 1` (`256 KiB + 1`), parsed JSON nesting depth is capped at `MAX_JSON_DEPTH = 32` deterministically across Python versions, non-finite JSON floats (`1e999`) are rejected, and policy regexes pass a static ReDoS validator (rejecting nested quantifiers, repeated alternations, backreferences, excessive group depth `> 8`, bounds `> 100`, and length `> 512`).
+3. **Duplicate-Key & Split-Argument Immunity**: `json.loads(..., object_pairs_hook=_reject_duplicate_keys)` rejects duplicate keys at every nesting depth; `tool_input` inspection checks individual leaves, joined string lists (`" ".join` / `shlex.join`), `cmd`+`args` field pairings, ordered leaf summaries, and invisible-character-stripped copies.
+4. **Identifier & Bidi Hygiene**: Rejects Unicode `Cc`, `Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp`, variation selectors, and invisible Hangul/Braille fillers before any string normalization.
+5. **ASCII-Safe Wire Output & Zero Side Effects**: Stdout uses `ensure_ascii=True` to avoid `UnicodeEncodeError` fail-open on non-UTF-8 pipes; `scripts/hook_adapter.py` performs zero RPC calls, zero filesystem writes, and zero subprocess invocations.
 
 ### Honest Limitations (Phase 1)
 - **Offline Synthetic Verification Only**: All tests in `tests/test_hook_adapter.py` exercise synthetic JSON fixtures matching the documented host contracts above. Live execution inside real Claude Code, Codex CLI, Gemini CLI, or Antigravity runtimes is out of scope for Phase 1.
-- **Upstream Schema Evolution**: Host CLIs may introduce new event names, rename fields, or alter exit-code precedence in future versions. Any unrecognized field or event fails closed by design until explicitly added to `HOST_EVENT_TO_CANONICAL`.
+- **Upstream Schema Evolution & Field Handling**: Host CLIs may introduce new event names, rename fields, or alter exit-code precedence in future versions. Unknown extra top-level payload fields are ignored during normalization (and recorded by key name in `raw_keys` for auditability), whereas unknown event names and missing or invalid validated fields (such as `session_id`, `tool_name`, `tool_input`, `stop_hook_active`, or conflicting aliases) fail closed by design.
 - **No Existing Hook Migration Yet**: `hooks.json`, `scripts/auto_archive_hook.py`, and `scripts/resume_paused.py` remain untouched in Phase 1 to preserve 100% compatibility with installed plugins.
