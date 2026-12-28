@@ -61,6 +61,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 <!-- 為避免跨 repo 規則漂移，詳細的跨廠商 PR 審查、配額降級與合併閘門統一收斂於 sunpochin/reviewlatch 作為單一真相來源（SSOT）。 -->
 本工具專注於 **Antigravity 多視窗會話探索、安全平行續跑與 `O(1)` 自動封存**：
 - **Worktree 衝突防護與原子派發鎖（`radar_guardrails.py`）**：`--scan` 主動標註 `⚠️同目錄衝突`，`--resume` 自動暫緩與 `RUNNING` 衝突或同批共目錄的目標（`--cid <prefix>` 僅用於解除 `CONFLICT_SHARED_WORKTREE` 單選；若為 `CONFLICT_RUNNING_WORKTREE` 請等待執行中對話結束或顯式加 `--allow-worktree-collision` 覆寫），並透過 OS 檔案鎖 + 冷卻收據（`--dispatch-cooldown-sec`）防止多終端機重複派發。
+- **確定性優先序排程與節流派發（`radar_scheduler.py`）**：`--resume` 固定依 `PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`（同級依 `update_epoch` 由新到舊、再依 `cid` 排序）決定派發順序，並支援 `--max-resume <int>` 單批上限（預設 `0` 不限，超額項目以 `MAX_RESUME_CAP` 列入 `skipped`）、`--max-workers <int>` 併發上限（預設 `6`，夾限 `1..16`）與 `--stagger-ms <float>` 單調時鐘啟動間隔（`--dry-run` 自動 `0` 等待）。
 - **三波紅藍對抗強化分類器**：通過 270 項對抗與配對良性測試案例（[基準報告](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)），100% 攔截 `BLOCKED_GATE` / `WAITING_USER` 並達到 0% 誤報。
 - **選配唯讀跨層探針與 SVG 匯出（`--enrich` / `--with-reviewlatch` / `--export-svg`）**：預設 `--scan` 維持零外部子程序 <200ms；顯式開啟時唯讀探測 Git 分支／合併／髒工作區、Compaction Guard `.state-v4` 懸崖與 ReviewLatch PR 狀態，並匯出暗色系艦隊 SVG 圖卡。
 

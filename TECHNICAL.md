@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_scheduler.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -89,6 +89,13 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
 
+### 2.9 Deterministic Priority Ordering, Batch Cap & Monotonic Launch Pacing (`radar_scheduler.py`)
+
+Resuming 10+ paused sessions in an unbounded burst can hit LLM provider rate limits or saturate local worktree CPU/disk I/O. `radar_scheduler.py` enforces deterministic ordering and bounded pacing:
+- **Deterministic Priority Key (`order_resume_targets`)**: Selected targets are sorted strictly by `(priority_rank, -safe_update_epoch, cid)` where `PAUSED_PENDING_RELAY` (`0`) > `PAUSED_INTERRUPTED` (`1`) > `PAUSED_UNSTARTED` (`2`) > `WAITING_USER` (`3`, when opted in) > `BLOCKED_GATE` (`4`, when explicitly targeted via `--cid`). Non-finite or boolean `update_epoch` values are sanitized to `0.0` so `-epoch` never introduces `NaN` into Python's Timsort total ordering.
+- **Post-Collision Batch Cap (`--max-resume`, `apply_max_resume_cap`)**: Accepts an integer $\ge 0$ (`0` = unlimited; negative or non-integer values fail fast with exit code `2` `INVALID_ARGS` prior to any loopback RPC). The cap executes *after* `detect_worktree_collisions()` so shared-worktree candidates cannot bypass `CONFLICT_SHARED_WORKTREE` by being truncated to a single survivor, and `CONFLICT_RUNNING_WORKTREE` items never waste dispatch slots. Excess collision-free targets are reported in `skipped` with `skipped_reason="MAX_RESUME_CAP"`.
+- **Clamped Worker Pool & Monotonic Semaphore Pacing (`--max-workers`, `--stagger-ms`, `execute_scheduled_dispatches`)**: `--max-workers` defaults to `6` and is clamped to `1..16`. `--stagger-ms` defaults to `0.0` (negative or non-finite values fail fast with exit code `2` `INVALID_ARGS`; `--dry-run` forces `0` sleep). A `BoundedSemaphore(effective_workers)` gates worker slot acquisition *before* computing `time.monotonic()` launch intervals and submitting to `ThreadPoolExecutor`, ensuring queued tasks in multi-wave batches remain staggered even when multiple workers complete simultaneously, while collecting outcomes in deterministic priority order.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -105,6 +112,8 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
    - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
 7. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
    - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.
+8. **Applying `--max-resume` Before Worktree Collision Detection or Pacing with Wall-Clock `time.time()`**:
+   - *Rejected*: Slicing candidate targets to `--max-resume 1` *before* `detect_worktree_collisions()` would mask `CONFLICT_SHARED_WORKTREE` when two paused sessions share a dirty worktree and would waste resume quota on `CONFLICT_RUNNING_WORKTREE` sessions. Likewise, pacing via `time.time()` is vulnerable to NTP clock jumps, and sleeping only between unbounded `pool.submit()` calls allows queued tasks to burst simultaneously when busy workers finish together.
 
 ## 4. Synthetic 3-Piece Harness Benchmark
 

@@ -33,6 +33,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_scheduler as rs  # noqa: E402
 
 MAX_RPC_BYTES = 256 * 1024
 RESUMED_FROM_PREFIX = "resumed-from:"
@@ -2548,11 +2549,11 @@ def select_targets(
                 if it.cid not in seen:
                     seen.add(it.cid)
                     selected.append(it)
-        return selected
+        return rs.order_resume_targets(selected)
     allowed = set(AUTO_RESUMABLE_STATES)
     if include_waiting:
         allowed.add("WAITING_USER")
-    return [it for it in items if it.category in allowed]
+    return rs.order_resume_targets([it for it in items if it.category in allowed])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2573,6 +2574,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--model", default="", help="Override model for spawned sessions.")
     parser.add_argument("--limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Only inspect sessions updated within N hours (default: 72).")
+    parser.add_argument("--max-resume", default=str(rs.DEFAULT_MAX_RESUME), metavar="INT", help="Max paused sessions to resume in one batch (default: 0 = unlimited).")
+    parser.add_argument("--max-workers", default=str(rs.DEFAULT_MAX_WORKERS), metavar="INT", help="Parallel resume worker threads, clamped to 1..16 (default: 6).")
+    parser.add_argument("--stagger-ms", default=str(rs.DEFAULT_STAGGER_MS), metavar="FLOAT", help="Monotonic launch delay in ms between worker submissions (default: 0.0; 0 in --dry-run).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
     parser.add_argument("--allow-worktree-collision", action="store_true", help="Override worktree collision guard during --resume.")
     parser.add_argument("--dispatch-cooldown-sec", type=float, default=30.0, help="Per-source dispatch lock cooldown seconds (default: 30).")
@@ -2585,6 +2589,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    try:
+        schedule_cfg = rs.parse_schedule_config(
+            max_resume=args.max_resume,
+            max_workers=args.max_workers,
+            stagger_ms=args.stagger_ms,
+        )
+    except rs.ScheduleConfigError as exc:
+        err_detail = str(exc)
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
         else:
@@ -2727,7 +2745,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         explicit_cid_mode=bool(args.cid),
         allow_collision=args.allow_worktree_collision,
     )
-    if not targets and not skipped_collisions:
+    targets, skipped_cap = rs.apply_max_resume_cap(targets, schedule_cfg.max_resume)
+    if not targets and not skipped_collisions and not skipped_cap:
         msg: Dict[str, Any] = {
             "ok": True,
             "elapsed_ms": round(elapsed_ms, 1),
@@ -2900,33 +2919,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         res["receipt_error"] = "; ".join(receipt_errors)
                 return res
 
-    results: List[Dict[str, Any]] = []
-    lock_skipped: List[Dict[str, Any]] = []
-    if targets:
-        # 平行派發續跑請求，避免多對話串行等待 RPC
-        with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
-            fut_map = {pool.submit(_dispatch_with_lock, it): it for it in targets}
-            for fut in as_completed(fut_map):
-                it = fut_map[fut]
-                try:
-                    outcome = fut.result()
-                    if outcome.get("_skipped"):
-                        outcome.pop("_skipped", None)
-                        lock_skipped.append(outcome)
-                    else:
-                        results.append(outcome)
-                except Exception as exc:
-                    results.append(
-                        {
-                            "ok": False,
-                            "source_cid": it.cid,
-                            "title": it.title,
-                            "project": it.project_name,
-                            "error": str(exc),
-                        }
-                    )
+    results, lock_skipped = rs.execute_scheduled_dispatches(
+        targets,
+        _dispatch_with_lock,
+        max_workers=schedule_cfg.max_workers,
+        stagger_ms=schedule_cfg.stagger_ms,
+        dry_run=args.dry_run,
+    )
 
-    all_skipped = list(skipped_collisions) + lock_skipped
+    all_skipped = list(skipped_collisions) + list(skipped_cap) + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
     all_ok = all(r.get("ok") for r in results)
     if args.json:
