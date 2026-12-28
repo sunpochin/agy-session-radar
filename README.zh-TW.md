@@ -63,6 +63,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 - **Worktree 衝突防護與原子派發鎖（`radar_guardrails.py`）**：`--scan` 主動標註 `⚠️同目錄衝突`，`--resume` 自動暫緩與 `RUNNING` 衝突或同批共目錄的目標（`--cid <prefix>` 僅用於解除 `CONFLICT_SHARED_WORKTREE` 單選；若為 `CONFLICT_RUNNING_WORKTREE` 請等待執行中對話結束或顯式加 `--allow-worktree-collision` 覆寫），並透過 OS 檔案鎖 + 冷卻收據（`--dispatch-cooldown-sec`）防止多終端機重複派發。
 - **三波紅藍對抗強化分類器**：通過 270 項對抗與配對良性測試案例（[基準報告](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)），100% 攔截 `BLOCKED_GATE` / `WAITING_USER` 並達到 0% 誤報。
 - **選配唯讀跨層探針與 SVG 匯出（`--enrich` / `--with-reviewlatch` / `--export-svg`）**：預設 `--scan` 維持零外部子程序 <200ms；顯式開啟時唯讀探測 Git 分支／合併／髒工作區、Compaction Guard `.state-v4` 懸崖與 ReviewLatch PR 狀態，並匯出暗色系艦隊 SVG 圖卡。
+- **零敏感資訊狀態轉移比對與週期巡檢雷達（`radar_watch.py`：`--since-last` / `--watch`）**：`--since-last` 以 `0o600` 原子寫入最小化狀態快照（`~/.antigravity-anchors/.radar-state.json`，僅存 `cid/category/run_state/step_count/project_id/update_epoch` 六欄，零標題、零提示詞、零路徑落盤），醒目標示 `RUNNING -> BLOCKED_GATE`、`RUNNING -> WAITING_USER`、`RUNNING -> PAUSED_INTERRUPTED`、`RUNNING -> DONE`、`NEW` 與 `DISAPPEARED_OR_ARCHIVED` 變化；`--watch <seconds>`（可搭配 `--max-iterations <int>` 與 `--json` 單行 NDJSON）提供純唯讀週期狀態變化串流。
 
 `BLOCKED_GATE` 預設仍受保護，不被批次 `--resume` 誤觸；只有在使用者明確指定 `--cid <id>` 並授權繼續修（例如 `--cross-vendor-review` 或正向未遭否定之 `繼續修`）時，`resume_paused.py` 才會附加精簡續跑提示。
 

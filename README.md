@@ -62,6 +62,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 - **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
+- **Zero-PII State Transition Diff & Read-Only Watch (`radar_watch.py`)**: `--since-last` diffs the live scan against an atomic `0o600` snapshot (`~/.antigravity-anchors/.radar-state.json`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`) storing only `(cid, category, run_state, step_count, project_id, update_epoch)`—zero prompts, titles, or file paths on disk—and highlights `RUNNING -> BLOCKED_GATE`, `RUNNING -> WAITING_USER`, `RUNNING -> PAUSED_INTERRUPTED`, `RUNNING -> DONE`, `NEW`, and `DISAPPEARED_OR_ARCHIVED` transitions; `--watch <seconds>` (with optional `--max-iterations <int>`) streams read-only transition deltas or heartbeats in Markdown or line-delimited JSON (`--json`).
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
 
 ## Installation (Antigravity Plugin or Standalone Skill)
@@ -88,6 +89,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --sc
 
 # 1b. Mobile brief mode (<=15 lines: running / review / blocked + one-click resume command)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --mobile
+
+# 1c. Highlight state transitions since the last snapshot (or stream periodic read-only deltas / NDJSON)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --since-last
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --watch 10 --json
 
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run

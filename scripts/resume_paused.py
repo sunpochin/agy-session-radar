@@ -33,6 +33,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_watch as rw  # noqa: E402
 
 MAX_RPC_BYTES = 256 * 1024
 RESUMED_FROM_PREFIX = "resumed-from:"
@@ -2580,8 +2581,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
+    parser.add_argument("--since-last", action="store_true", help="Compare live scan against previous 0o600 state snapshot and highlight transitions.")
+    parser.add_argument("--watch", default=None, metavar="SECONDS", help="Read-only periodic scan interval in seconds (> 0) emitting transition deltas.")
+    parser.add_argument("--max-iterations", default=None, metavar="INT", help="Max polling iterations for --watch (default: 0 = until SIGINT).")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(rw.normalize_watch_argv(argv))
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2589,6 +2593,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
         else:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    watch_cfg, watch_err = rw.validate_cli_options(
+        since_last=args.since_last,
+        raw_watch=args.watch,
+        raw_max_iterations=args.max_iterations,
+        resume=args.resume,
+        archive_superseded=args.archive_superseded,
+        archive_after_stop=bool(args.archive_after_stop),
+    )
+    if watch_err:
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": watch_err}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {watch_err}", file=sys.stderr)
         return 2
 
     t0 = time.perf_counter()
@@ -2615,6 +2634,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 status = "OK" if r.get("ok") else f"ERR:{r.get('error')}"
                 print(f"- `{r['cid'][:8]}` [{status}] {r['title'][:52]} ({r['reason']})")
         return 0
+
+    if watch_cfg.watch_seconds is not None:
+        def _watch_scan_once() -> Tuple[List[SessionAuditItem], Dict[str, int], float]:
+            tick_t0 = time.perf_counter()
+            tick_items, tick_stats = audit_sessions(
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
+            )
+            tick_ms = (time.perf_counter() - tick_t0) * 1000.0
+            if args.enrich or args.with_reviewlatch:
+                re_enrich.enrich_sessions(
+                    tick_items,
+                    anchor_root=os.path.expanduser("~/.antigravity-anchors"),
+                    with_reviewlatch=args.with_reviewlatch,
+                )
+            if args.export_svg:
+                svg_dir = os.path.dirname(os.path.abspath(args.export_svg))
+                if svg_dir:
+                    os.makedirs(svg_dir, exist_ok=True)
+                with open(args.export_svg, "w", encoding="utf-8") as svg_f:
+                    svg_f.write(re_enrich.render_fleet_svg(tick_items, tick_stats, tick_ms))
+            return tick_items, tick_stats, tick_ms
+
+        return rw.run_watch_loop(
+            watch_seconds=watch_cfg.watch_seconds,
+            max_iterations=watch_cfg.max_iterations,
+            since_last=watch_cfg.since_last,
+            dry_run=args.dry_run,
+            json_output=args.json,
+            mobile=args.mobile,
+            scan_fn=_watch_scan_once,
+        )
 
     running_subagents: List[SessionAuditItem] = []
     try:
@@ -2652,6 +2703,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if not args.resume:
+        since_last_report: Optional[Dict[str, Any]] = None
+        if args.since_last:
+            try:
+                since_last_report = rw.evaluate_since_last(items, dry_run=args.dry_run)
+            except rw.SnapshotStateError as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "error_code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
+                return 1
+
         if args.json:
             sessions_payload = []
             for it in items:
@@ -2678,28 +2740,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "stats": stats,
                 "sessions": sessions_payload,
             }
+            if since_last_report is not None:
+                out_obj["since_last"] = since_last_report
             if args.export_svg:
                 out_obj["svg_path"] = args.export_svg
             if args.mobile:
-                out_obj["mobile_brief"] = format_mobile_brief(
+                mobile_text = format_mobile_brief(
                     items,
                     stats,
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                 )
+                if since_last_report is not None:
+                    mobile_text = rw.inject_mobile_since_last(mobile_text, since_last_report, max_lines=MOBILE_BRIEF_MAX_LINES)
+                out_obj["mobile_brief"] = mobile_text
             print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         elif args.mobile:
-            print(
-                format_mobile_brief(
-                    items,
-                    stats,
-                    elapsed_ms,
-                    limit=args.limit,
-                    max_age_hours=args.max_age_hours,
-                )
+            mobile_text = format_mobile_brief(
+                items,
+                stats,
+                elapsed_ms,
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
             )
+            if since_last_report is not None:
+                mobile_text = rw.inject_mobile_since_last(mobile_text, since_last_report, max_lines=MOBILE_BRIEF_MAX_LINES)
+            print(mobile_text)
         else:
+            if since_last_report is not None:
+                print(rw.format_since_last_markdown(since_last_report, dry_run=args.dry_run))
+                print()
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
             if args.export_svg:
                 print(f"\nSVG exported: `{args.export_svg}`")

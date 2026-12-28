@@ -35,6 +35,13 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --scan --mobile
   ```
 
+- **State transition diff & periodic watch (`--since-last` / `--watch`)**:
+  Compare the live scan against the previous minimal `0o600` snapshot (`~/.antigravity-anchors/.radar-state.json`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`; add `--dry-run` to inspect transitions without updating the snapshot), or poll read-only deltas every N seconds (`--max-iterations <int>` defaults to `0` = until `SIGINT`, `--json` emits line-delimited JSON):
+  ```bash
+  python3 "$RADAR_PY" --scan --since-last
+  python3 "$RADAR_PY" --watch 10 --max-iterations 3 --json
+  ```
+
 Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash

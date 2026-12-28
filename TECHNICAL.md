@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/radar_watch.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -89,6 +89,14 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
 
+### 2.9 Minimal Atomic State Snapshot & Polling Watch Radar (`radar_watch.py`)
+
+To let operators immediately spot newly stalled or finished sessions across long-lived agent windows without diffing full tables or persisting sensitive workspace context:
+- **Zero-PII `0o600` Atomic Snapshot (`~/.antigravity-anchors/.radar-state.json`)**: `save_state_snapshot()` persists strictly six scalar fields per non-superseded leaf (`cid`, `category`, `run_state`, `step_count`, `project_id`, `update_epoch`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`). Prompts, conversation titles, workspace paths, and transcript tails are excluded from disk; live titles and project names are joined solely from in-memory `SessionAuditItem` objects at render time.
+- **Symlink-Hardened Atomic Persistence**: Writes stage into a same-directory `tempfile.mkstemp()` file, enforce `os.chmod(..., 0o600)` independent of `umask`, `fsync()` the descriptor, verify target regularity/ownership via `os.lstat()` + `O_NOFOLLOW`, and commit via `os.replace()`. Symlinks, directories, FIFOs, oversized files (`> 2 MB`), and foreign-owned snapshots fail closed (`SnapshotStateError`), whereas truncated/corrupt JSON in an owned regular file self-heals cleanly (`corrupt_recovered=True`).
+- **Single-Fire Transition Diffing (`--since-last`)**: Snapshotting all active leaves returned by `audit_sessions()` (including `DONE` leaves) allows `compute_state_diff()` to detect `RUNNING -> BLOCKED_GATE`, `RUNNING -> WAITING_USER`, `RUNNING -> PAUSED_INTERRUPTED`, `RUNNING -> DONE`, `NEW`, and `DISAPPEARED_OR_ARCHIVED` transitions in urgency order without re-firing `RUNNING -> DONE` or misreporting `DONE` sessions as disappeared on later scans. Passing `--dry-run` computes the diff without mutating `.radar-state.json`.
+- **Read-Only Periodic Watch (`--watch <seconds>` + `--max-iterations <int>`)**: `run_watch_loop()` rejects non-finite, non-positive (`<= 0` or `> 86400`), negative iteration counts, or mutating mode combinations (`--resume` / archive flags) with exit code `2` (`INVALID_ARGS`). By default `--watch` maintains its rolling baseline purely in memory (zero disk writes unless `--since-last` is explicitly combined), emits concise 1-line heartbeats or highlighted transition blocks in Markdown and flushed single-line NDJSON in `--json` mode, and catches `KeyboardInterrupt` cleanly with exit code `0`.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -105,6 +113,8 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
    - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
 7. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
    - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.
+8. **Persisting Titles, Workspace Paths, or Transcript Snippets in `.radar-state.json`**:
+   - *Rejected*: Transition detection only requires `(cid, category, run_state, step_count, project_id, update_epoch)`. Joining human-readable titles and project names from the live in-memory scan avoids storing sensitive workspace paths or user prompts on disk.
 
 ## 4. Synthetic 3-Piece Harness Benchmark
 
