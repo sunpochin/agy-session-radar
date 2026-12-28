@@ -33,13 +33,36 @@ def session_key_for_cid(cid: str) -> str:
     return "cid-" + hashlib.sha256(c.encode("utf-8")).hexdigest()[:24]
 
 
+def _is_safe_cid_arg(cid: Any) -> bool:
+    """拒絕前導 '-'、空白、控制/隱形字元或超長值，防止透過 subprocess 參數注入 resume_paused.py CLI 旗標。"""
+    if not isinstance(cid, str):
+        return False
+    clean = cid.strip()
+    if not clean or clean != cid or clean.startswith("-"):
+        return False
+    if len(clean) > hook_adapter.MAX_IDENTIFIER_LEN:
+        return False
+    if any(ch.isspace() for ch in clean):
+        return False
+    return not hook_adapter.contains_invisible_or_control_chars(clean)
+
+
 def spawn_detached_archiver(source_cid: str, child_cid: str) -> None:
+    if not isinstance(source_cid, str) or not isinstance(child_cid, str):
+        return
+    src = source_cid.strip()
+    child = child_cid.strip()
+    if not _is_safe_cid_arg(src):
+        return
+    # 若提供或傳入非空 child_cid 卻不合法（如前導 '-'），必須整體中止而不可省略 --verify-child 直接封存父對話
+    if child_cid and not _is_safe_cid_arg(child):
+        return
     script = os.path.join(SCRIPT_DIR, "resume_paused.py")
     if not os.path.isfile(script):
         return
-    cmd = [sys.executable, script, "--archive-after-stop", source_cid]
-    if child_cid:
-        cmd.extend(["--verify-child", child_cid])
+    cmd = [sys.executable, script, "--archive-after-stop", src]
+    if child:
+        cmd.extend(["--verify-child", child])
     try:
         # 使用獨立背景 session 執行，讓同步 Hook 能在 <5ms 內立刻回傳 protojson，不阻塞對話收尾
         subprocess.Popen(
@@ -200,7 +223,7 @@ def handle_raw_payload(
     cid = (raw_cid or os.getenv("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
     anc_root = os.path.expanduser(os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors")
 
-    if cid and os.path.isdir(anc_root):
+    if _is_safe_cid_arg(cid) and os.path.isdir(anc_root):
         skey = session_key_for_cid(cid)
         if event == "Stop":
             # O(1) 單檔檢查：一般未交接對話只需一次 stat 即可直接返回，零掃描開銷
@@ -210,9 +233,14 @@ def handle_raw_payload(
                     with open(relay_fp, "r", encoding="utf-8") as f:
                         rel = json.load(f)
                     if isinstance(rel, dict):
-                        rel_src = str(rel.get("source_cid") or "").strip()
-                        child_cid = str(rel.get("spawned_cid") or "").strip()
-                        if (not rel_src or rel_src == cid) and child_cid and child_cid != cid:
+                        raw_rel_src = rel.get("source_cid")
+                        raw_child = rel.get("spawned_cid")
+                        rel_src_ok = raw_rel_src is None or (
+                            isinstance(raw_rel_src, str)
+                            and (not raw_rel_src.strip() or raw_rel_src.strip() == cid)
+                        )
+                        child_cid = raw_child.strip() if isinstance(raw_child, str) else ""
+                        if rel_src_ok and _is_safe_cid_arg(child_cid) and child_cid != cid:
                             spawn_detached_archiver(cid, child_cid)
                 except (OSError, ValueError, RecursionError):
                     pass
@@ -224,9 +252,14 @@ def handle_raw_payload(
                     with open(binding_fp, "r", encoding="utf-8") as f:
                         bnd = json.load(f)
                     if isinstance(bnd, dict):
-                        bnd_spawned = str(bnd.get("spawned_cid") or "").strip()
-                        parent_cid = str(bnd.get("parent_cid") or "").strip()
-                        if (not bnd_spawned or bnd_spawned == cid) and parent_cid and parent_cid != cid:
+                        raw_bnd_spawned = bnd.get("spawned_cid")
+                        raw_parent = bnd.get("parent_cid")
+                        bnd_spawned_ok = raw_bnd_spawned is None or (
+                            isinstance(raw_bnd_spawned, str)
+                            and (not raw_bnd_spawned.strip() or raw_bnd_spawned.strip() == cid)
+                        )
+                        parent_cid = raw_parent.strip() if isinstance(raw_parent, str) else ""
+                        if bnd_spawned_ok and _is_safe_cid_arg(parent_cid) and parent_cid != cid:
                             spawn_detached_archiver(parent_cid, cid)
                 except (OSError, ValueError, RecursionError):
                     pass

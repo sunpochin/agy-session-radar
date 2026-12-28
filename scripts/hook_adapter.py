@@ -33,6 +33,7 @@ MAX_JOINED_STRING_LEN = 16 * 1024
 MAX_REGEX_LEN = 512
 MAX_REGEX_GROUP_DEPTH = 8
 MAX_REGEX_QUANTIFIER_BOUND = 100
+MAX_REGEX_BRANCH_PATHS = 128
 
 SUPPORTED_HOSTS = frozenset({"antigravity", "claude", "codex", "gemini"})
 CANONICAL_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SessionStart"})
@@ -296,6 +297,9 @@ def read_bounded_bytes(stream: BinaryIO, max_bytes: int = MAX_PAYLOAD_BYTES) -> 
     limit = max_bytes + 1
     while total < limit:
         chunk = stream.read(min(65536, limit - total))
+        if chunk is None:
+            # 非阻塞描述符若回傳 None (EAGAIN) 絕不可誤判為 EOF 靜默截斷
+            raise MalformedPayloadError("Non-blocking stream returned no data before EOF")
         if not chunk:
             break
         chunks.append(chunk)
@@ -539,26 +543,29 @@ def _fail_closed_decision(
 
 
 def _parse_brace_quantifier(pattern: str, start: int) -> Optional[Tuple[int, int, Optional[int]]]:
-    """解析 {m}、{m,}、{m,n} 量詞；若非合法量詞語法則回傳 None 視為字面大括號。"""
+    """對齊 Python re._parser 解析 {m}、{m,}、{m,n}、{,n}、{,} 量詞；非合法語法（如 {}）回傳 None 視為字面大括號。"""
     n = len(pattern)
     i = start + 1
-    # 靜態掃描僅允許 ASCII 數字，避免 Python str.isdigit() 把 '²' 等字元誤認並於 int() 拋出 ValueError
-    if i >= n or not ("0" <= pattern[i] <= "9"):
+    if i >= n or pattern[i] == "}":
         return None
+    # 靜態掃描僅允許 ASCII 數字，避免 Python str.isdigit() 把 '²' 等字元誤認並於 int() 拋出 ValueError
     m_start = i
     while i < n and ("0" <= pattern[i] <= "9"):
         i += 1
-    min_rep = int(pattern[m_start:i])
-    max_rep: Optional[int] = min_rep
+    lo_str = pattern[m_start:i]
     if i < n and pattern[i] == ",":
         i += 1
         n_start = i
         while i < n and ("0" <= pattern[i] <= "9"):
             i += 1
-        if i == n_start:
-            max_rep = None
-        else:
-            max_rep = int(pattern[n_start:i])
+        hi_str = pattern[n_start:i]
+        min_rep = int(lo_str) if lo_str else 0
+        max_rep: Optional[int] = int(hi_str) if hi_str else None
+    else:
+        if not lo_str:
+            return None
+        min_rep = int(lo_str)
+        max_rep = min_rep
     if i >= n or pattern[i] != "}":
         return None
     end_idx = i + 1
@@ -635,13 +642,18 @@ def _codepoint_bucket(cp: int) -> int:
 
 
 def _fold_case_mask(mask: int, ascii_only: bool) -> int:
-    """在 (?i) 模式下展開大小寫等價字元集合（含 Unicode K/S 跨 ASCII 摺疊保守超集）。"""
+    """在 (?i) 模式下雙向展開大小寫等價字元集合（涵蓋 ASCII i/k/s <-> NON_ASCII_WORD <-> NON_ASCII_OTHER 跨桶摺疊）。"""
     upper = (mask >> ord("A")) & ((1 << 26) - 1)
     lower = (mask >> ord("a")) & ((1 << 26) - 1)
     letters = upper | lower
     folded = mask | (letters << ord("A")) | (letters << ord("a"))
-    if not ascii_only and (folded & (_UNICODE_CASEFOLD_BRIDGE_MASK | _BUCKET_NON_ASCII_WORD)):
-        folded |= _BUCKET_NON_ASCII_WORD
+    if not ascii_only:
+        if folded & _UNICODE_CASEFOLD_BRIDGE_MASK:
+            folded |= _BUCKET_NON_ASCII_WORD
+        if folded & _BUCKET_NON_ASCII_WORD:
+            folded |= _UNICODE_CASEFOLD_BRIDGE_MASK | _BUCKET_NON_ASCII_OTHER
+        if folded & _BUCKET_NON_ASCII_OTHER:
+            folded |= _BUCKET_NON_ASCII_WORD | _UNICODE_CASEFOLD_BRIDGE_MASK
     return folded
 
 
@@ -880,6 +892,9 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             "out_nullable_mask": 0,
             "out_nullable_count": 0,
             "total_mask": 0,
+            # 累積單一分支內展開的選擇路徑乘積與同層分支總和，攔截無 * / + 但展開為 2^k 的 (a|aa)^k 與 a?^k a^k
+            "branch_paths": 1,
+            "group_paths_sum": 0,
             "has_quantifier": False,
             "has_repeating": False,
             "has_alternation": False,
@@ -889,13 +904,23 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             "pending_closed_group": None,
         }
 
+    def _multiply_branch_paths(frame: Dict[str, Any], factor: int) -> None:
+        if factor > 1:
+            frame["branch_paths"] *= factor
+            if frame["branch_paths"] > MAX_REGEX_BRANCH_PATHS:
+                raise PolicyEvaluationError(
+                    f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
+                )
+
     def _flush_pending(frame: Dict[str, Any]) -> None:
         """結算前一個未接量詞的原子是否構成與前序重複量詞完全互斥的強制分隔符。"""
         if not frame["pending_atom"]:
             return
         closed_grp = frame["pending_closed_group"]
+        if closed_grp is not None:
+            _multiply_branch_paths(frame, closed_grp["group_paths"])
         if frame["pending_is_zero_width"]:
-            # 零寬度斷言（\b、^、$、(?=...)）不消耗輸入字元，不可解除前序重複追蹤；
+            # 零寬度斷言（\b、^、$、(?=...)）或純空群組（(?:)）不消耗輸入字元，不可解除前序重複追蹤；
             # 若 lookaround 內部自身含重複量詞，保守併入其字元集以防多段 lookaround 疊代回溯。
             if closed_grp is not None and closed_grp["has_repeating"]:
                 frame["trailing_repeating_mask"] |= closed_grp["total_mask"]
@@ -962,6 +987,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             continue
 
         if ch == "(":
+            group_open_idx = i
             _flush_pending(top)
             if len(stack) > MAX_REGEX_GROUP_DEPTH:
                 raise PolicyEvaluationError(
@@ -1038,7 +1064,11 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                         child_ascii = False
 
                     if pattern[i] == ")":
-                        # 全域旗標（如開頭 (?i)）作用於整個外層表達式，不產生子群組原子
+                        # 全域旗標（如開頭 (?i)）僅允許位於模式起點，防止舊版 Python 中途開啟 (?i) 破壞前序大小寫互斥假設
+                        if group_open_idx != 0:
+                            raise PolicyEvaluationError(
+                                "Global inline regex flags are only allowed at the start of the pattern"
+                            )
                         for fr in stack:
                             fr["ignorecase"] = child_ic
                             fr["dotall"] = child_dotall
@@ -1074,28 +1104,36 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 parent["has_repeating"] = True
             if closed["has_alternation"]:
                 parent["has_alternation"] = True
+            closed_group_paths = closed["group_paths_sum"] + closed["branch_paths"]
+            if closed_group_paths > MAX_REGEX_BRANCH_PATHS:
+                raise PolicyEvaluationError(
+                    f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
+                )
             closed_out_trailing = closed["out_trailing_mask"] | closed["trailing_repeating_mask"]
             closed_out_nullable_mask = closed["out_nullable_mask"] | closed["trailing_nullable_mask"]
             closed_out_nullable_count = max(closed["out_nullable_count"], closed["trailing_nullable_count"])
+            # 純空或僅含零寬斷言之群組（total_mask == 0，例如 (?:) 或 (\b)）等同零寬原子，不可套用量詞或充當分隔符
+            closed_is_zw = closed["is_zero_width"] or (closed["total_mask"] == 0)
             parent["pending_atom"] = True
-            parent["pending_is_zero_width"] = closed["is_zero_width"]
+            parent["pending_is_zero_width"] = closed_is_zw
             parent["pending_closed_group"] = {
                 "has_quantifier": closed["has_quantifier"],
                 "has_repeating": closed["has_repeating"],
                 "has_alternation": closed["has_alternation"],
+                "group_paths": closed_group_paths,
                 "out_trailing_mask": (
                     parent["trailing_repeating_mask"]
-                    if closed["is_zero_width"]
+                    if closed_is_zw
                     else closed_out_trailing
                 ),
                 "out_nullable_mask": (
                     parent["trailing_nullable_mask"]
-                    if closed["is_zero_width"]
+                    if closed_is_zw
                     else closed_out_nullable_mask
                 ),
                 "out_nullable_count": (
                     parent["trailing_nullable_count"]
-                    if closed["is_zero_width"]
+                    if closed_is_zw
                     else closed_out_nullable_count
                 ),
                 "total_mask": closed["total_mask"],
@@ -1111,6 +1149,12 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             top["out_nullable_count"] = max(top["out_nullable_count"], top["trailing_nullable_count"])
             top["trailing_nullable_mask"] = top["entry_nullable_mask"]
             top["trailing_nullable_count"] = top["entry_nullable_count"]
+            top["group_paths_sum"] += top["branch_paths"]
+            if top["group_paths_sum"] > MAX_REGEX_BRANCH_PATHS:
+                raise PolicyEvaluationError(
+                    f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
+                )
+            top["branch_paths"] = 1
             top["has_alternation"] = True
             i += 1
             continue
@@ -1118,12 +1162,15 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
         quant_detected = False
         is_repeating_quant = False
         is_nullable_quant = False
+        is_zero_count_quant = False
+        is_optional_single_quant = False
         next_i = i + 1
 
         if ch in ("+", "*", "?"):
             quant_detected = True
             is_repeating_quant = ch in ("+", "*")
             is_nullable_quant = ch in ("*", "?")
+            is_optional_single_quant = ch == "?"
             if next_i < n and pattern[next_i] in ("?", "+"):
                 next_i += 1
         elif ch == "{":
@@ -1141,6 +1188,8 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 quant_detected = True
                 is_repeating_quant = (max_rep is None) or (max_rep > 1)
                 is_nullable_quant = min_rep == 0
+                is_zero_count_quant = max_rep == 0
+                is_optional_single_quant = min_rep == 0 and max_rep == 1
 
         if quant_detected:
             total_quantifiers += 1
@@ -1163,9 +1212,21 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     raise PolicyEvaluationError(
                         "Repeated regex alternation groups are disallowed for ReDoS safety"
                     )
-                atom_mask = closed_grp["total_mask"]
+                atom_mask = 0 if is_zero_count_quant else closed_grp["total_mask"]
+                base_paths = closed_grp["group_paths"]
             else:
-                atom_mask = top["pending_atom_mask"]
+                atom_mask = 0 if is_zero_count_quant else top["pending_atom_mask"]
+                base_paths = 1
+
+            if is_zero_count_quant:
+                quant_paths = 1
+            elif is_optional_single_quant:
+                quant_paths = 1 + base_paths
+            elif not is_repeating_quant:
+                quant_paths = base_paths
+            else:
+                quant_paths = 1
+            _multiply_branch_paths(top, quant_paths)
 
             top["total_mask"] |= atom_mask
             if is_repeating_quant:
@@ -1177,7 +1238,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 top["has_repeating"] = True
                 top["trailing_repeating_mask"] = atom_mask
             elif not is_nullable_quant:
-                # {1} / {1,1} 等同單次必填原子，僅在與前序重複集合完全互斥時才可解除追蹤
+                # {1} / {1,1} 等同單次必填原子，僅在所有分支皆與前序重複集合完全互斥時才可解除追蹤
                 if closed_grp is not None:
                     top["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
                     top["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
@@ -1481,13 +1542,20 @@ def load_policy_file(
     if not stat.S_ISREG(lstat_res.st_mode):
         raise PolicyEvaluationError("Policy file must be a regular file")
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # 加入 O_NONBLOCK 防止攻擊者在 lstat 與 open 之間將路徑替換為無寫入端之 FIFO (named pipe) 造成無限阻塞
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = -1
     try:
         fd = os.open(raw_path, open_flags)
         fstat_res = os.fstat(fd)
         if not stat.S_ISREG(fstat_res.st_mode):
             raise PolicyEvaluationError("Opened policy descriptor is not a regular file")
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         # 在 POSIX 系統上拒絕 world-writable 策略檔，防止同機低權限行程篡改共用目錄下的規則
         if os.name == "posix" and (fstat_res.st_mode & stat.S_IWOTH) != 0:
             raise PolicyEvaluationError("World-writable policy file rejected for security")
@@ -2059,15 +2127,67 @@ def process_hook_bytes(
     return (code, payload, decision)
 
 
+_CACHED_VALUE_TAKING_CLI_FLAGS: Optional[frozenset[str]] = None
+
+
+def _get_value_taking_cli_flags() -> frozenset[str]:
+    """從 _build_arg_parser() 動態收集並快取所有會消耗下一個參數值的 CLI 旗標，避免與 parser 定義脫鉤。"""
+    global _CACHED_VALUE_TAKING_CLI_FLAGS
+    if _CACHED_VALUE_TAKING_CLI_FLAGS is None:
+        parser = _build_arg_parser()
+        parser_flags = {
+            opt
+            for action in parser._actions
+            if action.nargs != 0
+            for opt in action.option_strings
+        }
+        _CACHED_VALUE_TAKING_CLI_FLAGS = frozenset(
+            parser_flags | {"--hint", "--remediation-hint"}
+        )
+    return _CACHED_VALUE_TAKING_CLI_FLAGS
+
+
 def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
-    """在 argparse 失敗前掃描原始參數，讓 --host antigravity --event Stop 遇到旗標錯誤時仍能輸出安全 protojson。"""
-    prefix = f"{flag}="
-    for idx, token in enumerate(argv):
-        if token == flag and idx + 1 < len(argv):
-            return argv[idx + 1]
-        if token.startswith(prefix):
-            return token[len(prefix) :]
-    return None
+    """在 argparse 失敗時安全掃描原始參數：遇到 `--` 立即停止、跳過帶值旗標消耗的參數、--host 取最後值、--event 衝突則拒絕。"""
+    value_flags = _get_value_taking_cli_flags()
+    seen_values: List[str] = []
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        token = argv[idx]
+        if not isinstance(token, str):
+            idx += 1
+            continue
+        # `--` 之後皆為位置參數，防止 `--bad-flag -- --event Stop` 偽造事件降級放行
+        if token == "--":
+            break
+        if token.startswith("--") and "=" in token:
+            opt_name, opt_val = token.split("=", 1)
+            if opt_name == flag:
+                seen_values.append(opt_val)
+            idx += 1
+            continue
+        if token in value_flags:
+            if idx + 1 >= n or argv[idx + 1] == "--":
+                # 帶值旗標在結尾或 `--` 前缺漏值時記錄空字串，使尾端殘缺的 `--host` / `--event` 觸發 fail-closed
+                if token == flag:
+                    seen_values.append("")
+                break
+            next_val = argv[idx + 1]
+            if token == flag:
+                seen_values.append(next_val if isinstance(next_val, str) else "")
+            idx += 2
+            continue
+        idx += 1
+
+    if not seen_values:
+        return None
+    if flag == "--event":
+        # 多次傳入相異 --event 時拒絕採信並回傳 None，由呼叫端回退最高風險 PreToolUse
+        if len(set(seen_values)) > 1:
+            return None
+        return seen_values[0]
+    return seen_values[-1]
 
 
 def _resolve_event_from_raw_bytes(
@@ -2117,9 +2237,11 @@ def _emit_cli_fallback_on_error(
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
+    # 停用前綴縮寫（如 --ev -> --event），確保正式解析與錯誤回退掃描器對未知縮寫一致 fail-closed
     parser = argparse.ArgumentParser(
         prog="hook_adapter.py",
         description="Portable, zero-dependency, fail-closed Lifecycle Hook adapter across Antigravity, Claude Code, Codex CLI, and Gemini CLI.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--host",
@@ -2262,12 +2384,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cli_overrides["default_pre_tool_action"] = args.default_pre_tool
             policy = merge_hook_policies(policy, cli_overrides)
         except HookAdapterError as exc:
-            # 先從已通過上限檢查的 stdin 解析實際事件（例如 Stop），避免未傳 --event 時誤用 PreToolUse 阻擋 Stop
-            error_event = _resolve_event_from_raw_bytes(
-                args.host,
-                raw_bytes,
-                safe_fallback,
-                max_bytes=args.max_bytes,
+            # 僅當 CLI 未顯式指定 --event 時才從已驗證 stdin 推導實際事件（如 Stop）；
+            # 若呼叫端已顯式釘選 --event PreToolUse，絕不允許 stdin 的 Stop 覆寫降級為放行
+            error_event = (
+                _resolve_event_from_raw_bytes(
+                    args.host,
+                    raw_bytes,
+                    safe_fallback,
+                    max_bytes=args.max_bytes,
+                )
+                if args.event is None
+                else safe_fallback
             )
             decision = _fail_closed_decision(
                 error_event,

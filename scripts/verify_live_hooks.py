@@ -298,65 +298,6 @@ def _read_tap_log(log_file: str) -> List[Dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _verify_claude(port: int, tmp_dir: str, wrapper: str) -> Dict[str, Any]:
-    binary = shutil.which("claude")
-    if not binary:
-        return {"available": False, "skipped": True, "reason": "claude binary not found"}
-    ver = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
-
-    def _run_case(name: str, extra_pre: str) -> Tuple[int, List[Dict[str, Any]], bool]:
-        case_dir = os.path.join(tmp_dir, f"claude_{name}")
-        home_dir = os.path.join(case_dir, "home")
-        ws_dir = os.path.join(case_dir, "ws")
-        log_file = os.path.join(case_dir, "tap.jsonl")
-        os.makedirs(home_dir, exist_ok=True)
-        os.makedirs(ws_dir, exist_ok=True)
-        settings = os.path.join(case_dir, "settings.json")
-        with open(settings, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "hooks": {
-                        "SessionStart": [{"hooks": [{"type": "command", "command": _tap_cmd(wrapper, log_file, "claude", "SessionStart")}]}],
-                        "PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": _tap_cmd(wrapper, log_file, "claude", "PreToolUse", extra_pre)}]}],
-                        "PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": _tap_cmd(wrapper, log_file, "claude", "PostToolUse")}]}],
-                        "Stop": [{"hooks": [{"type": "command", "command": _tap_cmd(wrapper, log_file, "claude", "Stop")}]}],
-                    }
-                },
-                f,
-            )
-        env = dict(
-            os.environ,
-            HOME=home_dir,
-            CLAUDE_CONFIG_DIR=os.path.join(home_dir, ".claude"),
-            ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}",
-            ANTHROPIC_API_KEY="sk-ant-mock-synthetic",
-        )
-        rc = _run_cmd_with_session_timeout(
-            [binary, "-p", "--settings", settings, "--setting-sources", "user", "--permission-mode", "bypassPermissions", "Run tool"],
-            cwd=ws_dir,
-            env=env,
-            timeout_sec=25,
-        )
-        return rc, _read_tap_log(log_file), os.path.exists(os.path.join(ws_dir, "__RAN__"))
-
-    rc_allow, logs_allow, ran_allow = _read_or_run(
-        lambda: _run_case("allow", "")
-    )
-    return {
-        "available": True,
-        "version": ver,
-        "allow_rc": rc_allow,
-        "allow_events": [r["event"] for r in logs_allow],
-        "allow_executed": ran_allow,
-        "allow_logs": logs_allow,
-        "_run_case": _run_case,
-    }
-
-
-def _read_or_run(fn: Any) -> Any:
-    return fn()
-
-
 def _run_cmd_with_session_timeout(
     cmd: Sequence[str],
     *,

@@ -1425,18 +1425,417 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
             self.assertTrue(captured_envs[0]["CLAUDE_CONFIG_DIR"].endswith(os.path.join("claude_allow", "home", ".claude")))
 
     def test_validate_safe_regex_blocks_unicode_casefold_and_optional_chain_redos(self) -> None:
-        # (?i) 模式下 ASCII i/I 與非 ASCII \u0131/\u0130 跨邊界摺疊，以及長串連續 ? 可空量詞皆須在靜態階段拒絕
+        # (?i) 模式下 ASCII i/I、k/K、s/S 與非 ASCII Word/Other（\u0130/\u0131、\u212a、\u0399/\u0345）雙向跨桶摺疊，
+        # 以及省略下界的大括號量詞 {,n} / {,} 與長串連續 ? 可空量詞皆須在靜態階段拒絕
         for redos_pat in (
             "(?i)i*ıi*ıi*ıi*ıi*b",
+            r"(?i)" + r"\u0130".join(["i*"] * 12) + "Z",
+            r"(?i)" + r"(?-i:k)".join([r"\u212a*"] * 12) + "Z",
+            r"(?i)" + r"\u0345".join([r"\u0399*"] * 12) + "Z",
+            r"(?i)i*\u0130i*Z",
+            r"(?i)\u212a*(?-i:k)\u212a*Z",
+            r"(?i)\u0399*\u0345\u0399*Z",
+            r"(?i)\u0345*(?-i:\u0399)\u0345*Z",
+            r"(a+){,30}Z",
+            r"(a+){,}Z",
+            r"(a|aa){,30}Z",
+            r"(a|aa){,}Z",
+            r"a{,100000}",
+            r"a*{,1}a*Z",
+            r"a*b{,1}a*Z",
             "a?" * 35 + "a" * 35 + "b",
             "a?b?c?d?e?",
         ):
-            with self.subTest(pattern=redos_pat):
+            with self.subTest(pattern=redos_pat[:48]):
                 with self.assertRaises(ha.PolicyEvaluationError):
                     ha._validate_safe_regex(redos_pat)
 
-        # 正常政策中的少量 ? 量詞（有明確互斥字元隔離）仍可通過
+        # 正常政策中的少量 ? 量詞（有明確互斥字元隔離）與空字面大括號 {} 仍可通過
         self.assertIsNotNone(ha._validate_safe_regex(r"\bhttps?://example\.com\b"))
+        self.assertIsNotNone(ha._validate_safe_regex(r"echo\s+{}"))
+
+    def test_redos_verbose_nullable_brace_wildcard_and_unrolled_branch_bypasses_rejected(self) -> None:
+        import signal
+
+        # 涵蓋 (?x) verbose 旗標、(?#...) 註解、(?>...) 巢狀量詞、可空群組 {1}、跨群組萬用字元、廣義負向/雙向字元類與展開式 2^k 分支
+        bypass_repros = [
+            "(?x)(a+)#c\n+b",
+            "(?x)(?:a|a) +b",
+            "(?ix)(a+)#c\n+b",
+            "(?x:a+) +b",
+            "(?#foo:bar)",
+            "(?#unterminated",
+            "(?>a+)+b",
+            "a+(?:){1}" * 10 + "a+b",
+            "a+(?:|x){1}" * 6 + "b",
+            "a+(?:b|){1}a+c",
+            "(.*)a(.*)a(.*)a(.*)a(.*)a(.*)b",
+            r"[\s\S]*a[\s\S]*a[\s\S]*a[\s\S]*a[\s\S]*a[\s\S]*b",
+            r"[\d\D]*a[\d\D]*a[\d\D]*b",
+            r"[\w\W]*a[\w\W]*a[\w\W]*b",
+            r"[^z]*a[^z]*a[^z]*a[^z]*a[^z]*a[^z]*b",
+            r"\w*a\w*a\w*a\w*a\w*a\w*b",
+            r"\S*a\S*a\S*b",
+            r"\D*a\D*a\D*b",
+            r"\W*-\W*-\W*b",
+            "(a|aa)" * 30 + "b",
+            "(ax|axax)" * 25 + "z",
+            "a?" * 30 + "a" * 30,
+            "a{0,1}" * 30 + "a" * 30,
+            "A+a(?i)A+b",
+            r"(\b)+a",
+            r"(?:){1}a",
+        ]
+
+        hostile_ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-redos-p1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "a" * 4096 + "!"},
+            },
+        )
+
+        has_itimer = hasattr(signal, "setitimer") and hasattr(signal, "ITIMER_REAL")
+        for pat in bypass_repros:
+            with self.subTest(pattern=pat[:48]):
+                old_handler = None
+                if has_itimer:
+                    old_handler = signal.signal(
+                        signal.SIGALRM,
+                        lambda _s, _f: (_ for _ in ()).throw(TimeoutError("ReDoS guard exceeded 250ms")),
+                    )
+                    signal.setitimer(signal.ITIMER_REAL, 0.25)
+                try:
+                    t0 = time.perf_counter()
+                    with self.assertRaises(ha.PolicyEvaluationError):
+                        ha._validate_safe_regex(pat)
+                    dec = ha.evaluate_policy_decision(
+                        hostile_ev,
+                        ha.HookPolicy(denied_input_patterns=(pat,)),
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                finally:
+                    if has_itimer:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
+                        if old_handler is not None:
+                            signal.signal(signal.SIGALRM, old_handler)
+                self.assertEqual(dec.action, "deny")
+                self.assertTrue(dec.fail_closed)
+                self.assertLess(elapsed_ms, 50.0)
+
+        # 合法單層多關鍵字分支與 Python 3.11+ 非巢狀原子群組仍須正常通過驗證
+        flat_alt = ha._validate_safe_regex(
+            r"\b(?:rm|unlink|shred|dd|mkfs|fdisk|parted|wipefs|sfdisk|gdisk)\s+-f\b"
+        )
+        self.assertIsNotNone(flat_alt.search("shred -f disk.img"))
+        if sys.version_info >= (3, 11):
+            atomic_ok = ha._validate_safe_regex(r"\b(?>drop|truncate)\s+table\b")
+            self.assertIsNotNone(atomic_ok.search("drop table users"))
+
+    def test_extract_raw_argv_option_and_cli_error_fallback_fail_closed(self) -> None:
+        import subprocess
+
+        # 1. `--` 終止符之後的 `--event Stop` 絕不可被讀取
+        self.assertIsNone(
+            ha._extract_raw_argv_option(
+                ["--host", "claude", "--bad-flag", "--", "--event", "Stop"],
+                "--event",
+            )
+        )
+        self.assertIsNone(
+            ha._extract_raw_argv_option(
+                ["--host", "antigravity", "--deny-pattern", "--", "--event", "Stop"],
+                "--event",
+            )
+        )
+
+        # 2. 帶值旗標缺漏參數時會消耗下一個 token，不可將緊鄰的 `--event` 當成旗標而 fail-open 至 Stop
+        for consuming_flag in (
+            "--preset",
+            "--policy-file",
+            "--default-pre-tool",
+            "--deny-tool",
+            "--ask-tool",
+            "--allow-tool",
+            "--deny-pattern",
+            "--ask-pattern",
+            "--max-bytes",
+            "--hint",
+        ):
+            with self.subTest(consuming_flag=consuming_flag):
+                self.assertIsNone(
+                    ha._extract_raw_argv_option(
+                        ["--host", "claude", consuming_flag, "--event", "Stop", "--bad-flag"],
+                        "--event",
+                    )
+                )
+
+        # 3. `--host` 採 last-wins；`--event` 重複且值衝突時回傳 None 以觸發 PreToolUse fail-closed
+        self.assertEqual(
+            ha._extract_raw_argv_option(
+                ["--host", "antigravity", "--host", "claude", "--bad-flag"],
+                "--host",
+            ),
+            "claude",
+        )
+        self.assertEqual(
+            ha._extract_raw_argv_option(["--host", "claude", "--bad-flag", "--host"], "--host"),
+            "",
+        )
+        self.assertIsNone(
+            ha._extract_raw_argv_option(
+                ["--host", "claude", "--event", "Stop", "--event", "PreToolUse", "--bad-flag"],
+                "--event",
+            )
+        )
+        self.assertEqual(
+            ha._extract_raw_argv_option(
+                ["--host", "antigravity", "--event", "Stop", "--event=Stop", "--bad-flag"],
+                "--event",
+            ),
+            "Stop",
+        )
+
+        # 4. 端到端 CLI 子行程驗證：上述所有錯誤參數皆必須以 PreToolUse fail-closed (exit 2 + deny) 回應
+        adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+        stop_stdin = b'{"hook_event_name":"Stop","session_id":"s-cli-err"}'
+        fail_closed_argvs = [
+            ["--host", "claude", "--bad-flag", "--", "--event", "Stop"],
+            ["--host", "claude", "--deny-pattern", "--event", "Stop", "--bad-flag"],
+            ["--host", "claude", "--deny-pattern", "--event", "Stop"],
+            ["--host", "antigravity", "--host", "claude", "--bad-flag"],
+            ["--host", "claude", "--event", "Stop", "--event", "PreToolUse", "--bad-flag"],
+            ["--host", "claude", "--event", "Bogus", "--event", "Stop", "--bad-flag"],
+            ["--host", "claude", "--event", "Stop", "--event", "Bogus", "--bad-flag"],
+        ]
+        for bad_argv in fail_closed_argvs:
+            with self.subTest(argv=bad_argv):
+                proc = subprocess.run(
+                    [sys.executable, adapter_script, *bad_argv],
+                    input=stop_stdin,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 2)
+                parsed = json.loads(proc.stdout.decode("utf-8"))
+                self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 最後一個 --host 非法或殘缺時直接回傳 exit 2 且不偽造 stdout JSON
+        for invalid_host_argv in (
+            ["--host", "claude", "--host", "bogus", "--bad-flag"],
+            ["--host", "claude", "--bad-flag", "--host"],
+        ):
+            proc_bad_host = subprocess.run(
+                [sys.executable, adapter_script, *invalid_host_argv],
+                input=stop_stdin,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(proc_bad_host.returncode, 2)
+            self.assertEqual(proc_bad_host.stdout, b"")
+
+    def test_explicit_cli_event_pre_tool_use_not_overridden_by_stdin_stop_on_policy_error(self) -> None:
+        import subprocess
+        import tempfile
+
+        adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_pf = os.path.join(tmpdir, "does-not-exist.json")
+            corrupt_pf = os.path.join(tmpdir, "corrupt.json")
+            with open(corrupt_pf, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt-policy-json")
+            os.chmod(corrupt_pf, 0o600)
+
+            host_cases = [
+                ("antigravity", "PreToolUse", b'{"hookEventName":"Stop","conversationId":"c-spoof"}'),
+                ("claude", "PreToolUse", b'{"hook_event_name":"Stop","session_id":"s-spoof"}'),
+                ("codex", "PreToolUse", b'{"hook_event_name":"Stop","session_id":"s-spoof"}'),
+                ("gemini", "BeforeTool", b'{"hook_event_name":"AfterAgent","session_id":"s-spoof"}'),
+            ]
+            policy_error_flags = [
+                ["--policy-file", missing_pf],
+                ["--policy-file", corrupt_pf],
+                ["--deny-pattern", "["],
+            ]
+
+            for host, pinned_event, spoofed_stop_stdin in host_cases:
+                for extra_flags in policy_error_flags:
+                    with self.subTest(host=host, flags=extra_flags):
+                        proc = subprocess.run(
+                            [
+                                sys.executable,
+                                adapter_script,
+                                "--host",
+                                host,
+                                "--event",
+                                pinned_event,
+                                *extra_flags,
+                            ],
+                            input=spoofed_stop_stdin,
+                            capture_output=True,
+                            timeout=5,
+                        )
+                        self.assertEqual(proc.returncode, 2)
+                        out = json.loads(proc.stdout.decode("utf-8"))
+                        if host == "antigravity" or host == "gemini":
+                            self.assertEqual(out["decision"], "deny")
+                        else:
+                            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_load_policy_file_fifo_o_nonblock_and_toctou_swap_fail_closed(self) -> None:
+        if os.name != "posix" or not hasattr(os, "mkfifo"):
+            self.skipTest("Named pipes (mkfifo) require POSIX")
+
+        import signal
+        import stat
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "regular.json")
+            with open(reg_path, "w", encoding="utf-8") as fh:
+                fh.write('{"default_pre_tool_action":"noop"}')
+            os.chmod(reg_path, 0o600)
+            reg_stat = os.lstat(reg_path)
+            self.assertTrue(stat.S_ISREG(reg_stat.st_mode))
+
+            fifo_path = os.path.join(tmpdir, "policy.fifo")
+            os.mkfifo(fifo_path, 0o600)
+
+            # 1. 直接傳入無寫入端之 FIFO：lstat 與 CLI 皆必須立即拒絕且不阻塞
+            with self.assertRaises(ha.PolicyEvaluationError):
+                ha.load_policy_file(fifo_path)
+
+            cli_fifo = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "claude",
+                    "--event",
+                    "PreToolUse",
+                    "--policy-file",
+                    fifo_path,
+                ],
+                input=b'{"hook_event_name":"PreToolUse","session_id":"s-fifo","tool_name":"Bash","tool_input":{"command":"ls"}}',
+                capture_output=True,
+                timeout=3,
+            )
+            self.assertEqual(cli_fifo.returncode, 2)
+            self.assertEqual(
+                json.loads(cli_fifo.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+            )
+
+            # 2. 模擬 TOCTOU：lstat 看到一般檔案，但 os.open 時路徑已被替換成無寫入端之 FIFO；
+            # 若缺少 O_NONBLOCK，os.open 將在核心層無限期卡死無法抵達 fstat。
+            has_itimer = hasattr(signal, "setitimer") and hasattr(signal, "ITIMER_REAL")
+            old_handler = None
+            if has_itimer:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda _s, _f: (_ for _ in ()).throw(TimeoutError("FIFO open blocked without O_NONBLOCK")),
+                )
+                signal.setitimer(signal.ITIMER_REAL, 0.5)
+            try:
+                t0 = time.perf_counter()
+                with mock.patch.object(ha.os, "lstat", return_value=reg_stat):
+                    with self.assertRaises(ha.PolicyEvaluationError) as ctx:
+                        ha.load_policy_file(fifo_path)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            finally:
+                if has_itimer:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+            self.assertIn("not a regular file", str(ctx.exception))
+            self.assertLess(elapsed_ms, 200.0)
+
+    def test_auto_archive_hook_rejects_leading_dash_cids(self) -> None:
+        import tempfile
+        from unittest import mock
+        import auto_archive_hook as aah
+
+        # 1. spawn_detached_archiver 直接呼叫時必須攔截前導 '-' 的 source_cid 或 child_cid
+        with mock.patch.object(aah.subprocess, "Popen") as m_popen:
+            aah.spawn_detached_archiver("--resume", "cid-child-ok")
+            aah.spawn_detached_archiver("cid-src-ok", "--archive-superseded")
+            aah.spawn_detached_archiver("-h", "")
+            aah.spawn_detached_archiver(" --resume", "cid-child-ok")
+            m_popen.assert_not_called()
+
+        # 2. handle_raw_payload 在 Stop (.relays) 與 SessionStart (.bindings) 下亦拒絕前導 '-' 的 ID
+        with tempfile.TemporaryDirectory() as tmpdir:
+            anc = os.path.join(tmpdir, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            os.makedirs(os.path.join(anc, ".bindings"), exist_ok=True)
+
+            good_cid = "cid-0123456789abcdef01234567"
+            bad_Relay_fp = os.path.join(anc, ".relays", f"relay-{good_cid}.json")
+            with open(bad_Relay_fp, "w", encoding="utf-8") as fh:
+                json.dump({"source_cid": good_cid, "spawned_cid": "--force"}, fh)
+
+            bad_binding_fp = os.path.join(anc, ".bindings", f"binding-{good_cid}.json")
+            with open(bad_binding_fp, "w", encoding="utf-8") as fh:
+                json.dump({"spawned_cid": good_cid, "parent_cid": "--resume"}, fh)
+
+            dash_cid = "--resume"
+            dash_key = aah.session_key_for_cid(dash_cid)
+            dash_relay_fp = os.path.join(anc, ".relays", f"relay-{dash_key}.json")
+            with open(dash_relay_fp, "w", encoding="utf-8") as fh:
+                json.dump({"source_cid": dash_cid, "spawned_cid": good_cid}, fh)
+
+            with mock.patch.dict(os.environ, {"COMPACTION_GUARD_ANCHOR_ROOT": anc}, clear=False):
+                with mock.patch.object(aah, "spawn_detached_archiver") as m_spawn:
+                    rc1, out1 = aah.handle_raw_payload(
+                        json.dumps({"hookEventName": "Stop", "conversationId": good_cid}).encode("utf-8")
+                    )
+                    rc2, out2 = aah.handle_raw_payload(
+                        json.dumps({"hookEventName": "SessionStart", "conversationId": good_cid}).encode("utf-8")
+                    )
+                    rc3, out3 = aah.handle_raw_payload(
+                        json.dumps({"hookEventName": "Stop", "conversationId": dash_cid}).encode("utf-8")
+                    )
+                m_spawn.assert_not_called()
+            self.assertEqual((rc1, out1), (0, {"decision": "stop"}))
+            self.assertEqual((rc2, out2), (0, {}))
+            self.assertEqual((rc3, out3), (0, {"decision": "stop"}))
+
+    def test_cli_disallows_prefix_abbreviations_fail_closed(self) -> None:
+        import subprocess
+
+        adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+        stop_stdin = b'{"hook_event_name":"Stop","session_id":"s-abbrev"}'
+
+        # allow_abbrev=False 必須拒絕 --ev / --ev=Stop 等縮寫旗標，不可被 argparse 展開為 --event Stop 放行
+        for abbrev_argv in (
+            ["--host", "claude", "--ev", "Stop"],
+            ["--host", "claude", "--ev=Stop"],
+        ):
+            with self.subTest(argv=abbrev_argv):
+                proc = subprocess.run(
+                    [sys.executable, adapter_script, *abbrev_argv],
+                    input=stop_stdin,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 2)
+                out = json.loads(proc.stdout.decode("utf-8"))
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # --ho 縮寫同樣不得匹配 --host，必須直接回傳 exit 2 且不輸出偽造 JSON
+        proc_ho = subprocess.run(
+            [sys.executable, adapter_script, "--ho", "claude", "--event", "Stop"],
+            input=stop_stdin,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(proc_ho.returncode, 2)
+        self.assertEqual(proc_ho.stdout, b"")
 
 
 if __name__ == "__main__":
