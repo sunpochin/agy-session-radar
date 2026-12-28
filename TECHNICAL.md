@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/radar_telemetry.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -89,6 +89,14 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
 
+### 2.9 Privacy-Safe Local Operational Telemetry & `--stats` Report (`radar_telemetry.py`)
+
+To give operators local visibility into Radar's own latency, session recovery rate, auto-archival throughput, and guardrail collision/lock saves without any privacy risk or external dependencies:
+- **Strict Zero-PII Allowlist Schema**: `build_telemetry_event()` and `parse_telemetry_event()` accept only seven fixed keys (`epoch`, `action` $\in \{\text{scan}, \text{resume}, \text{archive\_superseded}, \text{archive\_after\_stop}\}$, `elapsed_ms`, `category_counts` restricted to the 7 classifier enum states, `resumed_count`, `archived_count`, `guardrail_skip_count`). Because zero free-form string values exist in the serialized JSONL schema, conversation IDs, titles, prompts, project names, error messages, and workspace paths can never enter `~/.antigravity-anchors/.radar-telemetry.jsonl` (`AGY_SESSION_RADAR_TELEMETRY_FILE` to override).
+- **`0o600` Storage, Symlink Hardening & Bounded Rotation**: Files are protected with `0o600` permissions (newly created parent directories tightened to `0o700`), guarded against symlink/FIFO substitution via `os.lstat()` + `O_NOFOLLOW`, serialized across concurrent processes with a bounded non-blocking OS file lock (`flock` / `msvcrt`), appended in $O(1)$ when healthy and within bounds, and atomically rotated via `tempfile.mkstemp()` + `os.replace()` whenever events exceed `2,000` rows or `512 KB` (while self-healing any crash-truncated or schema-tainted lines).
+- **Best-Effort Fail-Safe & Hook Latency Preservation**: Recording is suppressed during `--dry-run` or when `AGY_SESSION_RADAR_NO_TELEMETRY=1` is set, and all telemetry writes wrap I/O in a fail-safe guard so permission or disk errors never crash `--scan`, `--resume`, or `--archive-*`. Hook archival telemetry is recorded inside the detached `--archive-after-stop` worker (skipping `already_archived=True` idempotent re-checks so `Stop` + `SessionStart` dual hooks never double-count) rather than synchronous `auto_archive_hook.py`, preserving the `< 1 ms` hook fast path.
+- **Measured vs. Modeled `--stats` Accounting**: `--stats` (`--stats-days <float>`, default `7.0`, supporting `30.0` and `--json`; invalid, non-finite, or non-positive values fail closed with exit code `2` `INVALID_ARGS`) runs 100% offline without loopback RPC and explicitly separates **Measured** metrics (total scans, scan latency `p50` / `p95`, paused sessions recovered, superseded parents archived, guardrail saves) from **Modeled** multi-turn LLM discovery tokens avoided ($T \cdot C_0 + \frac{T(T+1)}{2}\overline{\Delta C}$ with $C_0 = 67{,}200$, $\overline{\Delta C} = 4{,}400$, $T = \text{clamp}(N_{\text{leaves}}, 1, 80)$, calibrated to Section 1's `~5.12M` 35-turn baseline).
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -105,6 +113,8 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
    - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
 7. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
    - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.
+8. **Logging Raw Session CIDs / Workspace Paths or Using SQLite for Operational Telemetry**:
+   - *Rejected*: Recording CIDs, session titles, or repository paths in operational logs creates unnecessary local PII exposure, while SQLite WAL sidecars add binary lock/journal state overkill for bounded counters. A fixed numeric/enum JSONL allowlist with `0o600` atomic `2,000`-event / `512 KB` rotation guarantees zero PII and zero external dependencies.
 
 ## 4. Synthetic 3-Piece Harness Benchmark
 

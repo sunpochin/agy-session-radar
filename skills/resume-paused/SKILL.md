@@ -92,6 +92,17 @@ The scanner automatically:
   *(Note: `--resume` and the `Stop` / `SessionStart` hook in `hooks.json`
   automatically archive replaced `IDLE` parent sessions once the successor
   conversation exists.)*
+- **Inspect privacy-safe local operational metrics (`--stats`)**:
+  ```bash
+  python3 "$RADAR_PY" --stats
+  python3 "$RADAR_PY" --stats --stats-days 30 --json
+  ```
+  Summarizes total scans, measured `p50`/`p95` scan latency, paused sessions
+  recovered, superseded parents archived, guardrail collision/lock saves, and
+  modeled multi-turn LLM discovery tokens avoided from `0o600`
+  `~/.antigravity-anchors/.radar-telemetry.jsonl` (zero PII; override via
+  `AGY_SESSION_RADAR_TELEMETRY_FILE`, disable via
+  `AGY_SESSION_RADAR_NO_TELEMETRY=1`).
 
 Report each newly spawned continuation using clickable
 `[<title>](conversation://<spawned-id>)` links, and list any `BLOCKED_GATE` or

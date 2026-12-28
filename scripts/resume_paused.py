@@ -33,6 +33,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_telemetry as rt  # noqa: E402
 
 MAX_RPC_BYTES = 256 * 1024
 RESUMED_FROM_PREFIX = "resumed-from:"
@@ -2580,8 +2581,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
+    parser.add_argument("--stats", action="store_true", help="Summarize privacy-safe local operational telemetry.")
+    parser.add_argument("--stats-days", default="7.0", metavar="DAYS", help="Time window in days for --stats (default: 7.0).")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(rt.normalize_cli_argv(argv))
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2591,9 +2594,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
         return 2
 
+    try:
+        stats_days = rt.parse_stats_days(args.stats_days)
+    except ValueError as exc:
+        err_detail = str(exc)
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    if args.stats:
+        if args.resume or args.archive_superseded or args.archive_after_stop:
+            err_detail = "--stats cannot be combined with --resume, --archive-superseded, or --archive-after-stop."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
+        return rt.handle_stats_cli(stats_days, as_json=args.json)
+
     t0 = time.perf_counter()
     if args.archive_after_stop:
         res = archive_after_stop_worker(args.archive_after_stop, args.verify_child)
+        rt.record_from_archive_after_stop(res, (time.perf_counter() - t0) * 1000.0, dry_run=args.dry_run)
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -2605,6 +2629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
             return 3
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        rt.record_from_archive_superseded(archived, elapsed_ms, dry_run=args.dry_run)
         if args.json:
             print(json.dumps({"ok": True, "elapsed_ms": round(elapsed_ms, 1), "count": len(archived), "archived": archived}, ensure_ascii=False, indent=2))
         else:
@@ -2652,6 +2677,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if not args.resume:
+        rt.record_from_scan(items, elapsed_ms, dry_run=args.dry_run)
         if args.json:
             sessions_payload = []
             for it in items:
@@ -2728,6 +2754,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         allow_collision=args.allow_worktree_collision,
     )
     if not targets and not skipped_collisions:
+        rt.record_from_resume(items, [], [], elapsed_ms, dry_run=args.dry_run)
         msg: Dict[str, Any] = {
             "ok": True,
             "elapsed_ms": round(elapsed_ms, 1),
@@ -2928,6 +2955,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     all_skipped = list(skipped_collisions) + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
+    rt.record_from_resume(items, results, all_skipped, total_ms, dry_run=args.dry_run)
     all_ok = all(r.get("ok") for r in results)
     if args.json:
         out_resume: Dict[str, Any] = {

@@ -62,6 +62,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 - **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
+- **Privacy-Safe Local Operational Telemetry (`radar_telemetry.py`, `--stats`)**: Records zero-PII numeric/enum operational counters in `0o600` `~/.antigravity-anchors/.radar-telemetry.jsonl` (bounded to `2,000` events / `512 KB`; overrideable via `AGY_SESSION_RADAR_TELEMETRY_FILE`, disabled on `--dry-run` or `AGY_SESSION_RADAR_NO_TELEMETRY=1`) and summarizes scan latency `p50`/`p95`, sessions recovered, parents archived, guardrail saves, and modeled discovery tokens avoided via `--stats` (`--stats-days 7` / `30`, `--json`).
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
 
 ## Installation (Antigravity Plugin or Standalone Skill)
@@ -109,6 +110,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 
 # 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
+
+# 8. Summarize privacy-safe local operational metrics (default 7 days, or 30 days / JSON)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats --stats-days 30 --json
 ```
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)

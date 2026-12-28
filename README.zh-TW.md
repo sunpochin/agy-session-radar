@@ -63,6 +63,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 - **Worktree 衝突防護與原子派發鎖（`radar_guardrails.py`）**：`--scan` 主動標註 `⚠️同目錄衝突`，`--resume` 自動暫緩與 `RUNNING` 衝突或同批共目錄的目標（`--cid <prefix>` 僅用於解除 `CONFLICT_SHARED_WORKTREE` 單選；若為 `CONFLICT_RUNNING_WORKTREE` 請等待執行中對話結束或顯式加 `--allow-worktree-collision` 覆寫），並透過 OS 檔案鎖 + 冷卻收據（`--dispatch-cooldown-sec`）防止多終端機重複派發。
 - **三波紅藍對抗強化分類器**：通過 270 項對抗與配對良性測試案例（[基準報告](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)），100% 攔截 `BLOCKED_GATE` / `WAITING_USER` 並達到 0% 誤報。
 - **選配唯讀跨層探針與 SVG 匯出（`--enrich` / `--with-reviewlatch` / `--export-svg`）**：預設 `--scan` 維持零外部子程序 <200ms；顯式開啟時唯讀探測 Git 分支／合併／髒工作區、Compaction Guard `.state-v4` 懸崖與 ReviewLatch PR 狀態，並匯出暗色系艦隊 SVG 圖卡。
+- **零個資本機營運指標與統計報表（`radar_telemetry.py`、`--stats`）**：以 `0o600` 權限於 `~/.antigravity-anchors/.radar-telemetry.jsonl` 記錄純數值與狀態枚舉計數（絕不寫入 CID、標題、提示詞或工作區路徑；上限 `2,000` 筆／`512 KB` 自動輪替，支援 `AGY_SESSION_RADAR_TELEMETRY_FILE` 覆寫，並於 `--dry-run` 或 `AGY_SESSION_RADAR_NO_TELEMETRY=1` 時停用），透過 `--stats`（支援 `--stats-days 30` 與 `--json`）一鍵查看實測掃描延遲 `p50`/`p95`、續跑恢復數、舊父對話封存數、防撞鎖攔截數與推估省下之多輪探索 Tokens。
 
 `BLOCKED_GATE` 預設仍受保護，不被批次 `--resume` 誤觸；只有在使用者明確指定 `--cid <id>` 並授權繼續修（例如 `--cross-vendor-review` 或正向未遭否定之 `繼續修`）時，`resume_paused.py` 才會附加精簡續跑提示。
 
