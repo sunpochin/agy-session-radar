@@ -23,7 +23,16 @@ printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name"
 # Gemini CLI BeforeTool hook with explicit allowlist
 printf '{"hook_event_name":"BeforeTool","session_id":"sess-demo-001","tool_name":"read_file","tool_input":{"path":"README.md"}}' \
   | python3 scripts/hook_adapter.py --host gemini --event BeforeTool --allow-tool read_file
+
+# Built-in preset (`destructive-guard`, `read-only-audit`, or `observe-only`) or strict JSON `--policy-file`
+printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name":"Bash","tool_input":{"command":"git reset --hard HEAD~1"}}' \
+  | python3 scripts/hook_adapter.py --host claude --event PreToolUse --preset destructive-guard
+
+printf '{"hook_event_name":"PreToolUse","session_id":"sess-demo-001","tool_name":"Bash","tool_input":{"command":"ls"}}' \
+  | python3 scripts/hook_adapter.py --host codex --event PreToolUse --policy-file ./hook-policy.json
 ```
+
+JSON policy files (`--policy-file <path>`, `<= 64 KiB`, regular non-symlink, non-world-writable file, strict duplicate-key & finite-number JSON validation) accept any `HookPolicy` field plus an optional `"preset"` base (`"observe-only"`, `"destructive-guard"`, or `"read-only-audit"`). Rule lists (`denied_tools`, `ask_tools`, `allowed_tools`, `denied_input_patterns`, `ask_input_patterns`) compose additively across `--preset` -> `--policy-file` -> CLI flags so base `deny` rules cannot be silently erased; missing, symlinked, world-writable, or invalid policy files fail closed (`fail_closed_policy_load`) while still preserving Antigravity `Stop` (`{"decision":"stop"}`).
 
 > **Verification Scope & Honest Boundary**: `tests/test_hook_adapter.py` verifies all policy invariants, fail-closed parsing, and capability degradation offline, while `scripts/verify_live_hooks.py` invokes real `claude`, `codex`, and `gemini` CLI binaries against isolated localhost mock LLM SSE servers (never mutating `~/.claude/`, `~/.codex/`, or `~/.gemini/`). Live verification results are recorded in [PORTABLE_HOOKS_LIVE_VERIFICATION.md](./PORTABLE_HOOKS_LIVE_VERIFICATION.md).
 

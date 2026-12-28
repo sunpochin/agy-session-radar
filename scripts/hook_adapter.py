@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import io
 import json
 import math
+import os
 import re
 import shlex
+import stat
 import sys
 from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Pattern, Sequence, Tuple, Union
 import unicodedata
@@ -18,6 +21,7 @@ import unicodedata
 SCHEMA_VERSION = "portable-hook-envelope/v1"
 # 與 TECHNICAL.md 的 MAX_RPC_BYTES 一致，防止惡意或失控 stdin 撐爆記憶體
 MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_POLICY_FILE_BYTES = 64 * 1024
 MAX_IDENTIFIER_LEN = 256
 MAX_PATH_LEN = 4096
 MAX_REASON_LEN = 1024
@@ -918,6 +922,186 @@ def _validate_policy_and_compile(
     return policy_obj, tuple(compiled_deny), tuple(compiled_ask)
 
 
+BUILTIN_POLICY_PRESETS: Dict[str, HookPolicy] = {
+    "observe-only": HookPolicy(
+        default_pre_tool_action="noop",
+        remediation_hint="",
+    ),
+    "destructive-guard": HookPolicy(
+        default_pre_tool_action="noop",
+        denied_input_patterns=(
+            r"\brm\s+-[A-Za-z]*r[A-Za-z]*f\b",
+            r"\brm\s+-[A-Za-z]*f[A-Za-z]*r\b",
+            r"\bgit\s+reset\s+--hard\b",
+            r"\bgit\s+clean\s+-[A-Za-z]*f",
+            r"(?i)\b(?:drop|truncate)\s+table\b",
+            r"\bsupabase\s+db\s+(?:reset|push)\b",
+            r"\bvercel\s+deploy\s+--prod\b",
+        ),
+        remediation_hint="Destructive command blocked by destructive-guard preset; request explicit human approval first.",
+    ),
+    "read-only-audit": HookPolicy(
+        default_pre_tool_action="deny",
+        denied_tools=(
+            "Bash",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "run_command",
+            "write_file",
+            "edit_file",
+        ),
+        allowed_tools=(
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "read_file",
+            "find_by_name",
+            "grep_search",
+            "list_resources",
+            "read_resource",
+        ),
+        remediation_hint="Read-only audit preset active: use read/search inspection tools without mutating files or running commands.",
+    ),
+}
+
+_POLICY_SEQ_FIELDS = (
+    "denied_tools",
+    "ask_tools",
+    "allowed_tools",
+    "denied_input_patterns",
+    "ask_input_patterns",
+)
+_POLICY_SCALAR_FIELDS = (
+    "default_pre_tool_action",
+    "stop_action",
+    "post_tool_action",
+    "session_start_action",
+    "remediation_hint",
+)
+
+
+def _dedupe_tuple(items: Sequence[str]) -> Tuple[str, ...]:
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return tuple(ordered)
+
+
+def get_builtin_policy_preset(name: Any) -> HookPolicy:
+    """取得內建策略範本，未知範本名稱一律拋出 PolicyEvaluationError 以觸發 fail-closed。"""
+    if not isinstance(name, str) or name not in BUILTIN_POLICY_PRESETS:
+        raise PolicyEvaluationError(
+            f"Unknown policy preset {name!r}; expected one of: {', '.join(sorted(BUILTIN_POLICY_PRESETS))}"
+        )
+    preset = BUILTIN_POLICY_PRESETS[name]
+    _validate_policy_and_compile(preset)
+    return preset
+
+
+def merge_hook_policies(base: HookPolicy, override_fields: Mapping[str, Any]) -> HookPolicy:
+    """合併基底策略與覆寫欄位：規則清單採保序聯集（避免子設定意外洗掉基底 deny 規則），純量欄位由覆寫端優先。"""
+    valid_base, _, _ = _validate_policy_and_compile(base)
+    allowed_keys = set(_POLICY_SEQ_FIELDS) | set(_POLICY_SCALAR_FIELDS)
+    unknown = set(override_fields.keys()) - allowed_keys
+    if unknown:
+        raise PolicyEvaluationError(
+            f"Unknown policy fields: {', '.join(sorted(str(k) for k in unknown))}"
+        )
+
+    merged_kwargs: Dict[str, Any] = {}
+    for seq_key in _POLICY_SEQ_FIELDS:
+        base_seq = list(getattr(valid_base, seq_key))
+        if seq_key in override_fields:
+            raw_seq = override_fields[seq_key]
+            if isinstance(raw_seq, (str, bytes)) or not isinstance(raw_seq, Sequence):
+                raise PolicyEvaluationError(f"Policy field '{seq_key}' must be a sequence of strings")
+            for elem in raw_seq:
+                if not isinstance(elem, str):
+                    raise PolicyEvaluationError(f"Policy field '{seq_key}' elements must be strings")
+            base_seq.extend(raw_seq)
+        merged_kwargs[seq_key] = _dedupe_tuple(base_seq)
+
+    for scalar_key in _POLICY_SCALAR_FIELDS:
+        if scalar_key in override_fields and override_fields[scalar_key] is not None:
+            merged_kwargs[scalar_key] = override_fields[scalar_key]
+        else:
+            merged_kwargs[scalar_key] = getattr(valid_base, scalar_key)
+
+    merged = HookPolicy(**merged_kwargs)
+    _validate_policy_and_compile(merged)
+    return merged
+
+
+def load_policy_file(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = MAX_POLICY_FILE_BYTES,
+) -> HookPolicy:
+    """以 O_NOFOLLOW 與權限檢查安全載入 JSON 策略檔，拒絕符號連結、全域可寫檔、重複鍵與不安全正則。"""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
+        raise PolicyEvaluationError(f"Invalid policy file max_bytes: {max_bytes!r}")
+
+    raw_path = os.fspath(path)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise PolicyEvaluationError("Policy file path must be a non-empty string")
+    _validate_safe_path(raw_path, field_name="policy_file")
+
+    try:
+        lstat_res = os.lstat(raw_path)
+    except OSError as exc:
+        raise PolicyEvaluationError(f"Unable to stat policy file: {exc}") from exc
+
+    if stat.S_ISLNK(lstat_res.st_mode):
+        raise PolicyEvaluationError("Symlinked policy file rejected for security")
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise PolicyEvaluationError("Policy file must be a regular file")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(raw_path, open_flags)
+        fstat_res = os.fstat(fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise PolicyEvaluationError("Opened policy descriptor is not a regular file")
+        # 在 POSIX 系統上拒絕 world-writable 策略檔，防止同機低權限行程篡改共用目錄下的規則
+        if os.name == "posix" and (fstat_res.st_mode & stat.S_IWOTH) != 0:
+            raise PolicyEvaluationError("World-writable policy file rejected for security")
+        if fstat_res.st_size > max_bytes:
+            raise PayloadTooLargeError(f"Policy file exceeds {max_bytes} bytes limit")
+        with io.FileIO(fd, mode="rb", closefd=True) as stream:
+            fd = -1
+            raw_bytes = read_bounded_bytes(stream, max_bytes=max_bytes)
+    except HookAdapterError as exc:
+        raise PolicyEvaluationError(f"Invalid policy file: {exc}") from exc
+    except OSError as exc:
+        raise PolicyEvaluationError(f"Unable to open policy file safely: {exc}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
+    except HookAdapterError as exc:
+        raise PolicyEvaluationError(f"Malformed policy JSON: {exc}") from exc
+
+    file_fields = dict(parsed)
+    preset_name = file_fields.pop("preset", _MISSING)
+    base_policy = HookPolicy()
+    if preset_name is not _MISSING:
+        base_policy = get_builtin_policy_preset(preset_name)
+
+    return merge_hook_policies(base_policy, file_fields)
+
+
 def _strip_invisible_for_matching(text: str) -> str:
     """移除零寬與雙向隱形字元產出比對副本，防止攻擊者在危險指令中插入 ZWSP 繞過正則檢查。"""
     return "".join(
@@ -1495,10 +1679,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Fallback canonical or host-native event used when stdin is malformed/oversized.",
     )
     parser.add_argument(
+        "--preset",
+        default=None,
+        choices=tuple(sorted(BUILTIN_POLICY_PRESETS)),
+        help="Built-in HookPolicy preset (observe-only, destructive-guard, read-only-audit).",
+    )
+    parser.add_argument(
+        "--policy-file",
+        default=None,
+        help=f"Path to strict JSON HookPolicy file (<= {MAX_POLICY_FILE_BYTES} bytes; symlinks & world-writable files rejected).",
+    )
+    parser.add_argument(
         "--default-pre-tool",
-        default="noop",
+        default=None,
         choices=("noop", "allow", "deny", "ask"),
-        help="Default decision for PreToolUse when no explicit rule matches (default: noop, deferring to host native approvals).",
+        help="Override default PreToolUse decision when no explicit rule matches (default: preset/file value or noop).",
     )
     parser.add_argument(
         "--deny-tool",
@@ -1584,14 +1779,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stderr.write(_format_decision_message(decision) + "\n")
             return code
 
-        policy = HookPolicy(
-            default_pre_tool_action=args.default_pre_tool,
-            denied_tools=tuple(args.deny_tool),
-            ask_tools=tuple(args.ask_tool),
-            allowed_tools=tuple(args.allow_tool),
-            denied_input_patterns=tuple(args.deny_pattern),
-            ask_input_patterns=tuple(args.ask_pattern),
-        )
+        try:
+            policy = get_builtin_policy_preset(args.preset) if args.preset else HookPolicy()
+            if args.policy_file is not None:
+                file_policy = load_policy_file(args.policy_file)
+                policy = merge_hook_policies(
+                    policy,
+                    {
+                        "default_pre_tool_action": file_policy.default_pre_tool_action,
+                        "denied_tools": file_policy.denied_tools,
+                        "ask_tools": file_policy.ask_tools,
+                        "allowed_tools": file_policy.allowed_tools,
+                        "denied_input_patterns": file_policy.denied_input_patterns,
+                        "ask_input_patterns": file_policy.ask_input_patterns,
+                        "stop_action": file_policy.stop_action,
+                        "post_tool_action": file_policy.post_tool_action,
+                        "session_start_action": file_policy.session_start_action,
+                        "remediation_hint": file_policy.remediation_hint or policy.remediation_hint,
+                    },
+                )
+            cli_overrides: Dict[str, Any] = {
+                "denied_tools": tuple(args.deny_tool),
+                "ask_tools": tuple(args.ask_tool),
+                "allowed_tools": tuple(args.allow_tool),
+                "denied_input_patterns": tuple(args.deny_pattern),
+                "ask_input_patterns": tuple(args.ask_pattern),
+            }
+            if args.default_pre_tool is not None:
+                cli_overrides["default_pre_tool_action"] = args.default_pre_tool
+            policy = merge_hook_policies(policy, cli_overrides)
+        except HookAdapterError as exc:
+            decision = _fail_closed_decision(
+                safe_fallback,
+                f"Hook policy load failed closed: {exc}",
+                rule_id="fail_closed_policy_load",
+            )
+            code, payload = render_host_response(args.host, safe_fallback, decision)
+            _emit_wire_json(payload)
+            if code != 0 or decision.fail_closed:
+                sys.stderr.write(_format_decision_message(decision) + "\n")
+            return code
 
         try:
             raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)

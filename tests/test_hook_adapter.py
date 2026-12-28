@@ -1125,6 +1125,171 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
         res = json.loads(proc.stdout)
         self.assertFalse(res["passed"])
 
+    def test_builtin_presets_and_policy_file_loader_with_fail_closed_guards(self) -> None:
+        import stat
+        import subprocess
+        import tempfile
+
+        # 1. 所有內建 preset 皆通過靜態 ReDoS 與型別驗證，且符合預期決策
+        for preset_name in ("observe-only", "destructive-guard", "read-only-audit"):
+            preset_policy = ha.get_builtin_policy_preset(preset_name)
+            self.assertIsInstance(preset_policy, ha.HookPolicy)
+
+        with self.assertRaises(ha.PolicyEvaluationError):
+            ha.get_builtin_policy_preset("nonexistent-preset")
+
+        # destructive-guard 攔截破壞性指令、一般指令維持 noop ({})
+        dg = ha.get_builtin_policy_preset("destructive-guard")
+        rm_ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-dg-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf build_tmp"},
+            },
+        )
+        safe_ev = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-dg-2",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git status -sb"},
+            },
+        )
+        self.assertEqual(ha.evaluate_policy_decision(rm_ev, dg).action, "deny")
+        self.assertEqual(ha.evaluate_policy_decision(safe_ev, dg).action, "noop")
+
+        # read-only-audit 放行唯讀工具、封鎖寫入與未列舉工具
+        ro = ha.get_builtin_policy_preset("read-only-audit")
+        read_ev = ha.normalize_event(
+            "codex",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-ro-1",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "README.md"},
+            },
+        )
+        bash_ev = ha.normalize_event(
+            "codex",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-ro-2",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo hi"},
+            },
+        )
+        unknown_tool_ev = ha.normalize_event(
+            "codex",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-ro-3",
+                "tool_name": "CustomMutator",
+                "tool_input": {},
+            },
+        )
+        self.assertEqual(ha.evaluate_policy_decision(read_ev, ro).action, "allow")
+        self.assertEqual(ha.evaluate_policy_decision(bash_ev, ro).action, "deny")
+        self.assertEqual(ha.evaluate_policy_decision(unknown_tool_ev, ro).action, "deny")
+
+        # 2. --policy-file 支援 preset 繼承 + 附加規則，且拒絕 symlink、world-writable 與重複 JSON 鍵
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = os.path.join(tmpdir, "policy.json")
+            with open(policy_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "preset": "destructive-guard",
+                        "ask_tools": ["WebFetch"],
+                        "denied_input_patterns": [r"\bcurl\s+https?://"],
+                    },
+                    fh,
+                )
+            os.chmod(policy_path, 0o600)
+            loaded = ha.load_policy_file(policy_path)
+            self.assertIn(r"\bgit\s+reset\s+--hard\b", loaded.denied_input_patterns)
+            self.assertIn(r"\bcurl\s+https?://", loaded.denied_input_patterns)
+            self.assertEqual(loaded.ask_tools, ("WebFetch",))
+
+            # CLI 整合：--policy-file + 額外 --deny-tool 在 Codex 上回傳 exit 2 fail-closed 阻擋
+            adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+            cli_res = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "codex",
+                    "--event",
+                    "PreToolUse",
+                    "--policy-file",
+                    policy_path,
+                ],
+                input=b'{"hook_event_name":"PreToolUse","session_id":"s-cli-pf","tool_name":"shell","tool_input":{"command":"curl https://example.com"}}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(cli_res.returncode, 2)
+
+            # Symlink 策略檔必須被拒絕且 CLI fail-closed（Antigravity Stop 仍維持 {"decision":"stop"}）
+            sym_path = os.path.join(tmpdir, "linked-policy.json")
+            os.symlink(policy_path, sym_path)
+            with self.assertRaises(ha.PolicyEvaluationError):
+                ha.load_policy_file(sym_path)
+
+            sym_pre = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "antigravity",
+                    "--event",
+                    "PreToolUse",
+                    "--policy-file",
+                    sym_path,
+                ],
+                input=b'{"hookEventName":"PreToolUse","conversationId":"conv-pf-1","toolName":"run_command","toolInput":{}}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(sym_pre.returncode, 2)
+            self.assertEqual(json.loads(sym_pre.stdout.decode("utf-8")), {"decision": "deny"})
+
+            sym_stop = subprocess.run(
+                [
+                    sys.executable,
+                    adapter_script,
+                    "--host",
+                    "antigravity",
+                    "--event",
+                    "Stop",
+                    "--policy-file",
+                    sym_path,
+                ],
+                input=b'{"hookEventName":"Stop","conversationId":"conv-pf-2"}',
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(sym_stop.returncode, 0)
+            self.assertEqual(json.loads(sym_stop.stdout.decode("utf-8")), {"decision": "stop"})
+
+            # POSIX world-writable (0o666) 策略檔必須拒絕
+            if os.name == "posix":
+                ww_path = os.path.join(tmpdir, "world-writable.json")
+                with open(ww_path, "w", encoding="utf-8") as fh:
+                    fh.write('{"default_pre_tool_action":"noop"}')
+                os.chmod(ww_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IROTH | stat.S_IWOTH)
+                with self.assertRaises(ha.PolicyEvaluationError):
+                    ha.load_policy_file(ww_path)
+
+            # 重複 JSON 鍵必須拒絕
+            dup_path = os.path.join(tmpdir, "dup.json")
+            with open(dup_path, "w", encoding="utf-8") as fh:
+                fh.write('{"default_pre_tool_action":"deny","default_pre_tool_action":"allow"}')
+            os.chmod(dup_path, 0o600)
+            with self.assertRaises(ha.PolicyEvaluationError):
+                ha.load_policy_file(dup_path)
+
 
 if __name__ == "__main__":
     unittest.main()
