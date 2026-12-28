@@ -41,6 +41,13 @@ Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--sc
 python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg
 ```
 
+Optional read-only rule trace and multi-generation lineage DAG visualizer (supports `--json`; `--explain` fails closed with `AMBIGUOUS_CID` / exit code 2 if a prefix matches multiple sessions):
+
+```bash
+python3 "$RADAR_PY" --explain <cid-or-prefix>
+python3 "$RADAR_PY" --tree
+```
+
 If a terminal sandbox blocks loopback HTTP (`SANDBOX_BLOCKED` / `SERVICE_OFFLINE`
 / connection refused on `127.0.0.1`), retry the exact same command outside the
 sandbox.

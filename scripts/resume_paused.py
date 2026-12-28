@@ -32,6 +32,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import radar_enrich as re_enrich  # noqa: E402
+import radar_explain as rx  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
 
 MAX_RPC_BYTES = 256 * 1024
@@ -2580,6 +2581,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
+    parser.add_argument("--explain", default=None, metavar="CID", help="Read-only deterministic rule trace for a conversation ID or prefix.")
+    parser.add_argument("--tree", action="store_true", help="Read-only ASCII/Markdown DAG lineage forest visualizer.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
 
@@ -2592,6 +2595,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     t0 = time.perf_counter()
+    # 唯讀診斷模式統一委派至 radar_explain，拒絕混用寫入旗標並將主檔衝突面降到最低
+    if args.explain is not None or args.tree:
+        return rx.run_diagnostic_cli(args, rp_mod=sys.modules[__name__], t0=t0)
     if args.archive_after_stop:
         res = archive_after_stop_worker(args.archive_after_stop, args.verify_child)
         if args.json:

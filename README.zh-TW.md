@@ -63,6 +63,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 - **Worktree 衝突防護與原子派發鎖（`radar_guardrails.py`）**：`--scan` 主動標註 `⚠️同目錄衝突`，`--resume` 自動暫緩與 `RUNNING` 衝突或同批共目錄的目標（`--cid <prefix>` 僅用於解除 `CONFLICT_SHARED_WORKTREE` 單選；若為 `CONFLICT_RUNNING_WORKTREE` 請等待執行中對話結束或顯式加 `--allow-worktree-collision` 覆寫），並透過 OS 檔案鎖 + 冷卻收據（`--dispatch-cooldown-sec`）防止多終端機重複派發。
 - **三波紅藍對抗強化分類器**：通過 270 項對抗與配對良性測試案例（[基準報告](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)），100% 攔截 `BLOCKED_GATE` / `WAITING_USER` 並達到 0% 誤報。
 - **選配唯讀跨層探針與 SVG 匯出（`--enrich` / `--with-reviewlatch` / `--export-svg`）**：預設 `--scan` 維持零外部子程序 <200ms；顯式開啟時唯讀探測 Git 分支／合併／髒工作區、Compaction Guard `.state-v4` 懸崖與 ReviewLatch PR 狀態，並匯出暗色系艦隊 SVG 圖卡。
+- **唯讀規則追蹤與多代交棒家譜視覺化（`radar_explain.py`：`--explain <cid>` / `--tree`）**：`--explain <cid_or_prefix>`（撞碼時以 `AmbiguousCidError` fail-closed）逐步拆解六態分類、交接筆記第五節閘門、淘汰目標與使用者重啟時間戳並自動遮罩敏感憑證；`--tree` 繪製跨 `.relays`、`.bindings`、`resumed-from:` 與 `lineage:` 的多代交棒 DAG 森林，明確標註未封存父對話被保留的原因（如 `REACTIVATED_BY_USER`、`ACTIVE_FORK_PROTECTION`），兩者皆支援 `--json`。
 
 `BLOCKED_GATE` 預設仍受保護，不被批次 `--resume` 誤觸；只有在使用者明確指定 `--cid <id>` 並授權繼續修（例如 `--cross-vendor-review` 或正向未遭否定之 `繼續修`）時，`resume_paused.py` 才會附加精簡續跑提示。
 

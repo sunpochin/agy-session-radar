@@ -61,6 +61,7 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 - **Worktree Collision Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree; `--resume` holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` collisions (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s).
 - **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
+- **Read-Only Rule Trace & Lineage DAG Visualizer (`radar_explain.py`)**: `--explain <cid_or_prefix>` prints a redacted, step-by-step trace of the 6-state classifier and supersession/reactivation checks (failing closed on ambiguous prefixes via `AmbiguousCidError`), while `--tree` renders multi-generation handoff DAGs (`.relays`, `.bindings`, `resumed-from:`, `lineage:`) with explicit retention annotations for non-archived parents and active forks.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
 
@@ -109,6 +110,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 
 # 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
+
+# 8. Read-only rule trace for a single session & multi-generation lineage DAG tree (add --json for structured output)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --explain d302a119
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --tree
 ```
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)
