@@ -223,10 +223,12 @@ def _verify_safe_regular_file_or_absent(path: str) -> Optional[os.stat_result]:
 
 
 def _enforce_0600_fd(fd: int, fallback_path: str) -> None:
-    """強制收緊檔案權限為 0o600，不受呼叫端 umask 或既有寬鬆權限影響。"""
+    """強制驗證開啟後之 fd 為本人持有的一般檔案並收緊權限為 0o600，阻絕 lstat->open 間之置換競爭。"""
     fst = os.fstat(fd)
     if not stat.S_ISREG(fst.st_mode):
         raise PermissionError(f"Opened descriptor is not a regular file: {fallback_path}")
+    if hasattr(os, "getuid") and fst.st_uid != os.getuid():
+        raise PermissionError(f"Opened descriptor owned by another uid: {fallback_path}")
     if (fst.st_mode & 0o777) != 0o600:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
@@ -234,7 +236,7 @@ def _enforce_0600_fd(fd: int, fallback_path: str) -> None:
             os.chmod(fallback_path, 0o600)
 
 
-def _acquire_lock_bounded(fd: int, timeout_sec: float = 0.1) -> bool:
+def _acquire_lock_bounded(fd: int, timeout_sec: float = 0.25) -> bool:
     """以有界非阻塞重試取得跨行程檔案鎖，避免背景封存與前景掃描同時寫入時互卡或損毀輪替。"""
     deadline = time.monotonic() + max(0.0, timeout_sec)
     while True:
@@ -291,12 +293,14 @@ def _read_bounded_tail(path: str, max_read_bytes: int) -> Tuple[bytes, bool]:
     最多讀取尾端 max_read_bytes 位元組，防止異常超大檔案撐爆記憶體；
     回傳 (bytes_slice, truncated_head)，若從檔案中段切入則自動捨棄第一段殘缺行。
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise PermissionError("Telemetry target is not a regular file")
+        if hasattr(os, "getuid") and fst.st_uid != os.getuid():
+            raise PermissionError("Telemetry target owned by another uid")
         size = fst.st_size
         if size <= 0:
             return b"", False
@@ -380,8 +384,8 @@ def record_event(
 
         lock_path = f"{target_path}.lock"
         _verify_safe_regular_file_or_absent(lock_path)
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+        safe_open_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | safe_open_flags, 0o600)
         locked = False
         try:
             _enforce_0600_fd(lock_fd, lock_path)
@@ -391,7 +395,11 @@ def record_event(
 
             st = _verify_safe_regular_file_or_absent(target_path)
             if st is None or st.st_size == 0:
-                fd = os.open(target_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | nofollow, 0o600)
+                fd = os.open(
+                    target_path,
+                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | safe_open_flags,
+                    0o600,
+                )
                 try:
                     _enforce_0600_fd(fd, target_path)
                     _write_all_bytes(fd, new_line)
@@ -416,7 +424,11 @@ def record_event(
                     and (line_count + 1) <= max_events
                     and parse_telemetry_event(last_raw.decode("utf-8", errors="replace")) is not None
                 ):
-                    fd = os.open(target_path, os.O_WRONLY | os.O_APPEND | nofollow, 0o600)
+                    fd = os.open(
+                        target_path,
+                        os.O_WRONLY | os.O_APPEND | safe_open_flags,
+                        0o600,
+                    )
                     try:
                         _enforce_0600_fd(fd, target_path)
                         _write_all_bytes(fd, new_line)
@@ -538,7 +550,15 @@ def record_from_archive_superseded(
     telemetry_file: Optional[str] = None,
     now_epoch: Optional[float] = None,
 ) -> bool:
-    archived_ok = sum(1 for r in archived_results if isinstance(r, dict) and r.get("ok"))
+    archived_ok = sum(
+        1
+        for r in archived_results
+        if isinstance(r, dict)
+        and bool(r.get("ok"))
+        and not bool(r.get("already_archived"))
+        and not bool(r.get("dry_run"))
+        and r.get("archived", True) is True
+    )
     return record_event(
         "archive_superseded",
         elapsed_ms=elapsed_ms,
@@ -557,12 +577,15 @@ def record_from_archive_after_stop(
     telemetry_file: Optional[str] = None,
     now_epoch: Optional[float] = None,
 ) -> bool:
-    # Stop 與 SessionStart 雙重保險可能先後觸發同一父對話檢查；already_archived=True 代表前次已封存，不重複計數
+    # 父對話 Stop 與子對話 SessionStart 並發重疊時，archive_after_stop_worker 透過 ParentArchiveLock 序列化狀態轉換；
+    # 僅真正完成未封存轉已封存（非 already_archived、非 dry_run）的那一個 worker 才計入 1 筆封存成功
     newly_archived = (
         1
         if isinstance(worker_result, dict)
-        and worker_result.get("ok")
-        and not worker_result.get("already_archived")
+        and bool(worker_result.get("ok"))
+        and not bool(worker_result.get("already_archived"))
+        and not bool(worker_result.get("dry_run"))
+        and worker_result.get("archived", True) is True
         else 0
     )
     return record_event(

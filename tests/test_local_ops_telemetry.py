@@ -229,22 +229,34 @@ class LocalOpsTelemetryTests(unittest.TestCase):
                 self.assertFalse(rt.record_from_scan(sample, 40.0, now_epoch=1798280000.0))
                 self.assertFalse(os.path.exists(tf))
 
-            # 2. CLI --dry-run 於 --scan / --resume / --archive-superseded 皆不寫入指標
+            # 2. CLI --dry-run 於 --scan / --resume / --archive-superseded / --archive-after-stop 皆不寫入指標亦不建立鎖目錄
+            lock_sub = os.path.join(tmp, "dry-locks")
             with (
-                mock.patch.dict(os.environ, {rt.ENV_TELEMETRY_FILE: tf, rt.ENV_NO_TELEMETRY: "0"}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        rt.ENV_TELEMETRY_FILE: tf,
+                        rt.ENV_NO_TELEMETRY: "0",
+                        "AGY_SESSION_RADAR_LOCK_DIR": lock_sub,
+                    },
+                ),
                 mock.patch.object(rp, "audit_sessions", return_value=(sample, {"listed": 1, "superseded_skipped": 0})),
-                mock.patch.object(rp, "archive_superseded_sessions", return_value=[{"cid": "p1", "title": "Old", "reason": "relay", "ok": True}]),
+                mock.patch.object(rp, "archive_superseded_sessions", return_value=[{"cid": "p1", "title": "Old", "reason": "relay", "ok": True, "dry_run": True}]),
+                mock.patch.object(rp, "archive_after_stop_worker", return_value={"ok": True, "cid": "p1", "archived": True, "dry_run": True}) as mock_hook_dry,
             ):
                 for argv in (
                     ["--scan", "--dry-run", "--json"],
                     ["--resume", "--dry-run", "--json"],
                     ["--archive-superseded", "--dry-run", "--json"],
+                    ["--archive-after-stop", "p1", "--verify-child", "c1", "--dry-run", "--json"],
                 ):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
                         rc = rp.main(argv)
                     self.assertEqual(rc, 0)
+                mock_hook_dry.assert_called_once_with("p1", "c1", dry_run=True)
                 self.assertFalse(os.path.exists(tf))
+                self.assertFalse(os.path.exists(lock_sub))
 
     def test_bounded_rotation_events_bytes_and_self_healing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -662,6 +674,285 @@ class LocalOpsTelemetryTests(unittest.TestCase):
             payload = json.loads(proc_stats.stdout)
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["total_scans"], 0)
+
+    def test_concurrent_archival_workers_deduplicate_transition_and_recovery(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            tf = os.path.join(tmp, "telemetry.jsonl")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+
+            now = 1798280000.0
+            t_rel = now - 120.0
+            parent_cid = "parent-secret-race-001"
+            child_cid = "child-secret-race-001"
+            skey = rp.session_key_for_cid(parent_cid)
+            with open(os.path.join(anc, ".relays", f"relay-{skey}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"source_cid": parent_cid, "spawned_cid": child_cid, "created_at": t_rel},
+                    f,
+                )
+
+            # 1. 重現 Stop + SessionStart 並發競爭：UpdateConversation 延遲切換狀態，驗證僅唯一 worker 完成轉換並計數 1 次
+            state_guard = threading.Lock()
+            archived_flag = {"val": False, "updates": 0}
+
+            def stateful_slow_rpc(method: str, payload: dict, **kwargs: object) -> dict:
+                cid_arg = payload.get("conversationId")
+                if method == "GetConversation":
+                    if cid_arg == child_cid:
+                        return {"conversation": {"id": child_cid, "annotations": {"archived": False}}}
+                    with state_guard:
+                        is_arch = archived_flag["val"]
+                    return {
+                        "conversation": {
+                            "id": cid_arg,
+                            "annotations": {"archived": is_arch},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                    }
+                if method == "UpdateConversation":
+                    time.sleep(0.06)
+                    with state_guard:
+                        archived_flag["val"] = True
+                        archived_flag["updates"] += 1
+                    return {"conversation": {"id": cid_arg, "annotations": {"archived": True}}}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            start_barrier = threading.Barrier(4)
+
+            def _run_worker(_idx: int) -> dict:
+                start_barrier.wait(timeout=5.0)
+                res = rp.archive_after_stop_worker(
+                    parent_cid,
+                    child_cid,
+                    brain_root=brain,
+                    anchor_root=anc,
+                    now_epoch=now,
+                )
+                rt.record_from_archive_after_stop(
+                    res,
+                    12.5,
+                    telemetry_file=tf,
+                    now_epoch=now + _idx,
+                )
+                return res
+
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=stateful_slow_rpc):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    worker_results = list(pool.map(_run_worker, range(4)))
+
+            self.assertEqual(archived_flag["updates"], 1)
+            transition_winners = [
+                r for r in worker_results if r.get("ok") and not r.get("already_archived")
+            ]
+            already_followers = [
+                r for r in worker_results if r.get("ok") and r.get("already_archived") is True
+            ]
+            self.assertEqual(len(transition_winners), 1)
+            self.assertEqual(len(already_followers), 3)
+
+            summary = rt.summarize_telemetry(tf, days=7.0, now_epoch=now + 10.0)
+            self.assertEqual(summary["action_counts"]["archive_after_stop"], 4)
+            self.assertEqual(summary["superseded_parents_archived"], 1)
+
+            # 驗證鎖檔與指標檔皆維持零個資（不含原始 parent_cid / child_cid）且權限為 0o600
+            lock_dir = os.path.join(anc, ".radar-locks")
+            lock_files = os.listdir(lock_dir)
+            self.assertEqual(len(lock_files), 1)
+            lock_fp = os.path.join(lock_dir, lock_files[0])
+            self.assertEqual(stat.S_IMODE(os.lstat(lock_fp).st_mode), 0o600)
+            with open(lock_fp, "r", encoding="utf-8") as lf:
+                lock_raw = lf.read()
+            self.assertNotIn(parent_cid, lock_raw)
+            self.assertNotIn(child_cid, lock_raw)
+            self.assertNotIn(parent_cid, lock_files[0])
+
+            # 驗證鎖檔若遭置換為符號連結，ParentArchiveLock 必須 fail-closed 拒絕封存亦不覆寫受害檔
+            sym_parent = "parent-sym-race-003"
+            sym_skey = rp.session_key_for_cid(sym_parent)
+            with open(os.path.join(anc, ".relays", f"relay-{sym_skey}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"source_cid": sym_parent, "spawned_cid": child_cid, "created_at": t_rel},
+                    f,
+                )
+            victim_fp = os.path.join(tmp, "lock-victim.txt")
+            with open(victim_fp, "w", encoding="utf-8") as vf:
+                vf.write("UNTOUCHED\n")
+            sym_lock_fp = os.path.join(lock_dir, f"archive-{rp.rg._lock_key_for_cid(sym_parent)}.lock")
+            os.symlink(victim_fp, sym_lock_fp)
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=stateful_slow_rpc):
+                res_sym = rp.archive_after_stop_worker(
+                    sym_parent,
+                    child_cid,
+                    brain_root=brain,
+                    anchor_root=anc,
+                    now_epoch=now,
+                )
+            self.assertFalse(res_sym["ok"])
+            self.assertEqual(res_sym["reason"], "UNSAFE_ARCHIVE_LOCK")
+            with open(victim_fp, "r", encoding="utf-8") as vf:
+                self.assertEqual(vf.read(), "UNTOUCHED\n")
+
+            # 2. 若第一個 worker 的 UpdateConversation 暫時失敗，不得誤寫轉換收據，後續並發 worker 必須能接手完成唯一一次封存
+            retry_parent = "parent-retry-race-002"
+            retry_child = "child-retry-race-002"
+            retry_skey = rp.session_key_for_cid(retry_parent)
+            with open(os.path.join(anc, ".relays", f"relay-{retry_skey}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"source_cid": retry_parent, "spawned_cid": retry_child, "created_at": t_rel},
+                    f,
+                )
+            attempt_box = {"n": 0, "archived": False}
+
+            def flaky_once_rpc(method: str, payload: dict, **kwargs: object) -> dict:
+                cid_arg = payload.get("conversationId")
+                if method == "GetConversation":
+                    is_arch = attempt_box["archived"] if cid_arg == retry_parent else False
+                    return {
+                        "conversation": {
+                            "id": cid_arg,
+                            "annotations": {"archived": is_arch},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                    }
+                if method == "UpdateConversation":
+                    attempt_box["n"] += 1
+                    if attempt_box["n"] == 1:
+                        raise rp.LoopbackRpcError("TRANSIENT_503", "synthetic transient error")
+                    attempt_box["archived"] = True
+                    return {"conversation": {"id": cid_arg, "annotations": {"archived": True}}}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=flaky_once_rpc):
+                r1 = rp.archive_after_stop_worker(
+                    retry_parent, retry_child, brain_root=brain, anchor_root=anc, now_epoch=now
+                )
+                r2 = rp.archive_after_stop_worker(
+                    retry_parent, retry_child, brain_root=brain, anchor_root=anc, now_epoch=now
+                )
+            self.assertFalse(r1["ok"])
+            self.assertEqual(r2, {"ok": True, "cid": retry_parent, "archived": True, "dry_run": False})
+
+    def test_concurrent_archival_subprocesses_over_loopback_count_parent_once(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            tf = os.path.join(tmp, "subproc-telemetry.jsonl")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            os.makedirs(brain, exist_ok=True)
+
+            now = time.time()
+            parent_cid = "subproc-parent-secret-777"
+            child_cid = "subproc-child-secret-888"
+            skey = rp.session_key_for_cid(parent_cid)
+            with open(os.path.join(anc, ".relays", f"relay-{skey}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"source_cid": parent_cid, "spawned_cid": child_cid, "created_at": now - 30.0},
+                    f,
+                )
+
+            srv_lock = threading.Lock()
+            srv_state = {"archived": False, "update_calls": 0}
+
+            class _FakeLsHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_POST(self) -> None:  # noqa: N802
+                    length = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    cid_arg = body.get("conversationId", "")
+                    if self.path.endswith("/GetConversation"):
+                        with srv_lock:
+                            is_arch = srv_state["archived"] if cid_arg == parent_cid else False
+                        resp_obj = {
+                            "conversation": {
+                                "id": cid_arg,
+                                "annotations": {"archived": is_arch},
+                                "state": {"runState": "RUN_STATE_IDLE"},
+                            }
+                        }
+                    elif self.path.endswith("/UpdateConversation"):
+                        # 刻意拉開 TOCTOU 視窗，確保未加跨行程鎖時兩個子行程都會讀到 archived=False
+                        time.sleep(0.08)
+                        with srv_lock:
+                            srv_state["archived"] = True
+                            srv_state["update_calls"] += 1
+                        resp_obj = {
+                            "conversation": {
+                                "id": cid_arg,
+                                "annotations": {"archived": True},
+                            }
+                        }
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    raw = json.dumps(resp_obj).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLsHandler)
+            port = server.server_address[1]
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                rp_script = os.path.join(SCRIPT_DIR, "resume_paused.py")
+                env = {
+                    **os.environ,
+                    "ANTIGRAVITY_LS_ADDRESS": f"http://127.0.0.1:{port}",
+                    "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+                    "COMPACTION_GUARD_ANCHOR_ROOT": anc,
+                    "ANTIGRAVITY_BRAIN_ROOT": brain,
+                    rt.ENV_TELEMETRY_FILE: tf,
+                    rt.ENV_NO_TELEMETRY: "0",
+                }
+                env.pop("AGY_SESSION_RADAR_LOCK_DIR", None)
+                cmd = [
+                    sys.executable,
+                    rp_script,
+                    "--archive-after-stop",
+                    parent_cid,
+                    "--verify-child",
+                    child_cid,
+                    "--json",
+                ]
+                p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                out1, err1 = p1.communicate(timeout=15)
+                out2, err2 = p2.communicate(timeout=15)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            self.assertEqual(p1.returncode, 0, msg=err1)
+            self.assertEqual(p2.returncode, 0, msg=err2)
+            j1 = json.loads(out1)
+            j2 = json.loads(out2)
+            self.assertEqual(srv_state["update_calls"], 1)
+            flags = sorted([bool(j1.get("already_archived")), bool(j2.get("already_archived"))])
+            self.assertEqual(flags, [False, True])
+
+            summary = rt.summarize_telemetry(tf, days=7.0)
+            self.assertEqual(summary["action_counts"]["archive_after_stop"], 2)
+            self.assertEqual(summary["superseded_parents_archived"], 1)
+            with open(tf, "r", encoding="utf-8") as f:
+                raw_tf = f.read()
+            self.assertNotIn(parent_cid, raw_tf)
+            self.assertNotIn(child_cid, raw_tf)
+            self.assertNotIn("synthetic-csrf-token", raw_tf)
 
 
 if __name__ == "__main__":

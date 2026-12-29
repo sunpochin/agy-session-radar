@@ -808,6 +808,7 @@ def archive_after_stop_worker(
     anchor_root: Optional[str] = None,
     max_wait_sec: float = 4.0,
     now_epoch: Optional[float] = None,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """
     由 Stop / SessionStart Hook 背景呼叫：等待舊對話完全離開 RUNNING 並確認新對話存在後，才安全封存舊對話。
@@ -818,8 +819,12 @@ def archive_after_stop_worker(
     if not src or src == child:
         return {"ok": False, "reason": "INVALID_SOURCE_OR_SELF"}
 
-    anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
-    brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    anc_dir = os.path.expanduser(
+        anchor_root or os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors"
+    )
+    brain_dir = os.path.expanduser(
+        brain_root or os.getenv("ANTIGRAVITY_BRAIN_ROOT") or "~/.gemini/antigravity/brain"
+    )
 
     # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；必須同時驗證 source_cid 與 spawned_cid 完全相符
     relay_ts = 0.0
@@ -905,34 +910,47 @@ def archive_after_stop_worker(
     except LoopbackRpcError as exc:
         return {"ok": False, "reason": f"CHILD_CHECK_FAILED:{exc.code}"}
 
-    # 輪詢等待舊對話從 RUNNING 轉為 IDLE（通常 Stop 返回後 <0.5 秒即完成狀態切換）
+    # 輪詢等待舊對話從 RUNNING 轉為 IDLE（通常 Stop 返回後 <0.5 秒即完成狀態切換）；
+    # 每次「檢查 archived -> UpdateConversation」均以單父對話鎖序列化，並在 sleep 前釋放鎖，
+    # 確保 Stop 與 SessionStart 並發重疊時只有唯一 worker 執行狀態轉換與計數。
     deadline = time.monotonic() + max(0.5, max_wait_sec)
     while True:
+        lock_wait = max(1.0, (deadline - time.monotonic()) + 1.0)
         try:
-            src_resp = call_conversation_rpc("GetConversation", {"conversationId": src})
-            src_conv = (
-                _as_dict(src_resp.get("conversation")) or src_resp
-                if isinstance(src_resp, dict)
-                else {}
-            )
-            if not isinstance(src_conv, dict) or not src_conv.get("id"):
-                return {"ok": False, "reason": "SOURCE_NOT_FOUND"}
-            # 不可將畸形 annotations / state / runState 靜默正規化為未封存的 IDLE，必須先驗證再決定封存。
-            src_ann = _optional_dict(src_conv.get("annotations"))
-            if src_ann is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"}
-            if src_ann.get("archived"):
-                return {"ok": True, "cid": src, "already_archived": True}
-            src_state = _optional_dict(src_conv.get("state"))
-            if src_state is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
-            rs = _validated_run_state(src_state)
-            if rs is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
-            if rs == "RUN_STATE_IDLE":
-                return archive_conversation(src)
+            with rg.ParentArchiveLock(
+                src,
+                anchor_root=anc_dir,
+                timeout_sec=lock_wait,
+                dry_run=dry_run,
+            ) as arc_lock:
+                if not arc_lock.acquired:
+                    return {"ok": False, "reason": arc_lock.reason or "ARCHIVE_LOCK_TIMEOUT"}
+                src_resp = call_conversation_rpc("GetConversation", {"conversationId": src})
+                src_conv = (
+                    _as_dict(src_resp.get("conversation")) or src_resp
+                    if isinstance(src_resp, dict)
+                    else {}
+                )
+                if not isinstance(src_conv, dict) or not src_conv.get("id"):
+                    return {"ok": False, "reason": "SOURCE_NOT_FOUND"}
+                # 不可將畸形 annotations / state / runState 靜默正規化為未封存的 IDLE，必須先驗證再決定封存。
+                src_ann = _optional_dict(src_conv.get("annotations"))
+                if src_ann is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"}
+                if src_ann.get("archived"):
+                    return {"ok": True, "cid": src, "already_archived": True}
+                src_state = _optional_dict(src_conv.get("state"))
+                if src_state is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
+                rs = _validated_run_state(src_state)
+                if rs is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
+                if rs == "RUN_STATE_IDLE":
+                    return archive_conversation(src, dry_run=dry_run)
         except LoopbackRpcError as exc:
             return {"ok": False, "reason": f"SOURCE_CHECK_FAILED:{exc.code}"}
+        except OSError:
+            return {"ok": False, "reason": "ARCHIVE_LOCK_UNAVAILABLE"}
 
         if time.monotonic() >= deadline:
             return {"ok": False, "reason": "SOURCE_STILL_RUNNING"}
@@ -2616,7 +2634,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     t0 = time.perf_counter()
     if args.archive_after_stop:
-        res = archive_after_stop_worker(args.archive_after_stop, args.verify_child)
+        res = archive_after_stop_worker(
+            args.archive_after_stop,
+            args.verify_child,
+            dry_run=args.dry_run,
+        )
         rt.record_from_archive_after_stop(res, (time.perf_counter() - t0) * 1000.0, dry_run=args.dry_run)
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
