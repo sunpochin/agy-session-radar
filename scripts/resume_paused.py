@@ -2638,9 +2638,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if watch_cfg.watch_seconds is not None:
         def _watch_scan_once() -> Tuple[List[SessionAuditItem], Dict[str, int], float]:
             tick_t0 = time.perf_counter()
+            # 每輪獨立收集執行中子代理並傳入 audit_sessions，讓 --watch --export-svg 即時保留同 worktree 子代理佔用衝突警示且跨輪不殘留
+            tick_running_subagents: List[SessionAuditItem] = []
             tick_items, tick_stats = audit_sessions(
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
+                extra_running_out=tick_running_subagents,
             )
             tick_ms = (time.perf_counter() - tick_t0) * 1000.0
             if args.enrich or args.with_reviewlatch:

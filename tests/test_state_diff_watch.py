@@ -569,6 +569,177 @@ class StateDiffAndWatchTests(unittest.TestCase):
             ["--scan", "--", "--watch", "-1"],
         )
 
+    def test_oversized_snapshot_fails_closed_without_replacing_existing_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 尚無任何快照與父目錄時，超大序列化快照須直接拋錯且不建立目錄或殘留檔案
+            fresh_dir = os.path.join(tmp, "never-created-dir")
+            fresh_state = os.path.join(fresh_dir, ".radar-state.json")
+            oversized_items = [
+                _make_item(
+                    f"00000000-1111-4222-8333-{idx:012d}",
+                    "RUNNING",
+                    project_id=f"aaaaaaaa-bbbb-4ccc-8ddd-{idx:012d}",
+                    step_count=idx % 20,
+                    update_epoch=1798280000.0 + idx,
+                )
+                for idx in range(9000)
+            ]
+            with self.assertRaises(rw.SnapshotStateError):
+                rw.save_state_snapshot(oversized_items, state_file=fresh_state, now_epoch=100.0)
+            self.assertFalse(os.path.exists(fresh_dir))
+
+            # 2. 已有合法基準快照時，超大 --limit 掃描必須 fail-closed 並完整保留原基準，讓後續正常掃描可無縫銜接
+            state_path = os.path.join(tmp, "baseline.json")
+            baseline_items = [_make_item("base-0001-keep", "RUNNING", step_count=3, update_epoch=100.0)]
+            rw.save_state_snapshot(baseline_items, state_file=state_path, now_epoch=100.0)
+            with open(state_path, "rb") as bf:
+                original_bytes = bf.read()
+            self.assertLessEqual(len(original_bytes), rw.MAX_SNAPSHOT_BYTES)
+
+            env = {"AGY_SESSION_RADAR_STATE_FILE": state_path}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    rp,
+                    "audit_sessions",
+                    return_value=(oversized_items, {"listed": len(oversized_items), "superseded_skipped": 0}),
+                ),
+            ):
+                buf_over = io.StringIO()
+                with contextlib.redirect_stdout(buf_over):
+                    rc_over = rp.main(["--scan", "--since-last", "--json"])
+                self.assertEqual(rc_over, 1)
+                err_over = json.loads(buf_over.getvalue())
+                self.assertFalse(err_over["ok"])
+                self.assertEqual(err_over["error_code"], "STATE_FILE_ERROR")
+
+                buf_watch_over = io.StringIO()
+                with (
+                    mock.patch("radar_watch.time.sleep", side_effect=lambda _: None),
+                    contextlib.redirect_stdout(buf_watch_over),
+                ):
+                    rc_watch_over = rp.main(["--watch", "1", "--since-last", "--max-iterations", "1", "--json"])
+                self.assertEqual(rc_watch_over, 1)
+                watch_err = json.loads(buf_watch_over.getvalue().strip())
+                self.assertFalse(watch_err["ok"])
+                self.assertEqual(watch_err["error_code"], "STATE_FILE_ERROR")
+
+            with open(state_path, "rb") as bf:
+                self.assertEqual(bf.read(), original_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            leftovers = [name for name in os.listdir(tmp) if name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            # 3. 縮回正常掃描範圍後，無須人工刪檔即可直接讀取原基準並偵測 RUNNING -> DONE 轉移
+            resumed_normal = [_make_item("base-0001-keep", "DONE", step_count=8, update_epoch=250.0)]
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(rp, "audit_sessions", return_value=(resumed_normal, {"listed": 1, "superseded_skipped": 0})),
+            ):
+                buf_next = io.StringIO()
+                with contextlib.redirect_stdout(buf_next):
+                    rc_next = rp.main(["--scan", "--since-last", "--json"])
+            self.assertEqual(rc_next, 0)
+            next_payload = json.loads(buf_next.getvalue())
+            self.assertTrue(next_payload["since_last"]["has_previous"])
+            self.assertEqual(
+                [t["transition"] for t in next_payload["since_last"]["transitions"]],
+                ["RUNNING -> DONE"],
+            )
+
+    def test_watch_export_svg_includes_running_subagent_worktree_conflicts_per_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shared_ws = os.path.join(tmp, "shared-worktree")
+            brain_dir = os.path.join(tmp, ".gemini", "antigravity", "brain")
+            os.makedirs(shared_ws, exist_ok=True)
+            os.makedirs(brain_dir, exist_ok=True)
+
+            # 建立真實 paused 父對話逐字稿，走完整未 mock 的 audit_sessions 路徑驗證子代理衝突標註
+            parent_cid = "parent-paused-01"
+            child_cid = "sub-running-01"
+            parent_logs = os.path.join(brain_dir, parent_cid, ".system_generated", "logs")
+            os.makedirs(parent_logs, exist_ok=True)
+            with open(os.path.join(parent_logs, "transcript.jsonl"), "w", encoding="utf-8") as tf:
+                tf.write(
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "timestamp": "2026-12-29T00:00:00Z",
+                            "content": "implement feature in shared worktree",
+                        }
+                    )
+                    + "\n"
+                )
+
+            now_iso = "2026-12-29T01:00:00Z"
+            tick1_convs = [
+                {
+                    "id": parent_cid,
+                    "metadata": {"projectId": "proj-shared", "createTime": now_iso},
+                    "annotations": {"title": "Paused Parent Work"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": now_iso, "stepCount": 4},
+                },
+                {
+                    "id": child_cid,
+                    "metadata": {"parentConversationId": parent_cid, "createTime": now_iso},
+                    "annotations": {"title": "Running Child Subagent"},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": now_iso, "stepCount": 2},
+                },
+            ]
+            tick2_convs = [
+                tick1_convs[0],
+                {
+                    **tick1_convs[1],
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": now_iso, "stepCount": 5},
+                },
+            ]
+
+            scan_svg = os.path.join(tmp, "scan-fleet.svg")
+            watch_svg = os.path.join(tmp, "watch-fleet.svg")
+            fake_now = rp.parse_iso_epoch(now_iso) + 60.0
+
+            with (
+                mock.patch.dict(os.environ, {"HOME": tmp, "ANTIGRAVITY_CONVERSATION_ID": ""}, clear=False),
+                mock.patch.object(rp, "load_projects_map", return_value={"proj-shared": ("demo-shared", shared_ws)}),
+                mock.patch("resume_paused.time.time", return_value=fake_now),
+            ):
+                # 對照組：一般 --scan --export-svg 顯示 Worktree Conflicts 與 CONFLICT:sub-runn 徽章
+                with (
+                    mock.patch.object(rp, "list_recent_conversations", return_value=tick1_convs),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(rp.main(["--scan", "--export-svg", scan_svg, "--json"]), 0)
+                with open(scan_svg, "r", encoding="utf-8") as sf:
+                    scan_svg_text = sf.read()
+                self.assertIn("Worktree Conflicts", scan_svg_text)
+                self.assertIn("CONFLICT:sub-runn", scan_svg_text)
+
+                # 實驗組：--watch --export-svg 第 1 輪呈現一致的 CONFLICT:sub-runn，第 2 輪子代理結束後自動清除不殘留
+                tick1_snapshots: List[str] = []
+                conv_batches = iter([tick1_convs, tick2_convs])
+
+                def _capture_between_ticks(_sec: float) -> None:
+                    with open(watch_svg, "r", encoding="utf-8") as wf:
+                        tick1_snapshots.append(wf.read())
+
+                with (
+                    mock.patch.object(rp, "list_recent_conversations", side_effect=lambda _lim: next(conv_batches)),
+                    mock.patch("radar_watch.time.sleep", side_effect=_capture_between_ticks),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(
+                        rp.main(["--watch", "0.5", "--max-iterations", "2", "--export-svg", watch_svg, "--json"]),
+                        0,
+                    )
+
+                self.assertEqual(len(tick1_snapshots), 1)
+                self.assertIn("Worktree Conflicts", tick1_snapshots[0])
+                self.assertIn("CONFLICT:sub-runn", tick1_snapshots[0])
+
+                with open(watch_svg, "r", encoding="utf-8") as wf:
+                    tick2_svg_text = wf.read()
+                self.assertNotIn("CONFLICT:sub-runn", tick2_svg_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -437,19 +437,12 @@ def save_state_snapshot(
             p_lst = os.lstat(parent_dir)
             if stat.S_ISLNK(p_lst.st_mode):
                 raise SnapshotStateError(f"Refusing symlink default anchor directory: {parent_dir}")
-        os.makedirs(parent_dir, mode=0o700, exist_ok=True)
-        p_st = os.stat(parent_dir)
-        if not stat.S_ISDIR(p_st.st_mode):
+        if os.path.lexists(parent_dir) and not os.path.isdir(parent_dir):
             raise SnapshotStateError(f"Snapshot parent path is not a directory: {parent_dir}")
-        if os.path.abspath(parent_dir) == default_parent:
-            if hasattr(os, "getuid") and p_st.st_uid != os.getuid():
-                raise SnapshotStateError(f"Default anchor directory is not owned by current user: {parent_dir}")
-            if (p_st.st_mode & 0o077) != 0:
-                os.chmod(parent_dir, 0o700)
     except SnapshotStateError:
         raise
     except OSError as exc:
-        raise SnapshotStateError(f"Cannot prepare snapshot directory {parent_dir}: {exc}") from exc
+        raise SnapshotStateError(f"Cannot inspect snapshot directory {parent_dir}: {exc}") from exc
 
     # 取代前先以 lstat 攔截目標路徑上的符號連結或目錄，防止透過 os.replace 覆寫或移除不預期項目
     try:
@@ -484,6 +477,26 @@ def save_state_snapshot(
         "sessions": ordered_sessions,
     }
     encoded = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    # 建目錄或覆寫既有基準前先驗證序列化位元組上限，避免寫出 load_state_snapshot 拒讀的超大檔案而鎖死後續 --since-last
+    if len(encoded) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotStateError(
+            f"State snapshot payload ({len(encoded)} bytes) exceeds {MAX_SNAPSHOT_BYTES} bytes limit: {target_path}"
+        )
+
+    try:
+        os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+        p_st = os.stat(parent_dir)
+        if not stat.S_ISDIR(p_st.st_mode):
+            raise SnapshotStateError(f"Snapshot parent path is not a directory: {parent_dir}")
+        if os.path.abspath(parent_dir) == default_parent:
+            if hasattr(os, "getuid") and p_st.st_uid != os.getuid():
+                raise SnapshotStateError(f"Default anchor directory is not owned by current user: {parent_dir}")
+            if (p_st.st_mode & 0o077) != 0:
+                os.chmod(parent_dir, 0o700)
+    except SnapshotStateError:
+        raise
+    except OSError as exc:
+        raise SnapshotStateError(f"Cannot prepare snapshot directory {parent_dir}: {exc}") from exc
 
     fd = -1
     tmp_path = ""
