@@ -7,13 +7,9 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-import glob
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -21,21 +17,80 @@ import re
 import shlex
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
-import unicodedata
-import urllib.error
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import urllib.parse
-import urllib.request
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 解析 symlink 指向的真實 scripts 目錄，避免 python3 -P / PYTHONSAFEPATH=1 下找不到同層模組或遭 symlink 目錄遮蔽
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import radar_circuit_breaker as rcb  # noqa: E402
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_rpc  # noqa: E402
+import radar_scheduler as rs  # noqa: E402
+from radar_rpc import (  # noqa: E402
+    MAX_RPC_BYTES,
+    LoopbackRpcError,
+    _NoRedirectHandler,
+    _as_dict,
+    _as_str_list,
+    _finite_epoch,
+    _optional_dict,
+    _parse_nonneg_int,
+    _validated_run_state,
+    call_conversation_rpc,
+    parse_iso_epoch,
+    validate_loopback_url,
+)
 import radar_telemetry as rt  # noqa: E402
+import radar_text_hygiene  # noqa: E402
+from radar_text_hygiene import (  # noqa: E402
+    CROSS_VENDOR_REVIEW_POLICY_BODY,
+    CROSS_VENDOR_REVIEW_POLICY_PROMPT,
+    CROSS_VENDOR_REVIEW_TAG,
+    DEFAULT_CONTINUE_PROMPT,
+    _BLANK_FILLERS_RE,
+    _CONFUSABLE_HOMOGLYPHS,
+    _CONTINUE_FIX_CONDITIONAL_RE,
+    _CONTINUE_FIX_INTERROGATIVE_RE,
+    _CONTINUE_FIX_NEGATION_RE,
+    _CONTINUE_FIX_PATTERNS,
+    _CONTINUE_FIX_SUFFIX_NEG_RE,
+    _DONE_MARKERS,
+    _GATE_PATTERNS,
+    _IDLE_COMPLETED_DOUBLE_NEG_RE,
+    _IDLE_COMPLETED_NEGATED_RE,
+    _IDLE_COMPLETED_PATTERNS,
+    _URL_RE,
+    _USER_CHOICE_PATTERNS,
+    _has_positive_continue_fix_intent,
+    _strip_fenced_and_inline_code,
+    _strip_fenced_code,
+    _strip_indented_code_blocks,
+    _strip_inline_code_spans,
+    _strip_invisible_unicode,
+    _strip_quoted_mentions,
+    build_cross_vendor_policy_text,
+    build_effective_continue_prompt,
+    matches_gate_pattern,
+)
+import radar_transcript  # noqa: E402
+from radar_transcript import (  # noqa: E402
+    AnchorLineageStore,
+    TranscriptSummary,
+    _ANCHOR_TRUNCATED_SENTINEL,
+    _SEC5_COUNT_WORDS,
+    _SEC5_HEADING_RE,
+    extract_user_request_body,
+    inspect_transcript,
+    load_anchor_store,
+    load_projects_map,
+    read_anchor_section5,
+)
+import radar_watch as rw  # noqa: E402
 
-MAX_RPC_BYTES = 256 * 1024
 RESUMED_FROM_PREFIX = "resumed-from:"
 AUTO_RESUMABLE_STATES = {
     "PAUSED_UNSTARTED",
@@ -114,604 +169,6 @@ def _resolve_default_mobile_script_cmd(
 
 DEFAULT_MOBILE_SCRIPT_CMD = _resolve_default_mobile_script_cmd()
 
-DEFAULT_CONTINUE_PROMPT = (
-    "請接續前次未完成的已授權任務範圍，先確認目前分支／worktree 與相關檔案狀態，直接完成剩餘實作、驗證與交付回報；"
-    "若遇到憲法安全閘門（如正式環境發布、破壞性操作或需擁有者決策之審查上限）則停下回報。"
-)
-
-CROSS_VENDOR_REVIEW_TAG = "[Cross-Vendor Re-Review Policy]"
-CROSS_VENDOR_REVIEW_POLICY_BODY = (
-    "完成修正與測試後，必須先進行「跨公司／跨廠商」的獨立唯讀複審，禁止只在原本修 code 的同一脈絡下自己審自己：\n"
-    "1. **跨廠商優先**：若開發主力為 Gemini，優先使用 OpenAI GPT（本機唯讀 `codex exec --sandbox read-only --ephemeral` / `codex exec review`），"
-    "其次改用 Anthropic Claude（唯讀 `claude -p --permission-mode plan`）。"
-    "若開發主力為 Claude 或 GPT，則優先換用另一家公司模型。\n"
-    "2. **配額／速率限制降級（Quota Limit Fallback）**：若指定複審模型回報 quota limit / rate limit / 429 / usage limit / capacity 或 CLI 不可用，"
-    "立即依序改用：① 次順位跨廠商模型 → ② 目前廠商的其他層級模型 → ③ **乾淨上下文的自身模型**（全新零歷史的 `research` subagent，`Model: \"inherit\"`）。\n"
-    "3. **嚴格不變量與留痕**：外部複審僅限唯讀檢視，嚴禁改檔、commit 或於自動化審查 payload／回覆夾帶外部 PR 審查機器人觸發字樣（external PR bot-trigger mentions）；"
-    "最終回報必須註明實際複審的模型與（若有）配額降級原因。"
-)
-
-# 僅在無否定詞且非疑問／條件推遲語氣的明確繼續修復動作時自動附加政策；保留「修正」以免誤傷「繼續修正錯誤」
-_CONTINUE_FIX_PATTERNS = re.compile(
-    r"(?:繼續修(?!(?:改|訂|建|飾|剪))|再修(?!(?:改|訂|建|飾|剪))|接著修|\bcontinue\s+fix(?:ing)?\b|\bkeep\s+fixing\b)",
-    re.IGNORECASE,
-)
-_CONTINUE_FIX_NEGATION_RE = re.compile(
-    r"(?:不要|不再|先不|別再|(?<![特個分區差類])別|不用|無需|無須|毋須|不需要|不必|不需|沒必要|沒有要|沒法|無法|取消|並非|而非|未授權|無授權|不是要|沒要|免|暫不|勿|切勿|切忌|莫|停止|暫停|暫緩|禁止|不可|不得|不能|不打算|不想|不應|不該|無意|忽略|略過|不(?!斷|錯|停)|"
-    r"\bdo\s*not\b|\bdon't\b|\bdont\b|\bnot\b|\bno\s*need\b|\bno\s*longer\b|\bno(?!-)\b|"
-    r"\b(?:skip|avoid)\s+(?:it|this|that|continuing|fixing|the\s+fix)\b|\bnever\b|\bstop\b|\bhalt\b|\bpause\b|"
-    r"\bwithout\b|\bwon't\b|\bwouldn't\b|\bcannot\b|\bcan't\b|\bcouldn't\b|"
-    r"\bshould\s*not\b|\bshouldn't\b|\bmust\s*not\b|\bmustn't\b|\bneed\s*not\b|\bneedn't\b|"
-    r"\binstead\s+of\b|\brather\s+than\b|\bcancel\b|\bneither\b|"
-    r"\brefrain\s+from\b|\bhold\s+off(?:\s+on)?\b|\bignore\b|\bdisregard\b)",
-    re.IGNORECASE,
-)
-_CONTINUE_FIX_INTERROGATIVE_RE = re.compile(
-    r"(?:要不要|是否|該不該|可不可以|能不能|嗎|呢|"
-    r"\bshould\s+(?:we|i|you|they)\b|\bshall\s+(?:we|i)\b|\bwould\s+(?:we|you)\b|\bcould\s+(?:we|you)\b|"
-    r"\bcan\s+(?:we|i|you)\b|\bdo\s+(?:we|you)\s+(?:want|need)\b|\bwant\s+(?:me|us)\s+to\b|"
-    r"\bwhether\b|\bif\s+(?:we|i|you)\s+should\b)",
-    re.IGNORECASE,
-)
-_CONTINUE_FIX_CONDITIONAL_RE = re.compile(
-    r"(?:如果|要是|假如|除非|先別|別急著|暫緩|先停|還沒|尚未|"
-    r"(?:明天|改天|稍後|待會|等下|tomorrow|later)\s*(?:再|then\b|to\b)?\s*(?:繼續修|再修|continue|keep)|"
-    r"\bunless\b|\bwait\s+(?:before|to|until)\b|\bbefore\s+(?:we|continuing|continue|fixing)\b|"
-    r"\bonly\s+(?:continue|keep|after|if)\b|\bonly\s+.*\bafter\b|\bpending\s+approval\b|"
-    r"\bafter\s+(?:confirmation|approval)\b|\bonce\s+approved\b|\bif\s+(?:owner\s+approves|approved)\b)",
-    re.IGNORECASE,
-)
-_CONTINUE_FIX_SUFFIX_NEG_RE = re.compile(
-    r"(?:先不要|不要做|不要|尚未核准|未核准|暫緩|別做|不行|先等等|暫停|停止|取消|"
-    r"\bdon't\b|\bdo\s*not\b|\bis\s+not\s+allowed\b|\bis\s+blocked\b|\bnot\s+approved\b|\bnot\s+allowed\b|\bnot\s+yet\b|\bhold\s+off\b|\bonly\s+if\b)",
-    re.IGNORECASE,
-)
-_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+(?<![?.!,;:])", re.IGNORECASE)
-_CONFUSABLE_HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x",
-    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u04cf": "l", "\u0501": "d", "\u051d": "w", "\u04bb": "h",
-    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H", "\u041e": "O",
-    "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0406": "I",
-    "\u03b1": "a", "\u03b5": "e", "\u03b7": "n", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
-    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
-    "\u0578": "n", "\u0585": "o", "\u0251": "a", "\u0261": "g",
-})
-_BLANK_FILLERS_RE = re.compile(r"[\u3164\u2800\u115f\u1160\uffa0]")
-
-
-def _strip_invisible_unicode(text: str) -> str:
-    """
-    依正確順序執行退格疊字摺疊 -> NFKD -> 移除隱形結合符號(Mn/Cf/Cc) -> NFKC -> 清除填補符與同形字還原。
-    僅當日文濁音記號 \\u3099/\\u309a 緊鄰假名後方時才保留，防止在拉丁/中文裡作為 Mn 拆字繞過。
-    """
-    if not text:
-        return ""
-    norm = re.sub(r"[^\n\x08]\x08", "", text)
-    norm = norm.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
-    norm = unicodedata.normalize("NFKD", norm)
-    out_chars: List[str] = []
-    for ch in norm:
-        cat = unicodedata.category(ch)
-        if cat == "Cf":
-            continue
-        if cat == "Cc" and ch not in ("\n", "\t"):
-            continue
-        if cat == "Mn":
-            if ch in ("\u3099", "\u309a") and out_chars and ("\u3040" <= out_chars[-1] <= "\u30ff"):
-                out_chars.append(ch)
-            continue
-        out_chars.append(ch)
-    norm = unicodedata.normalize("NFKC", "".join(out_chars))
-    norm = norm.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    norm = _BLANK_FILLERS_RE.sub("", norm)
-    return norm.translate(_CONFUSABLE_HOMOGLYPHS)
-
-
-def _strip_fenced_code(text: str) -> str:
-    """
-    在原始換行文本（未做 NFKC 與 Cf 移除）上依 CommonMark 0–3 空格規則移除已閉合圍欄區塊：
-    - 防止全形 ｀｀｀ / ～～～ 與零寬字元切開的反引號被誤當作真實 Markdown 圍欄。
-    - 追蹤外層未閉合圍欄行號，禁止 Pass 2 引用區塊解析誤將其內部之 > ``` 剝除。
-    - 若開頭圍欄之 info string 竟含安全閘門關鍵字（如 ```owner approval required），保留該行 fail-closed。
-    """
-    if not text:
-        return ""
-    raw_norm = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
-
-    def _strip_pass(lines: List[str], *, allow_blockquote_prefix: bool, skip_indices: Set[int]) -> Tuple[List[str], Set[int]]:
-        out = list(lines)
-        in_fence = False
-        fence_char = ""
-        fence_len = 0
-        fence_start = -1
-        for idx, line in enumerate(lines):
-            if idx in skip_indices:
-                continue
-            work = line
-            if allow_blockquote_prefix:
-                m_bq = re.match(r"^ {0,3}>\s?(.*)$", work)
-                if not m_bq:
-                    if in_fence:
-                        in_fence = False
-                        fence_start = -1
-                    continue
-                work = m_bq.group(1)
-
-            if not in_fence:
-                m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", work)
-                if m_open:
-                    marker = m_open.group(1)
-                    rest = m_open.group(2)
-                    ch = marker[0]
-                    if ch == "`" and "`" in rest:
-                        continue
-                    in_fence = True
-                    fence_char = ch
-                    fence_len = len(marker)
-                    fence_start = idx
-            else:
-                m_close = re.match(rf"^ {{0,3}}({re.escape(fence_char)}{{{fence_len},}})\s*$", work)
-                if m_close:
-                    open_line = re.sub(r"^ {0,3}>\s?", "", lines[fence_start]) if allow_blockquote_prefix else lines[fence_start]
-                    open_rest = re.sub(r"^ {0,3}(?:`{3,}|~{3,})", "", open_line)
-                    start_k = fence_start + 1 if matches_gate_pattern(open_rest) else fence_start
-                    for k in range(start_k, idx + 1):
-                        out[k] = ""
-                    in_fence = False
-                    fence_start = -1
-        unclosed_range: Set[int] = set()
-        if in_fence and fence_start != -1:
-            unclosed_range = set(range(fence_start, len(lines)))
-        return out, unclosed_range
-
-    lines = raw_norm.split("\n")
-    lines, unclosed_top = _strip_pass(lines, allow_blockquote_prefix=False, skip_indices=set())
-    lines, _ = _strip_pass(lines, allow_blockquote_prefix=True, skip_indices=unclosed_top)
-    return "\n".join(lines)
-
-
-def _strip_indented_code_blocks(text: str) -> str:
-    """移除 CommonMark 4 空格／Tab 縮排程式碼區塊（先檢查縮排，僅於鬆散清單單空白行內保留續行）。"""
-    lines = text.split("\n")
-    out: List[str] = []
-    in_indented = False
-    blank_streak = 1
-    after_list_item = False
-    for line in lines:
-        is_blank = not line.strip()
-        is_indented = line.startswith("    ") or line.startswith("\t")
-        if is_blank:
-            blank_streak += 1
-            if blank_streak >= 2:
-                after_list_item = False
-            out.append("" if in_indented else line)
-            in_indented = False
-            continue
-        if is_indented:
-            if after_list_item and blank_streak <= 1:
-                in_indented = False
-                blank_streak = 0
-                out.append(line)
-                continue
-            if blank_streak > 0 or in_indented:
-                in_indented = True
-                blank_streak = 0
-                out.append("")
-                continue
-        blank_streak = 0
-        in_indented = False
-        if re.match(r"^ {0,3}(?:[-*+]|\d+[.)])\s+", line):
-            after_list_item = True
-        else:
-            after_list_item = False
-        out.append(line)
-    return "\n".join(out)
-
-
-def _strip_inline_code_spans(text: str) -> str:
-    """依 CommonMark 規則以 O(n) 移除未跳脫的反引號行內碼（碼內反斜線為字面值，且不可跨越空白行 \\n\\n）。"""
-    if "`" not in text:
-        return text
-    out: List[str] = []
-    n = len(text)
-    para_start = 0
-    while para_start < n:
-        k = para_start
-        para_end = n
-        while k < n:
-            if text[k] == "\n":
-                p = k + 1
-                while p < n and text[p] in (" ", "\t"):
-                    p += 1
-                if p < n and text[p] == "\n":
-                    para_end = k
-                    break
-            k += 1
-
-        seg = text[para_start:para_end]
-        if "`" not in seg:
-            out.append(seg)
-        else:
-            # 預先索引段落內所有連續反引號 run，讓未閉合 opener 查表即結束，避免長回覆 O(n * distinct_lengths)
-            runs_by_len: Dict[int, Any] = {}
-            s_len = len(seg)
-            idx = 0
-            while idx < s_len:
-                if seg[idx] == "`":
-                    end_idx = idx
-                    while end_idx < s_len and seg[end_idx] == "`":
-                        end_idx += 1
-                    runs_by_len.setdefault(end_idx - idx, deque()).append((idx, end_idx))
-                    idx = end_idx
-                else:
-                    idx += 1
-
-            i = 0
-            while i < s_len:
-                ch = seg[i]
-                # 行內碼外側之反斜線跳脫（含 \\` 與 \`）
-                if ch == "\\" and i + 1 < s_len:
-                    out.append(seg[i : i + 2])
-                    i += 2
-                    continue
-                if ch == "`":
-                    j = i
-                    while j < s_len and seg[j] == "`":
-                        j += 1
-                    tick_len = j - i
-                    q = runs_by_len.get(tick_len)
-                    while q and q[0][0] < j:
-                        q.popleft()
-                    if q:
-                        _, close_end = q.popleft()
-                        out.append(" ")
-                        i = close_end
-                        continue
-                    out.append(seg[i:j])
-                    i = j
-                    continue
-                out.append(ch)
-                i += 1
-
-        if para_end < n:
-            out.append(text[para_end : para_end + 1])
-            para_start = para_end + 1
-        else:
-            break
-    return "".join(out)
-
-
-def _strip_fenced_and_inline_code(text: str) -> str:
-    """移除圍欄區塊、縮排程式碼塊、行內反引號與 URL（最後正規化全形字元），防止範例選項或查詢參數誤觸 WAITING_USER。"""
-    no_fence = _strip_fenced_code(text)
-    if not no_fence:
-        return ""
-    no_indent = _strip_indented_code_blocks(no_fence)
-    no_inline = _strip_inline_code_spans(no_indent)
-    no_url = _URL_RE.sub(" ", no_inline)
-    return _strip_invisible_unicode(no_url)
-
-
-def _strip_quoted_mentions(text: str) -> str:
-    """移除指令中以圍欄／引用區塊／引號／反引號／書名號包裹的引用詞條（保留 don't 等英文縮寫撇號）。"""
-    s = _strip_fenced_code(text)
-    s = re.sub(r"(?m)^ {0,3}>.*$", " ", s)
-    s = _strip_inline_code_spans(s)
-    s = re.sub(r"「[^」\n]{1,200}」", " ", s)
-    s = re.sub(r"『[^』\n]{1,200}』", " ", s)
-    s = re.sub(r'"[^"\n]{1,200}"', " ", s)
-    s = re.sub(r"(?<![A-Za-z])'[^'\n]{2,200}'(?![A-Za-z])", " ", s)
-    return s
-
-
-def _has_positive_continue_fix_intent(prompt: str) -> bool:
-    """檢查指令是否含未遭否定詞、疑問詞、引號引用或條件暫緩語氣修飾的明確繼續修復意圖。"""
-    cleaned = _strip_invisible_unicode(prompt or "").replace(CROSS_VENDOR_REVIEW_TAG, "")
-    cleaned = _strip_quoted_mentions(cleaned)
-    cleaned = re.sub(r"\bdon't\s+forget\s+to\b", "please", cleaned, flags=re.IGNORECASE)
-    masked = re.sub(r",?\s*\b(?:e\.g\.|i\.e\.)\s*,?", " eg ", cleaned, flags=re.IGNORECASE)
-    for m in _CONTINUE_FIX_PATTERNS.finditer(masked):
-        prefix = masked[:m.start()]
-        suffix = masked[m.end():]
-        clause_prefix = re.split(r"[，。；,.!?;\n—]|--", prefix)[-1]
-        clause_suffix = re.split(r"[，。；,.!?;\n—]|--", suffix)[0]
-        full_clause = f"{clause_prefix} {m.group(0)} {clause_suffix}"
-
-        sentence_rest = re.split(r"[。!?\n]|(?<!\d)\.(?!\d)", suffix)[0]
-        after_sentence = masked[m.end() + len(sentence_rest):]
-        if after_sentence.startswith(("?", "？")):
-            continue
-        if _CONTINUE_FIX_NEGATION_RE.search(clause_prefix):
-            continue
-        if _CONTINUE_FIX_SUFFIX_NEG_RE.search(sentence_rest):
-            continue
-        if _CONTINUE_FIX_INTERROGATIVE_RE.search(full_clause):
-            continue
-        if _CONTINUE_FIX_CONDITIONAL_RE.search(full_clause):
-            continue
-
-        sentence_prefix = re.split(r"[。!?\n]|(?<!\d)\.(?!\d)", prefix)[-1]
-        preceding_chunks = re.split(r"[，,；;:\n—]|--", prefix)
-        prev_chunk = preceding_chunks[-2] if len(preceding_chunks) >= 2 else ""
-
-        is_explicit_continue_clause = bool(re.match(r"^\s*(?:or\b|nor\b|and\b|或是?|還是|[-*•]|\d+[.)])?", clause_prefix, re.IGNORECASE))
-        if prev_chunk and (_CONTINUE_FIX_INTERROGATIVE_RE.search(prev_chunk) or _CONTINUE_FIX_CONDITIONAL_RE.search(prev_chunk)):
-            continue
-
-        # 檢查同一句內的冒號／換行否定清單（"Do NOT:\ncontinue fixing"、"不要：\n- 推送\n- 繼續修"）
-        sentence_no_period = re.split(r"[。!?]|(?<!\d)\.(?!\d)", prefix)[-1]
-        lines_before = [ln.strip() for ln in sentence_no_period.split("\n") if ln.strip()]
-        neg_carry = False
-        if "\n" in prefix:
-            # 取得換行前的最後一行非空行
-            before_nl = prefix.rsplit("\n", 1)[0]
-            non_empty_prev_lines = [ln.strip() for ln in before_nl.split("\n") if ln.strip()]
-            if non_empty_prev_lines:
-                prev_ln = non_empty_prev_lines[-1]
-                if re.search(r"(?:不要|勿|禁止|do\s*not|don't)\s*[:：]?\s*$", prev_ln, re.IGNORECASE):
-                    neg_carry = True
-            if not neg_carry and len(lines_before) >= 2:
-                header_ln = lines_before[0]
-                if re.search(r"[:：]\s*$", header_ln) and _CONTINUE_FIX_NEGATION_RE.search(header_ln):
-                    neg_carry = True
-        if not neg_carry and re.search(r"(?:^|[，,;])\s*(?:or\b|nor\b|and\b|或是?|還是)(?:\s*(?:先|just|still))?\s*$", clause_prefix, re.IGNORECASE):
-            if _CONTINUE_FIX_NEGATION_RE.search(sentence_prefix):
-                neg_carry = True
-        if not neg_carry and prev_chunk:
-            stripped_prev = prev_chunk.strip()
-            if re.fullmatch(r"(?:no|don't|do\s*not|不要|不行|別)", stripped_prev, re.IGNORECASE):
-                neg_carry = True
-            elif _CONTINUE_FIX_NEGATION_RE.search(sentence_prefix) and (
-                re.search(r"(?:以下|包含|包括|following|such\s+as|including|eg)\s*$", prev_chunk, re.IGNORECASE)
-                or re.search(r"[:：]\s*$", prev_chunk)
-            ):
-                neg_carry = True
-        if neg_carry and is_explicit_continue_clause:
-            continue
-
-        return True
-    return False
-
-
-def build_cross_vendor_policy_text(category: str) -> str:
-    """依來源對話狀態產生精準前言，避免非 BLOCKED_GATE 對話誤收 `BLOCKED_GATE` 字樣。"""
-    if category == "BLOCKED_GATE":
-        lead = "本對話是由使用者明確授權自 `BLOCKED_GATE` 繼續修復。"
-    else:
-        lead = "本對話已由使用者顯式啟用跨廠商獨立複審規範。"
-    return f"{CROSS_VENDOR_REVIEW_TAG}\n{lead}{CROSS_VENDOR_REVIEW_POLICY_BODY}"
-
-
-CROSS_VENDOR_REVIEW_POLICY_PROMPT = build_cross_vendor_policy_text("BLOCKED_GATE")
-
-
-def build_effective_continue_prompt(
-    item: SessionAuditItem,
-    prompt: str,
-    *,
-    cross_vendor_review: bool = False,
-) -> Tuple[str, bool]:
-    """
-    為授權繼續修復的 BLOCKED_GATE 對話附加跨廠商複審與配額降級規範。
-    僅在使用者明確要求「繼續修」（且未遭否定）或顯式傳入 --cross-vendor-review 時注入，避免一般批次 --resume 誤改提示或繞過安全閘門。
-    """
-    base = prompt.strip() or DEFAULT_CONTINUE_PROMPT
-    should_attach = cross_vendor_review or (
-        item.category == "BLOCKED_GATE" and _has_positive_continue_fix_intent(prompt)
-    )
-    already_has_policy = CROSS_VENDOR_REVIEW_POLICY_BODY in base
-    if should_attach and not already_has_policy:
-        policy_text = build_cross_vendor_policy_text(item.category)
-        effective = f"{base}\n\n{policy_text}"
-    else:
-        effective = base
-    attached = (CROSS_VENDOR_REVIEW_TAG in effective) and (CROSS_VENDOR_REVIEW_POLICY_BODY in effective)
-    return effective, attached
-
-# 命中安全閘門或審查阻斷的關鍵字必須優先攔截，避免自動續跑誤觸未授權合併或無限重試配額已滿的 bot
-_GATE_PATTERNS = re.compile(
-    r"(codex-review/current|codex-review-waived|待擁有者|等待擁有者|交擁有者決定|Upon\s*owner(?:'s|s')?\s*approval|"
-    r"owner(?:'s|s')?\s*approval|owner\s*sign[- ]?off|唯一阻擋項|破壞性指令|destructive\s*(?:command|operation)|"
-    r"請確認是否(?:可以)?合併(?:\s*[至到進])?\s*(?:main|master)|"
-    r"(?:達|超過|已達)\s*(?:\d+|三|max)\s*輪[^。\n]*(?<!低於)(?<!未達)(?<!不到)上限|"
-    r"(?:hit|reached|at|blocked\s+at|stopped\s+at|max(?:imum)?)\s+round[_ ]*(?:[3-9]|\d{2,})\b|"
-    r"round[_ ]*(?:[3-9]|\d{2,})[^。\n]{0,20}(?:cap|limit|reached|exceeded|stop(?:ped)?|blocked|review|p[01]|上限|停下|停止)|"
-    r"max\s+rounds?\s+reached|"
-    r"(?<!無)(?<!不)(?<!免)(?:等待?|待|需要?)\s*(?:您|你|擁有者|人類|使用者)?\s*(?:明確)?\s*(?:核准|確認|簽核|批示)|"
-    r"(?:pending|awaiting|requires?|needs?)\s+(?:(?:owner(?:'s|s')?|human|explicit|user)\s+){1,2}(?:approval|confirmation|sign[- ]?off)|"
-    r"(?:approval|confirmation|sign[- ]?off)\s+required|"
-    r"stop[- ]?loss\s*(?:limit|cap|reached|triggered)|"
-    r"(?<!for\s)(?<!handle\s)(?:quota|rate[- ]?limit|usage\s*limit)\s*(?:exceeded|exhausted|blocked|limit\s*reached|reached)|"
-    r"blocked\s+by\s+rate[- ]?limit)",
-    re.IGNORECASE,
-)
-
-
-def matches_gate_pattern(text: str) -> bool:
-    """檢查內文是否命中預設或透過環境變數擴充的安全閘門正則，先行移除隱形字元防止拆字繞過。"""
-    norm = _strip_invisible_unicode(text)
-    if _GATE_PATTERNS.search(norm):
-        return True
-    extra = os.getenv("AGY_SESSION_RADAR_EXTRA_GATE_REGEX", "").strip()
-    if extra:
-        try:
-            return bool(re.search(extra, norm, re.IGNORECASE))
-        except re.error:
-            return False
-    return False
-
-# 尾段若是明確請使用者拍板選擇題，預設不可盲目續跑，以免替使用者亂選方案
-_USER_CHOICE_PATTERNS = re.compile(
-    r"(下一步請你決定|請選擇您要的下一步|要直接做嗎|請問要選|你要選哪|請選擇|請挑選|Which\s+option|Would\s+you\s+like\s+me\s+to|"
-    r"(?:^|\n)\s*(?:#{1,6}\s*|[-*+]|\d+[.)])?\s*\*{0,2}(?:Option|方案)\s*A\b[\s\S]{0,1200}\n\s*(?:#{1,6}\s*|[-*+]|\d+[.)])?\s*\*{0,2}(?:Option|方案)\s*B\b|"
-    r"\bOption\s*A\b.{0,120}\b(?:vs\.?|or|或|還是)\b.{0,40}\bOption\s*B\b)",
-    re.IGNORECASE,
-)
-
-_IDLE_COMPLETED_PATTERNS = re.compile(
-    r"(無剩餘待辦|已全部完成|100%\s*(?:完成|complete(?:d)?)|no\s+remaining\s+(?:work|steps|tasks)|all\s+authorized\s+steps\s+(?:are\s+)?complete)",
-    re.IGNORECASE,
-)
-_IDLE_COMPLETED_DOUBLE_NEG_RE = re.compile(
-    r"(?:nothing|no\s+steps(?:\s+are)?|none)\s+still\s+pending|(?:沒有任何|並無)\s*(?:尚未完成|仍需)",
-    re.IGNORECASE,
-)
-_IDLE_COMPLETED_NEGATED_RE = re.compile(
-    r"(?:not\s*all|not\s+(?:yet\s+)?complete|not\s*100%|不是\s*100%|並未|無法宣稱|Target\s*:|"
-    r"still\s+pending|still\s+need(?:s)?\s+(?:to\s+be|to\s+run|fixing|work)|still\s+(?:todo|open|incomplete|failing)|"
-    r"CI\s+is\s+failing|wait,\s*CI|except\s+\d+|once\s+we\s+fix|"
-    r"並非|尚未完成|還沒|還需|仍需|未完成|還差|尚有\s*\d+|前提是|only\s+if)",
-    re.IGNORECASE,
-)
-
-_DONE_MARKERS = re.compile(
-    r"(###\s+Done\b|###\s+Git\b|Pull Request URL:|MERGED\b|已合併至)",
-    re.IGNORECASE,
-)
-
-
-class LoopbackRpcError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
-        self.code = code
-        self.detail = detail
-        super().__init__(f"{code}: {detail}" if detail else code)
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    # 禁止重導向，防止本機 CSRF token 被惡意重導向洩漏至外部位址
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        fp.close()
-        raise LoopbackRpcError("REDIRECT_REFUSED", f"HTTP {code}")
-
-
-def validate_loopback_url(raw_address: str) -> str:
-    """驗證位址必須為本機 loopback，杜絕 SSRF 或憑證外洩至非本機端點。"""
-    addr = (raw_address or "").strip()
-    if not addr:
-        raise LoopbackRpcError("NOT_CONFIGURED", "ANTIGRAVITY_LS_ADDRESS is unset")
-    parsed = urllib.parse.urlsplit(addr if "://" in addr else f"http://{addr}")
-    if (
-        not parsed.hostname
-        or parsed.scheme not in ("http", "https")
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in ("", "/")
-    ):
-        raise LoopbackRpcError("INVALID_ADDRESS", addr)
-    host = "127.0.0.1" if parsed.hostname.lower() == "localhost" else parsed.hostname
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise LoopbackRpcError("NON_LOOPBACK_REFUSED", host) from exc
-    if not ip.is_loopback:
-        raise LoopbackRpcError("NON_LOOPBACK_REFUSED", host)
-    netloc = f"[{ip}]" if ip.version == 6 else str(ip)
-    port_suffix = f":{parsed.port}" if parsed.port is not None else ""
-    return f"{parsed.scheme}://{netloc}{port_suffix}"
-
-
-def call_conversation_rpc(
-    method: str,
-    payload: Dict[str, Any],
-    *,
-    ls_address: Optional[str] = None,
-    csrf_token: Optional[str] = None,
-    timeout_sec: float = 5.0,
-) -> Dict[str, Any]:
-    base_url = validate_loopback_url(
-        ls_address if ls_address is not None else os.getenv("ANTIGRAVITY_LS_ADDRESS", "")
-    )
-    token = csrf_token if csrf_token is not None else os.getenv("ANTIGRAVITY_CSRF_TOKEN", "")
-    if not token:
-        raise LoopbackRpcError("AUTH_REQUIRED", "ANTIGRAVITY_CSRF_TOKEN is unset")
-
-    req = urllib.request.Request(
-        f"{base_url}/product.v1.ConversationService/{method}",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-        },
-        method="POST",
-    )
-    req.add_unredirected_header("x-antigravity-csrf-token", token)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
-    try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            raw = resp.read(MAX_RPC_BYTES + 1)
-            if len(raw) > MAX_RPC_BYTES:
-                raise LoopbackRpcError("RESPONSE_TOO_LARGE", method)
-            return json.loads(raw.decode("utf-8")) if raw.strip() else {}
-    except urllib.error.HTTPError as exc:
-        raise LoopbackRpcError(f"HTTP_{exc.code}", method) from exc
-    except urllib.error.URLError as exc:
-        raise LoopbackRpcError("SERVICE_OFFLINE_OR_SANDBOX_BLOCKED", str(exc.reason)) from exc
-
-
-def _as_dict(value: Any) -> Dict[str, Any]:
-    """確保解析後的 JSON 欄位為 dict，防止異常型別引發 AttributeError。"""
-    return value if isinstance(value, dict) else {}
-
-
-def _optional_dict(value: Any) -> Optional[Dict[str, Any]]:
-    """將省略欄位（None）視為空 dict；若欄位存在卻非 dict，回傳 None 以利封存路徑 fail-closed。"""
-    if value is None:
-        return {}
-    return value if isinstance(value, dict) else None
-
-
-def _validated_run_state(state: Dict[str, Any]) -> Optional[str]:
-    """讀取並驗證 runState；省略或空值時沿用預設 IDLE，非字串異常型別回傳 None 避免誤封存。"""
-    raw_run_state = state.get("runState")
-    if raw_run_state is None:
-        return "RUN_STATE_IDLE"
-    if not isinstance(raw_run_state, str):
-        return None
-    return raw_run_state or "RUN_STATE_IDLE"
-
-
-def _as_str_list(value: Any) -> List[str]:
-    """只接受真正的 list 並抽出字串元素，避免將字串拆成字元或對 int 迭代而崩潰。"""
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str)]
-
-
-def _parse_nonneg_int(value: Any) -> int:
-    """安全轉型非負整數序號，拒絕 bool、負數、浮點字串與超長數字字串。"""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return value if value >= 0 else 0
-    if isinstance(value, str):
-        s = value.strip()
-        if not s or not s.isascii() or not s.isdigit() or len(s) > 12:
-            return 0
-        try:
-            return int(s)
-        except ValueError:
-            return 0
-    return 0
-
-
-def parse_iso_epoch(ts: Any) -> float:
-    if not isinstance(ts, str) or not ts:
-        return 0.0
-    clean = ts.strip()
-    if not clean:
-        return 0.0
-    if clean.endswith(("Z", "z")):
-        clean = clean[:-1] + "+00:00"
-    try:
-        epoch = datetime.fromisoformat(clean).timestamp()
-    except (ValueError, OverflowError, OSError):
-        return 0.0
-    return epoch if math.isfinite(epoch) else 0.0
-
 
 def session_key_for_cid(cid: str) -> str:
     """與 Compaction Guard 一致的 O(1) 雜湊鍵，避免每次 Hook 觸發都掃描整個目錄。"""
@@ -729,6 +186,7 @@ def archive_conversation(
     dry_run: bool = False,
     ls_address: Optional[str] = None,
     csrf_token: Optional[str] = None,
+    rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """將已交棒完畢且處於 IDLE 的舊對話設為 archived=true（僅收進封存區，完整保留歷史紀錄）。"""
     target = (cid or "").strip()
@@ -736,7 +194,9 @@ def archive_conversation(
         return {"ok": False, "cid": target, "error": "EMPTY_CID"}
     if dry_run:
         return {"ok": True, "cid": target, "archived": True, "dry_run": True}
-    resp = call_conversation_rpc(
+    # 呼叫期動態讀取本模組 call_conversation_rpc（或顯式注入之 rpc_fn），確保 mock.patch 持續攔截所有 RPC
+    rpc = call_conversation_rpc if rpc_fn is None else rpc_fn
+    resp = rpc(
         "UpdateConversation",
         {"conversationId": target, "annotations": {"archived": True}},
         ls_address=ls_address,
@@ -747,17 +207,6 @@ def archive_conversation(
         conv = resp
     ann = _as_dict(conv.get("annotations"))
     return {"ok": bool(ann.get("archived", True)), "cid": target, "archived": True, "dry_run": False}
-
-
-def _finite_epoch(value: Any) -> float:
-    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 bool/NaN/Inf/負數以維持 fail-closed。"""
-    if isinstance(value, bool):
-        return 0.0
-    try:
-        num = float(value or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-    return num if math.isfinite(num) and num > 0 else 0.0
 
 
 def effective_supersession_epoch(
@@ -809,6 +258,7 @@ def archive_after_stop_worker(
     max_wait_sec: float = 4.0,
     now_epoch: Optional[float] = None,
     dry_run: bool = False,
+    rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     由 Stop / SessionStart Hook 背景呼叫：等待舊對話完全離開 RUNNING 並確認新對話存在後，才安全封存舊對話。
@@ -893,7 +343,8 @@ def archive_after_stop_worker(
 
     # 確認新對話確實存在且未封存，防止交接中途失敗或接棒目標已封存卻把唯一舊視窗藏起來
     try:
-        child_resp = call_conversation_rpc("GetConversation", {"conversationId": child})
+        rpc = call_conversation_rpc if rpc_fn is None else rpc_fn
+        child_resp = rpc("GetConversation", {"conversationId": child})
         child_conv = (
             _as_dict(child_resp.get("conversation")) or child_resp
             if isinstance(child_resp, dict)
@@ -925,7 +376,7 @@ def archive_after_stop_worker(
             ) as arc_lock:
                 if not arc_lock.acquired:
                     return {"ok": False, "reason": arc_lock.reason or "ARCHIVE_LOCK_TIMEOUT"}
-                src_resp = call_conversation_rpc("GetConversation", {"conversationId": src})
+                src_resp = rpc("GetConversation", {"conversationId": src})
                 src_conv = (
                     _as_dict(src_resp.get("conversation")) or src_resp
                     if isinstance(src_resp, dict)
@@ -946,7 +397,11 @@ def archive_after_stop_worker(
                 if rs is None:
                     return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
                 if rs == "RUN_STATE_IDLE":
-                    return archive_conversation(src, dry_run=dry_run)
+                    return (
+                        archive_conversation(src, dry_run=dry_run)
+                        if rpc_fn is None
+                        else archive_conversation(src, dry_run=dry_run, rpc_fn=rpc_fn)
+                    )
         except LoopbackRpcError as exc:
             return {"ok": False, "reason": f"SOURCE_CHECK_FAILED:{exc.code}"}
         except OSError:
@@ -955,184 +410,6 @@ def archive_after_stop_worker(
         if time.monotonic() >= deadline:
             return {"ok": False, "reason": "SOURCE_STILL_RUNNING"}
         time.sleep(0.5)
-
-
-def load_projects_map(config_root: str) -> Dict[str, Tuple[str, str]]:
-    """讀取 ~/.gemini/config/projects/*.json，回傳 project_id -> (project_name, workspace_path)。"""
-    projects_dir = os.path.join(config_root, "projects")
-    mapping: Dict[str, Tuple[str, str]] = {}
-    if not os.path.isdir(projects_dir):
-        return mapping
-    for fp in sorted(glob.glob(os.path.join(projects_dir, "*.json"))):
-        try:
-            with open(fp, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                continue
-            pid = str(data.get("id") or "").strip()
-            if not pid:
-                continue
-            name = str(data.get("name") or pid[:8]).strip()
-            ws_path = ""
-            resources = _as_dict(data.get("projectResources")).get("resources")
-            if isinstance(resources, list):
-                for res in resources:
-                    if not isinstance(res, dict):
-                        continue
-                    uri = res.get("folderUri") or _as_dict(res.get("gitFolder")).get("folderUri") or ""
-                    if isinstance(uri, str) and uri.startswith("file://"):
-                        ws_path = urllib.parse.unquote(urllib.parse.urlsplit(uri).path)
-                        break
-            mapping[pid] = (name, ws_path)
-        except (OSError, ValueError, TypeError, RecursionError):
-            continue
-    return mapping
-
-
-@dataclass
-class AnchorLineageStore:
-    available: bool = False
-    outgoing_by_source: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
-    incoming_by_spawned: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    bindings_by_op: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    pending_ops_by_source: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-
-
-def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
-    """選配讀取 Compaction Guard 資料；若使用者未安裝該插件則自動回傳空結構，不產生耦合錯誤。"""
-    store = AnchorLineageStore()
-    if not os.path.isdir(anchor_root):
-        return store
-    store.available = True
-
-    bindings_dir = os.path.join(anchor_root, ".bindings")
-    if os.path.isdir(bindings_dir):
-        for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    b = json.load(f)
-                if not isinstance(b, dict):
-                    continue
-                op_id = str(b.get("operation_id") or "").strip()
-                if op_id:
-                    store.bindings_by_op[op_id] = b
-            except (OSError, ValueError, RecursionError):
-                continue
-
-    completed_ops: Set[Tuple[str, str]] = set()
-    relays_dir = os.path.join(anchor_root, ".relays")
-    if os.path.isdir(relays_dir):
-        for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    r = json.load(f)
-                if not isinstance(r, dict):
-                    continue
-                src = str(r.get("source_cid") or "").strip()
-                dst = str(r.get("spawned_cid") or "").strip()
-                op_id = str(r.get("operation_id") or "").strip()
-                rel_ts = _finite_epoch(r.get("created_at"))
-                # 排除自指 relay，防止偽造或異常紀錄覆蓋真正的父->子交棒紀錄
-                if src and dst and src == dst:
-                    continue
-                if src:
-                    store.outgoing_by_source.setdefault(src, []).append(r)
-                if dst and rel_ts > 0:
-                    prev = store.incoming_by_spawned.get(dst)
-                    if not prev or rel_ts >= _finite_epoch(prev.get("created_at")):
-                        store.incoming_by_spawned[dst] = r
-                    if src and op_id:
-                        completed_ops.add((src, op_id))
-            except (OSError, ValueError, RecursionError):
-                continue
-
-    ops_dir = os.path.join(anchor_root, ".operations")
-    if os.path.isdir(ops_dir):
-        for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    op = json.load(f)
-                if not isinstance(op, dict):
-                    continue
-                src = str(op.get("source_cid") or "").strip()
-                phase = str(op.get("phase") or "").strip()
-                op_id = str(op.get("operation_id") or "").strip()
-                # 若同筆 operation_id 已寫出完整 relay，視為當機殘留的孤兒交易檔，不應永久卡在 PAUSED_PENDING_RELAY
-                if src and op_id and (src, op_id) in completed_ops:
-                    continue
-                # 僅標記尚未完成綁定且未放棄的中途卡死交易；多檔併存時保留時間戳最新者
-                if src and phase in {"writing", "prepared", "dispatching", "created"}:
-                    prev_op = store.pending_ops_by_source.get(src)
-                    op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
-                    prev_ts = (
-                        _finite_epoch(prev_op.get("updated_at") or prev_op.get("created_at"))
-                        if prev_op
-                        else 0.0
-                    )
-                    if prev_op is None or op_ts >= prev_ts:
-                        store.pending_ops_by_source[src] = op
-            except (OSError, ValueError, RecursionError):
-                continue
-
-    return store
-
-
-@dataclass
-class TranscriptSummary:
-    exists: bool = False
-    step_count: int = 0
-    planner_count: int = 0
-    last_user_epoch: float = 0.0
-    last_user_text: str = ""
-    last_type: str = ""
-    last_status: str = ""
-    last_content: str = ""
-    last_model: str = ""
-
-
-def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
-    """只掃描輕量 transcript.jsonl 取得最後狀態與最新使用者發言時間，避免載入巨型 transcript_full.jsonl。"""
-    tf = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript.jsonl")
-    summary = TranscriptSummary()
-    if not os.path.isfile(tf):
-        return summary
-    summary.exists = True
-    try:
-        with open(tf, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return summary
-
-    summary.step_count = len(lines)
-    for raw in lines:
-        if not raw.strip():
-            continue
-        try:
-            obj = json.loads(raw)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(obj, dict):
-            continue
-        tp = str(obj.get("type") or "")
-        if tp == "PLANNER_RESPONSE":
-            summary.planner_count += 1
-            if obj.get("model"):
-                summary.last_model = str(obj["model"])
-        elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = parse_iso_epoch(str(obj.get("created_at") or ""))
-            if ts >= summary.last_user_epoch:
-                summary.last_user_epoch = ts
-                summary.last_user_text = extract_user_request_body(str(obj.get("content") or ""))
-        summary.last_type = tp
-        summary.last_status = str(obj.get("status") or "")
-        summary.last_content = str(obj.get("content") or "")
-    return summary
-
-
-def extract_user_request_body(raw: str) -> str:
-    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
-    body = m.group(1) if m else raw
-    return re.sub(r"\s+", " ", body).strip()
 
 
 @dataclass
@@ -1154,6 +431,8 @@ class SessionAuditItem:
     last_reply_tail: str = ""
     worktree_conflicts: List[str] = field(default_factory=list)
     enrichment: Dict[str, Any] = field(default_factory=dict)
+    retry_depth: int = 0
+    stalled_loop: bool = False
 
 
 def _collect_tag_lineage_details(
@@ -1354,51 +633,6 @@ def _best_supersession_target(
             best_sup = sup_ts
             best_dst = dst
     return best_eff, best_dst
-
-
-_ANCHOR_TRUNCATED_SENTINEL = (
-    "Awaiting owner approval: handoff anchor exceeded read limit (fail-closed)."
-)
-_SEC5_COUNT_WORDS = r"(?:files|touched|changed|items|tests)"
-_SEC5_HEADING_RE = re.compile(
-    rf"(?m)^ {{0,3}}(#{{1,4}})\s*5\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-    re.IGNORECASE,
-)
-
-
-def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
-    """讀取 Compaction Guard 交接筆記第五節（優先不可變 snapshot_path、超長時 fail-closed，並避開檔數／巢狀子標覆寫閘門）。"""
-    if not isinstance(relay, dict):
-        return ""
-    for key in ("snapshot_path", "anchor_path"):
-        p = str(relay.get(key) or "")
-        if p and os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    raw = f.read(MAX_RPC_BYTES + 1)
-                # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
-                if len(raw) > MAX_RPC_BYTES:
-                    return _ANCHOR_TRUNCATED_SENTINEL
-                txt = _strip_fenced_code(raw)
-                if not txt.strip():
-                    continue
-                headings = list(_SEC5_HEADING_RE.finditer(txt))
-                if headings:
-                    # 取最淺層級（如 ## 5.）的首個匹配，防止巢狀 ### 5. 或 #### 5. files changed 取代前面之安全閘門
-                    min_level = min(len(m.group(1)) for m in headings)
-                    chosen = next(m for m in headings if len(m.group(1)) == min_level)
-                    sec = txt[chosen.start():]
-                    next_sec = re.search(
-                        rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-                        sec[1:],
-                        re.IGNORECASE,
-                    )
-                    return sec[: next_sec.start() + 1] if next_sec else sec
-                return txt
-            except OSError:
-                continue
-    return ""
-
 
 def classify_leaf_session(
     conv: Dict[str, Any],
@@ -1865,7 +1099,14 @@ def archive_superseded_sessions(
     return results
 
 
-def list_recent_conversations(limit: int, ls_address: Optional[str] = None, csrf_token: Optional[str] = None) -> List[Dict[str, Any]]:
+def list_recent_conversations(
+    limit: int,
+    ls_address: Optional[str] = None,
+    csrf_token: Optional[str] = None,
+    *,
+    rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    rpc = call_conversation_rpc if rpc_fn is None else rpc_fn
     collected: List[Dict[str, Any]] = []
     page_token = ""
     while len(collected) < limit:
@@ -1873,7 +1114,7 @@ def list_recent_conversations(limit: int, ls_address: Optional[str] = None, csrf
         body: Dict[str, Any] = {"pageSize": page_size, "includeArchived": False}
         if page_token:
             body["pageToken"] = page_token
-        resp = call_conversation_rpc(
+        resp = rpc(
             "ListConversations",
             body,
             ls_address=ls_address,
@@ -1895,6 +1136,7 @@ def audit_sessions(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
     caller_cid: Optional[str] = None,
     brain_root: Optional[str] = None,
     config_root: Optional[str] = None,
@@ -1903,6 +1145,7 @@ def audit_sessions(
     now_epoch: Optional[float] = None,
     extra_running_out: Optional[List[SessionAuditItem]] = None,
 ) -> Tuple[List[SessionAuditItem], Dict[str, int]]:
+    eff_max_retries = rcb.validate_max_retries(max_retries)
     now = time.time() if now_epoch is None else now_epoch
     caller = (
         caller_cid
@@ -1921,10 +1164,10 @@ def audit_sessions(
     )
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
     active_cids = {
-        str(conv.get("id") or "").strip()
+        rcb._as_valid_cid(conv.get("id"))
         for conv in convs
         if isinstance(conv, dict)
-        and str(conv.get("id") or "").strip()
+        and rcb._as_valid_cid(conv.get("id"))
         and not _as_dict(conv.get("annotations")).get("archived")
     }
     transcript_cache: Dict[str, TranscriptSummary] = {}
@@ -1945,14 +1188,14 @@ def audit_sessions(
     items: List[SessionAuditItem] = []
 
     convs_by_id = {
-        str(c.get("id") or "").strip(): c
+        rcb._as_valid_cid(c.get("id")): c
         for c in convs
-        if isinstance(c, dict) and str(c.get("id") or "").strip()
+        if isinstance(c, dict) and rcb._as_valid_cid(c.get("id"))
     }
     for conv in convs:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = rcb._as_valid_cid(conv.get("id"))
         if not cid or cid == caller:
             continue
         meta = _as_dict(conv.get("metadata"))
@@ -2050,6 +1293,19 @@ def audit_sessions(
     for it in items:
         it.worktree_conflicts = conflicts_map.get(it.cid, [])
 
+    stats["stalled_loops"] = rcb.annotate_retry_depths(
+        items,
+        conversations=convs,
+        brain_root=brain_dir,
+        anchor_root=anc_dir,
+        anchor_store=anchor_store,
+        transcript_cache=transcript_cache,
+        classify_fn=classify_leaf_session,
+        inspect_fn=inspect_transcript,
+        max_retries=eff_max_retries,
+        max_epoch=max_epoch,
+    )
+
     return items, stats
 
 
@@ -2097,6 +1353,7 @@ def resume_single_session(
     archive_source: bool = True,
     cross_vendor_review: bool = False,
     cg_scripts_dir: Optional[str] = None,
+    rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """優先透過 Compaction Guard execute_relay 保留完整 lineage，無安裝或跨目錄不符時自動降級為原生 CreateConversation。"""
     anchor_md = synthesize_five_section_anchor(item)
@@ -2133,7 +1390,12 @@ def resume_single_session(
                 source_archived = False
                 if archive_source and not dry_run and item.run_state == "RUN_STATE_IDLE":
                     try:
-                        source_archived = bool(archive_conversation(item.cid).get("ok"))
+                        arch_res = (
+                            archive_conversation(item.cid)
+                            if rpc_fn is None
+                            else archive_conversation(item.cid, rpc_fn=rpc_fn)
+                        )
+                        source_archived = bool(arch_res.get("ok"))
                     except Exception:
                         source_archived = False
                 return {
@@ -2184,13 +1446,19 @@ def resume_single_session(
             "spawned_title": new_title,
         }
 
-    resp = call_conversation_rpc("CreateConversation", rpc_body)
+    rpc = call_conversation_rpc if rpc_fn is None else rpc_fn
+    resp = rpc("CreateConversation", rpc_body)
     created = resp.get("conversation") or {}
     spawned_id = str(created.get("id") or "")
     source_archived = False
     if spawned_id and archive_source and item.run_state == "RUN_STATE_IDLE":
         try:
-            source_archived = bool(archive_conversation(item.cid).get("ok"))
+            arch_res = (
+                archive_conversation(item.cid)
+                if rpc_fn is None
+                else archive_conversation(item.cid, rpc_fn=rpc_fn)
+            )
+            source_archived = bool(arch_res.get("ok"))
         except Exception:
             source_archived = False
     return {
@@ -2217,6 +1485,8 @@ def format_markdown_report(
     for it in items:
         counts[it.category] = counts.get(it.category, 0) + 1
 
+    stalled_cnt = sum(1 for it in items if getattr(it, "stalled_loop", False) is True)
+    stalled_summary = f" | **Stalled Loop (`STALLED_LOOP`)**: {stalled_cnt}" if stalled_cnt > 0 else ""
     lines = [
         f"### Session Radar ({elapsed_ms:.0f} ms | listed={stats['listed']}, superseded={stats['superseded_skipped']}, leaves={len(items)})",
         (
@@ -2225,6 +1495,7 @@ def format_markdown_report(
             f"**Waiting/Gate**: {counts.get('WAITING_USER', 0) + counts.get('BLOCKED_GATE', 0)} | "
             f"**Running**: {counts.get('RUNNING', 0)} | "
             f"**Done**: {counts.get('DONE', 0)}"
+            f"{stalled_summary}"
         ),
         "",
     ]
@@ -2248,6 +1519,9 @@ def format_markdown_report(
         if peers:
             peer_tag = ",".join(p[:8] for p in peers[:2])
             safe_reason = f"{safe_reason} ⚠️同目錄衝突:{peer_tag}"
+        retry_badge = rcb.format_scan_retry_badge(it)
+        if retry_badge:
+            safe_reason = f"{safe_reason}{retry_badge}"
         lines.append(
             f"| `{it.cid[:8]}` | `{it.category}` | `{it.project_name[:18]}` | "
             f"{it.step_count} | [{safe_title}](conversation://{it.cid}) | {safe_reason} |"
@@ -2301,6 +1575,7 @@ def _format_scope_args(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
     age_val = float(max_age_hours)
     if not math.isfinite(age_val):
@@ -2318,6 +1593,14 @@ def _format_scope_args(
             f"--max-age-hours={shlex.quote(age_str)}"
             if age_val < 0
             else f"--max-age-hours {shlex.quote(age_str)}"
+        )
+    retries_val = int(max_retries)
+    if retries_val != rcb.DEFAULT_MAX_RETRIES:
+        retries_str = str(retries_val)
+        parts.append(
+            f"--max-retries={shlex.quote(retries_str)}"
+            if retries_val < 0
+            else f"--max-retries {shlex.quote(retries_str)}"
         )
     return (" " + " ".join(parts)) if parts else ""
 
@@ -2342,13 +1625,19 @@ def _classify_mobile_buckets(
     )
     blocked_order = {
         "BLOCKED_GATE": 0,
-        "PAUSED_INTERRUPTED": 1,
-        "PAUSED_PENDING_RELAY": 2,
-        "PAUSED_UNSTARTED": 3,
+        "PAUSED_INTERRUPTED": 2,
+        "PAUSED_PENDING_RELAY": 3,
+        "PAUSED_UNSTARTED": 4,
     }
+    # 卡住欄位優先顯示安全閘門與已觸發 STALLED_LOOP 的死迴圈對話，避免被一般待續跑對話淹沒
     blocked = sorted(
         (it for it in items if it.category in blocked_order),
-        key=lambda it: (blocked_order[it.category], -it.update_epoch),
+        key=lambda it: (
+            0
+            if it.category == "BLOCKED_GATE"
+            else (1 if getattr(it, "stalled_loop", False) is True else blocked_order[it.category]),
+            -it.update_epoch,
+        ),
     )
     return running, review, blocked
 
@@ -2366,12 +1655,19 @@ def _build_mobile_resume_commands(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> List[str]:
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     if not _is_single_line_script_cmd(script_cmd):
         return ["⚡ 指令路徑含控制字元，已略過自動指令"]
 
-    auto_resumable = [it for it in blocked if it.category in AUTO_RESUMABLE_STATES]
+    # 將已觸發 STALLED_LOOP 的目標從一般一鍵批次續跑拆出，避免只剩死迴圈時給出實際續跑 0 筆的無效指令
+    auto_resumable = [
+        it for it in blocked if it.category in AUTO_RESUMABLE_STATES and not rcb.is_stalled_loop(it, max_retries=max_retries)
+    ]
+    stalled = [
+        it for it in blocked if it.category in AUTO_RESUMABLE_STATES and rcb.is_stalled_loop(it, max_retries=max_retries)
+    ]
     gated = [it for it in blocked if it.category == "BLOCKED_GATE"]
     waiting = [it for it in review if it.category == "WAITING_USER"]
 
@@ -2386,11 +1682,21 @@ def _build_mobile_resume_commands(
         cmds = [f"⚡ 續跑卡住：{_md_inline_code(f'{script_cmd} --resume{scope_suffix}')}"]
         if gated:
             cmds.append(_session_cmd("閘門續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"'))
+        elif stalled:
+            cmds.append(_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"'))
         elif waiting:
             cmds.append(_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"'))
         return cmds
     if gated:
-        return [_session_cmd("授權續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"')]
+        cmds = [_session_cmd("授權續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"')]
+        if stalled:
+            cmds.append(_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"'))
+        return cmds
+    if stalled:
+        cmds = [_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"')]
+        if waiting:
+            cmds.append(_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"'))
+        return cmds
     if waiting:
         return [_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"')]
     return [_build_mobile_refresh_line(script_cmd, scope_suffix, note="（目前無需續跑）")]
@@ -2405,6 +1711,7 @@ def format_mobile_brief(
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
     """輸出 <=15 行的手機極簡戰報，依預算保留進行中／待驗收／卡住三欄與底部一鍵續跑指令。"""
     resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
@@ -2415,6 +1722,7 @@ def format_mobile_brief(
         resolved_cmd,
         limit=limit,
         max_age_hours=max_age_hours,
+        max_retries=max_retries,
     )
 
     # 先扣掉表頭、三個區段標題與底部續跑指令的固定行數，確保一鍵指令絕不會被截斷
@@ -2479,7 +1787,10 @@ def format_mobile_brief(
         else:
             lines.append(f"{icon} {label} ({len(bucket)})")
         for it in bucket[:shown]:
-            tag = _MOBILE_STATUS_TAGS.get(it.category, _sanitize_mobile_text(it.category, 12))
+            if rcb.is_stalled_loop(it, max_retries=max_retries):
+                tag = f"死迴圈↻{rcb.get_retry_depth(it)}"
+            else:
+                tag = _MOBILE_STATUS_TAGS.get(it.category, _sanitize_mobile_text(it.category, 12))
             proj = _sanitize_mobile_text(it.project_name, 12)
             title = _sanitize_mobile_text(it.title, 24)
             cid_md = _format_mobile_cid_display(it.cid)
@@ -2494,21 +1805,32 @@ def format_mobile_resume_results(
     results: List[Dict[str, Any]],
     elapsed_ms: float,
     *,
+    skipped: Optional[Sequence[Dict[str, Any]]] = None,
     dry_run: bool = False,
     max_lines: int = MOBILE_BRIEF_MAX_LINES,
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
-    """輸出 <=15 行的手機極簡續跑結果，失敗項目排最前確保錯誤訊息絕不被截斷。"""
+    """輸出 <=15 行的手機極簡續跑結果，依 FAIL > SKIP > OK 優先排序，確保錯誤與斷路器攔截原因不被截斷。"""
     resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     ok_cnt = sum(1 for r in results if r.get("ok"))
     fail_cnt = len(results) - ok_cnt
+    skip_list = list(skipped or ())
+    skip_cnt = len(skip_list)
     mode_tag = "DRY-RUN " if dry_run else ""
+    skip_summary = f"｜略過 {skip_cnt}" if skip_cnt > 0 else ""
 
-    ordered = sorted(results, key=lambda r: 0 if not r.get("ok") else 1)
-    header = f"📡 {mode_tag}續跑結果 ({elapsed_ms:.0f}ms)｜成功 {ok_cnt}｜失敗 {fail_cnt}"
+    entries: List[Tuple[int, str, Dict[str, Any]]] = []
+    for r in results:
+        entries.append((0 if not r.get("ok") else 2, "result", r))
+    for sk in skip_list:
+        entries.append((1, "skip", sk))
+    ordered = sorted(entries, key=lambda pair: pair[0])
+
+    header = f"📡 {mode_tag}續跑結果 ({elapsed_ms:.0f}ms)｜成功 {ok_cnt}｜失敗 {fail_cnt}{skip_summary}"
     refresh_line = _build_mobile_refresh_line(resolved_cmd, scope_suffix)
     if max_lines <= 1:
         return _enforce_mobile_line_cap([header], max_lines)
@@ -2523,20 +1845,27 @@ def format_mobile_resume_results(
         visible = ordered
 
     lines = [header]
-    for r in visible:
-        cid_md = _format_mobile_cid_display(str(r.get("source_cid") or ""))
-        proj = _sanitize_mobile_text(str(r.get("project") or ""), 12)
-        if r.get("ok"):
-            scid = str(r.get("spawned_cid") or "")
-            stitle = _sanitize_mobile_text(str(r.get("spawned_title") or r.get("title") or ""), 20)
+    for _, kind, rec in visible:
+        if kind == "skip":
+            cid_md = _format_mobile_cid_display(str(rec.get("cid") or ""))
+            proj = _sanitize_mobile_text(str(rec.get("project") or ""), 12)
+            sk_code = _sanitize_mobile_text(str(rec.get("skipped_reason") or "SKIPPED"), 24)
+            sk_reason = _sanitize_mobile_text(str(rec.get("reason") or rec.get("title") or ""), 24)
+            lines.append(f"- {cid_md} [SKIP:{sk_code}] {proj}｜{sk_reason}")
+            continue
+        cid_md = _format_mobile_cid_display(str(rec.get("source_cid") or ""))
+        proj = _sanitize_mobile_text(str(rec.get("project") or ""), 12)
+        if rec.get("ok"):
+            scid = str(rec.get("spawned_cid") or "")
+            stitle = _sanitize_mobile_text(str(rec.get("spawned_title") or rec.get("title") or ""), 20)
             if scid and scid != "(dry-run)":
                 link = f"[{stitle}](conversation://{_sanitize_conversation_uri(scid)})"
             else:
                 link = stitle
-            via = _sanitize_mobile_text(str(r.get("via") or ""), 16)
+            via = _sanitize_mobile_text(str(rec.get("via") or ""), 16)
             lines.append(f"- {cid_md} [OK] {proj}｜{link} ({via})")
         else:
-            err = _sanitize_mobile_text(str(r.get("error") or "unknown error"), 28)
+            err = _sanitize_mobile_text(str(rec.get("error") or "unknown error"), 28)
             lines.append(f"- {cid_md} [FAIL] {proj}｜{err}")
     if truncated > 0:
         lines.append(f"… 另有 {truncated} 筆已省略")
@@ -2567,11 +1896,11 @@ def select_targets(
                 if it.cid not in seen:
                     seen.add(it.cid)
                     selected.append(it)
-        return selected
+        return rs.order_resume_targets(selected)
     allowed = set(AUTO_RESUMABLE_STATES)
     if include_waiting:
         allowed.add("WAITING_USER")
-    return [it for it in items if it.category in allowed]
+    return rs.order_resume_targets([it for it in items if it.category in allowed])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2592,17 +1921,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--model", default="", help="Override model for spawned sessions.")
     parser.add_argument("--limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Only inspect sessions updated within N hours (default: 72).")
+    parser.add_argument("--max-resume", default=str(rs.DEFAULT_MAX_RESUME), metavar="INT", help="Max paused sessions to resume in one batch (default: 0 = unlimited).")
+    parser.add_argument("--max-workers", default=str(rs.DEFAULT_MAX_WORKERS), metavar="INT", help="Parallel resume worker threads, clamped to 1..16 (default: 6).")
+    parser.add_argument("--stagger-ms", default=str(rs.DEFAULT_STAGGER_MS), metavar="FLOAT", help="Monotonic launch delay in ms between worker submissions (default: 0.0; 0 in --dry-run).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
+    parser.add_argument("--max-retries", default=str(rcb.DEFAULT_MAX_RETRIES), help="Max consecutive unprogressed auto-resumes before STALLED_LOOP trips (default: 3; 0 disables).")
+    parser.add_argument("--allow-stalled-loop", action="store_true", help="Override STALLED_LOOP retry budget when paired with explicit --cid.")
     parser.add_argument("--allow-worktree-collision", action="store_true", help="Override worktree collision guard during --resume.")
     parser.add_argument("--dispatch-cooldown-sec", type=float, default=30.0, help="Per-source dispatch lock cooldown seconds (default: 30).")
     parser.add_argument("--enrich", action="store_true", help="Opt-in read-only probe for git freshness, Compaction Guard .state-v4, and drift.")
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
+    parser.add_argument("--since-last", action="store_true", help="Compare live scan against previous 0o600 state snapshot and highlight transitions.")
+    parser.add_argument("--watch", default=None, metavar="SECONDS", help="Read-only periodic scan interval in seconds (> 0) emitting transition deltas.")
+    parser.add_argument("--max-iterations", default=None, metavar="INT", help="Max polling iterations for --watch (default: 0 = until SIGINT).")
     parser.add_argument("--stats", action="store_true", help="Summarize privacy-safe local operational telemetry.")
     parser.add_argument("--stats-days", default="7.0", metavar="DAYS", help="Time window in days for --stats (default: 7.0).")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    args = parser.parse_args(rt.normalize_cli_argv(argv))
+    # 依序串聯 --stats-days、--max-retries 與 --watch/--max-iterations 負號參數正規化，確保 -inf/-1 不被 argparse 誤攔為短旗標
+    norm_argv = rt.normalize_cli_argv(argv)
+    norm_argv = rw.normalize_watch_argv(rcb.normalize_max_retries_argv(norm_argv, norm_argv))
+    args = parser.parse_args(norm_argv)
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2614,7 +1954,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         stats_days = rt.parse_stats_days(args.stats_days)
-    except ValueError as exc:
+        schedule_cfg = rs.parse_schedule_config(
+            max_resume=args.max_resume,
+            max_workers=args.max_workers,
+            stagger_ms=args.stagger_ms,
+        )
+        max_retries_val = rcb.validate_max_retries(args.max_retries)
+    except (ValueError, rs.ScheduleConfigError, rcb.InvalidMaxRetriesError) as exc:
         err_detail = str(exc)
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
@@ -2623,14 +1969,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     if args.stats:
-        if args.resume or args.archive_superseded or args.archive_after_stop:
-            err_detail = "--stats cannot be combined with --resume, --archive-superseded, or --archive-after-stop."
+        if (
+            args.resume
+            or args.archive_superseded
+            or args.archive_after_stop
+            or args.watch is not None
+            or args.since_last
+        ):
+            err_detail = (
+                "--stats cannot be combined with --resume, --archive-superseded, "
+                "--archive-after-stop, --watch, or --since-last."
+            )
             if args.json:
                 print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
             else:
                 print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
             return 2
         return rt.handle_stats_cli(stats_days, as_json=args.json)
+
+    watch_cfg, watch_err = rw.validate_cli_options(
+        since_last=args.since_last,
+        raw_watch=args.watch,
+        raw_max_iterations=args.max_iterations,
+        resume=args.resume,
+        archive_superseded=args.archive_superseded,
+        archive_after_stop=bool(args.archive_after_stop),
+    )
+    if watch_err:
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": watch_err}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {watch_err}", file=sys.stderr)
+        return 2
 
     t0 = time.perf_counter()
     if args.archive_after_stop:
@@ -2663,11 +2033,48 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"- `{r['cid'][:8]}` [{status}] {r['title'][:52]} ({r['reason']})")
         return 0
 
+    if watch_cfg.watch_seconds is not None:
+        def _watch_scan_once() -> Tuple[List[SessionAuditItem], Dict[str, int], float]:
+            tick_t0 = time.perf_counter()
+            # 每輪獨立收集執行中子代理並傳入 audit_sessions，讓 --watch --export-svg 即時保留同 worktree 子代理佔用衝突警示且跨輪不殘留
+            tick_running_subagents: List[SessionAuditItem] = []
+            tick_items, tick_stats = audit_sessions(
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
+                extra_running_out=tick_running_subagents,
+            )
+            tick_ms = (time.perf_counter() - tick_t0) * 1000.0
+            if args.enrich or args.with_reviewlatch:
+                re_enrich.enrich_sessions(
+                    tick_items,
+                    anchor_root=os.path.expanduser("~/.antigravity-anchors"),
+                    with_reviewlatch=args.with_reviewlatch,
+                )
+            if args.export_svg:
+                svg_dir = os.path.dirname(os.path.abspath(args.export_svg))
+                if svg_dir:
+                    os.makedirs(svg_dir, exist_ok=True)
+                with open(args.export_svg, "w", encoding="utf-8") as svg_f:
+                    svg_f.write(re_enrich.render_fleet_svg(tick_items, tick_stats, tick_ms))
+            return tick_items, tick_stats, tick_ms
+
+        return rw.run_watch_loop(
+            watch_seconds=watch_cfg.watch_seconds,
+            max_iterations=watch_cfg.max_iterations,
+            since_last=watch_cfg.since_last,
+            dry_run=args.dry_run,
+            json_output=args.json,
+            mobile=args.mobile,
+            scan_fn=_watch_scan_once,
+        )
+
     running_subagents: List[SessionAuditItem] = []
     try:
         items, stats = audit_sessions(
             limit=args.limit,
             max_age_hours=args.max_age_hours,
+            max_retries=max_retries_val,
             extra_running_out=running_subagents,
         )
     except LoopbackRpcError as exc:
@@ -2677,6 +2084,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
         return 3
+
+    for it in items:
+        if isinstance(it, SessionAuditItem):
+            it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if args.enrich or args.with_reviewlatch:
@@ -2699,6 +2110,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if not args.resume:
+        since_last_report: Optional[Dict[str, Any]] = None
+        if args.since_last:
+            try:
+                since_last_report = rw.evaluate_since_last(items, dry_run=args.dry_run)
+            except rw.SnapshotStateError as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "error_code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
+                return 1
         rt.record_from_scan(items, elapsed_ms, dry_run=args.dry_run)
         if args.json:
             sessions_payload = []
@@ -2715,6 +2136,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "reason": it.reason,
                     "step_count": it.step_count,
                     "model": it.model,
+                    "retry_depth": rcb.get_retry_depth(it),
+                    "stalled_loop": rcb.is_stalled_loop(it, max_retries=max_retries_val),
+                    "circuit_breaker": "STALLED_LOOP" if rcb.is_stalled_loop(it, max_retries=max_retries_val) else "CLOSED",
                     "worktree_conflicts": it.worktree_conflicts or conflicts_fallback.get(it.cid, []),
                 }
                 if it.enrichment:
@@ -2726,28 +2150,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "stats": stats,
                 "sessions": sessions_payload,
             }
+            if since_last_report is not None:
+                out_obj["since_last"] = since_last_report
             if args.export_svg:
                 out_obj["svg_path"] = args.export_svg
             if args.mobile:
-                out_obj["mobile_brief"] = format_mobile_brief(
+                mobile_text = format_mobile_brief(
                     items,
                     stats,
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
+                if since_last_report is not None:
+                    mobile_text = rw.inject_mobile_since_last(mobile_text, since_last_report, max_lines=MOBILE_BRIEF_MAX_LINES)
+                out_obj["mobile_brief"] = mobile_text
             print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         elif args.mobile:
-            print(
-                format_mobile_brief(
-                    items,
-                    stats,
-                    elapsed_ms,
-                    limit=args.limit,
-                    max_age_hours=args.max_age_hours,
-                )
+            mobile_text = format_mobile_brief(
+                items,
+                stats,
+                elapsed_ms,
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
             )
+            if since_last_report is not None:
+                mobile_text = rw.inject_mobile_since_last(mobile_text, since_last_report, max_lines=MOBILE_BRIEF_MAX_LINES)
+            print(mobile_text)
         else:
+            if since_last_report is not None:
+                print(rw.format_since_last_markdown(since_last_report, dry_run=args.dry_run))
+                print()
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
             if args.export_svg:
                 print(f"\nSVG exported: `{args.export_svg}`")
@@ -2769,13 +2204,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [AMBIGUOUS_CID]: {exc}", file=sys.stderr)
         return 2
 
+    distinct_cids = {str(c).strip().lower() for c in args.cid if str(c).strip()}
+    has_explicit_cid = bool(distinct_cids)
+    # --allow-stalled-loop 僅授權單一明確 --cid 單點覆寫；傳入多組 --cid 時不得連坐解鎖多筆死迴圈（含鎖內單筆重驗）
+    single_explicit_cid = len(distinct_cids) == 1 and len(raw_targets) == 1
+    # 先過濾超過重試預算之死迴圈目標，避免已遭斷路器攔截的對話假性觸發同 worktree 共享衝突而阻塞其他健康目標
+    budget_targets, skipped_stalled = rcb.filter_stalled_loops(
+        raw_targets,
+        max_retries=max_retries_val,
+        explicit_cid_mode=single_explicit_cid,
+        allow_stalled_loop=args.allow_stalled_loop,
+    )
     targets, skipped_collisions = rg.detect_worktree_collisions(
         items + running_subagents,
-        raw_targets,
-        explicit_cid_mode=bool(args.cid),
+        budget_targets,
+        explicit_cid_mode=has_explicit_cid,
         allow_collision=args.allow_worktree_collision,
     )
-    if not targets and not skipped_collisions:
+    # 依序在斷路器（STALLED_LOOP）與 worktree 衝突防護之後套用優先序與 --max-resume，避免被攔截目標消耗單批配額
+    targets, skipped_cap = rs.apply_max_resume_cap(targets, schedule_cfg.max_resume)
+    pre_skipped = list(skipped_stalled) + list(skipped_collisions) + list(skipped_cap)
+    if not targets and not pre_skipped:
         rt.record_from_resume(items, [], [], elapsed_ms, dry_run=args.dry_run)
         msg: Dict[str, Any] = {
             "ok": True,
@@ -2792,6 +2241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             print(json.dumps(msg, ensure_ascii=False, indent=2))
         elif args.mobile:
@@ -2802,6 +2252,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             )
         else:
@@ -2857,6 +2308,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         live_items, _ = audit_sessions(
                             limit=args.limit,
                             max_age_hours=args.max_age_hours,
+                            max_retries=max_retries_val,
                             extra_running_out=live_running_subagents,
                         )
                     except LoopbackRpcError as exc:
@@ -2913,10 +2365,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "STATE_CHANGED",
                             "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件",
                         }
+                    reval_budget_ok, reval_stalled = rcb.filter_stalled_loops(
+                        [live_item],
+                        max_retries=max_retries_val,
+                        explicit_cid_mode=single_explicit_cid,
+                        allow_stalled_loop=args.allow_stalled_loop,
+                    )
+                    if not reval_budget_ok:
+                        sk = reval_stalled[0]
+                        sk["_skipped"] = True
+                        return sk
                     reval_allowed, reval_skipped = rg.detect_worktree_collisions(
                         live_items + live_running_subagents,
                         [live_item],
-                        explicit_cid_mode=bool(args.cid),
+                        explicit_cid_mode=has_explicit_cid,
                         allow_collision=args.allow_worktree_collision,
                     )
                     if not reval_allowed:
@@ -2949,33 +2411,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         res["receipt_error"] = "; ".join(receipt_errors)
                 return res
 
-    results: List[Dict[str, Any]] = []
-    lock_skipped: List[Dict[str, Any]] = []
-    if targets:
-        # 平行派發續跑請求，避免多對話串行等待 RPC
-        with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
-            fut_map = {pool.submit(_dispatch_with_lock, it): it for it in targets}
-            for fut in as_completed(fut_map):
-                it = fut_map[fut]
-                try:
-                    outcome = fut.result()
-                    if outcome.get("_skipped"):
-                        outcome.pop("_skipped", None)
-                        lock_skipped.append(outcome)
-                    else:
-                        results.append(outcome)
-                except Exception as exc:
-                    results.append(
-                        {
-                            "ok": False,
-                            "source_cid": it.cid,
-                            "title": it.title,
-                            "project": it.project_name,
-                            "error": str(exc),
-                        }
-                    )
+    results, lock_skipped = rs.execute_scheduled_dispatches(
+        targets,
+        _dispatch_with_lock,
+        max_workers=schedule_cfg.max_workers,
+        stagger_ms=schedule_cfg.stagger_ms,
+        dry_run=args.dry_run,
+    )
 
-    all_skipped = list(skipped_collisions) + lock_skipped
+    all_skipped = pre_skipped + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
     rt.record_from_resume(items, results, all_skipped, total_ms, dry_run=args.dry_run)
     all_ok = all(r.get("ok") for r in results)
@@ -2992,9 +2436,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_resume["mobile_brief"] = format_mobile_resume_results(
                 results,
                 total_ms,
+                skipped=all_skipped,
                 dry_run=args.dry_run,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
             )
         print(json.dumps(out_resume, ensure_ascii=False, indent=2))
     elif args.mobile:
@@ -3002,9 +2448,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             format_mobile_resume_results(
                 results,
                 total_ms,
+                skipped=all_skipped,
                 dry_run=args.dry_run,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
             )
         )
     else:

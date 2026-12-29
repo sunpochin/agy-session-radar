@@ -370,6 +370,8 @@ def record_event(
             return False
 
         target_path = resolve_telemetry_path(telemetry_file)
+        # 建立父目錄或 .lock 伴隨檔前先預檢目標非符號連結／非目錄／非他人檔案，避免非法目標留下空鎖檔殘留
+        _verify_safe_regular_file_or_absent(target_path)
         parent_dir = os.path.dirname(os.path.abspath(target_path))
         if parent_dir:
             parent_existed = os.path.exists(parent_dir)
@@ -395,13 +397,16 @@ def record_event(
 
             st = _verify_safe_regular_file_or_absent(target_path)
             if st is None or st.st_size == 0:
+                # 不於 os.open 直接帶 O_TRUNC，先以 fstat 驗明本人一般檔案後再 ftruncate，消除 lstat->open 截斷競爭
                 fd = os.open(
                     target_path,
-                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | safe_open_flags,
+                    os.O_CREAT | os.O_RDWR | safe_open_flags,
                     0o600,
                 )
                 try:
                     _enforce_0600_fd(fd, target_path)
+                    os.ftruncate(fd, 0)
+                    os.lseek(fd, 0, os.SEEK_SET)
                     _write_all_bytes(fd, new_line)
                 finally:
                     os.close(fd)
@@ -607,8 +612,14 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--max-resume",
+        "--max-workers",
+        "--stagger-ms",
+        "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
+        "--watch",
+        "--max-iterations",
     }
 )
 

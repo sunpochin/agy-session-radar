@@ -591,6 +591,8 @@ class LocalOpsTelemetryTests(unittest.TestCase):
                     ["--stats", "--resume", "--json"],
                     ["--stats", "--archive-superseded", "--json"],
                     ["--stats", "--archive-after-stop", "cid-1", "--json"],
+                    ["--stats", "--watch", "5", "--json"],
+                    ["--stats", "--since-last", "--json"],
                 ):
                     buf_conf = io.StringIO()
                     with contextlib.redirect_stdout(buf_conf):
