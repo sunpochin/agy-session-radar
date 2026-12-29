@@ -16,8 +16,8 @@ elif [ "$MODE" = "--standalone" ]; then
   DEST="${HOME}/.gemini/config/skills/resume-paused"
   mkdir -p "$DEST/scripts"
   cp "$REPO_ROOT/skills/resume-paused/SKILL.md" "$DEST/SKILL.md"
-  # 獨立安裝模式僅複製單一目錄，須一併打包 hook_adapter 與 radar_* 執行期相依模組，避免 Hook 或 CLI 脫離原始 repo 後發生匯入失敗。
-  cp "$REPO_ROOT/scripts/resume_paused.py" "$REPO_ROOT/scripts/auto_archive_hook.py" "$REPO_ROOT/scripts/hook_adapter.py" "$REPO_ROOT/scripts/radar_guardrails.py" "$REPO_ROOT/scripts/radar_enrich.py" "$REPO_ROOT/scripts/radar_circuit_breaker.py" "$DEST/scripts/"
+  # 以引號包裹含空白風險的目錄前綴，一併複製 hook_adapter.py（供 auto_archive_hook.py 匯入）與所有 radar_*.py 核心子模組（含斷路器與拆分子系統）至 standalone 目錄
+  cp "$REPO_ROOT/scripts/resume_paused.py" "$REPO_ROOT/scripts/auto_archive_hook.py" "$REPO_ROOT/scripts/hook_adapter.py" "$REPO_ROOT/scripts/"radar_*.py "$DEST/scripts/"
   chmod +x "$DEST/scripts/"*.py
   echo "Installed standalone resume-paused skill to: $DEST"
   echo "Register Stop & SessionStart hooks in ~/.gemini/config/hooks.json pointing to $DEST/scripts/auto_archive_hook.py"
