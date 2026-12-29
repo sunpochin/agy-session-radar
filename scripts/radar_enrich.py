@@ -31,6 +31,7 @@ _XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff
 def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
     """執行唯讀外部命令並嚴格套用逾時與輸出截斷，失敗或遇到非 UTF-8 輸出時回傳非零碼不中斷掃描。"""
     try:
+        env = rg.sanitized_git_env() if cmd and cmd[0] == "git" else None
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -38,6 +39,7 @@ def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             timeout=timeout,
             check=False,
         )

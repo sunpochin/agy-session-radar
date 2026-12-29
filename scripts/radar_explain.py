@@ -385,7 +385,7 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None, False
     try:
         st = os.fstat(fd)
@@ -430,7 +430,7 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None, False
     try:
         st = os.fstat(fd)
@@ -527,7 +527,7 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path_str, flags)
-        except OSError:
+        except (OSError, ValueError):
             return False
         try:
             return stat.S_ISREG(os.fstat(fd).st_mode)
@@ -814,7 +814,8 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
     truncated_sentinel = str(getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)"))
     sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
-    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files?|lines?|items?|steps?|tests?)"))
+    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files|touched|changed|items|tests)"))
+    extract_sec5_fn = getattr(rp_mod, "extract_anchor_section5", None)
     for key in ("snapshot_path", "anchor_path"):
         path = str(incoming_relay.get(key) or "")
         if not path:
@@ -837,23 +838,26 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
             meta["_raw_section5"] = truncated_sentinel
             meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
             break
-        txt = rp_mod._strip_fenced_code(raw_text)
-        if not txt.strip():
+        # 共用 radar_transcript.extract_anchor_section5 以保留前段未閉合圍欄上下文，防止分類與診斷軌跡分裂
+        if extract_sec5_fn is not None:
+            sec5 = extract_sec5_fn(
+                raw_text,
+                strip_fenced_fn=rp_mod._strip_fenced_code,
+                heading_re=sec5_heading_re,
+                count_words=sec5_count_words,
+            )
+        else:
+            from radar_transcript import extract_anchor_section5 as _fallback_extract_sec5
+
+            sec5 = _fallback_extract_sec5(
+                raw_text,
+                strip_fenced_fn=rp_mod._strip_fenced_code,
+                heading_re=sec5_heading_re,
+                count_words=sec5_count_words,
+            )
+        if not sec5:
             meta["source_key"] = "none"
             continue
-        sec5 = txt
-        if sec5_heading_re is not None:
-            headings = list(sec5_heading_re.finditer(txt))
-            if headings:
-                min_level = min(len(m.group(1)) for m in headings)
-                chosen = next(m for m in headings if len(m.group(1)) == min_level)
-                sec = txt[chosen.start() :]
-                next_sec = re.search(
-                    rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{sec5_count_words}\b)|$)",
-                    sec[1:],
-                    re.IGNORECASE,
-                )
-                sec5 = sec[: next_sec.start() + 1] if next_sec else sec
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
@@ -1810,9 +1814,8 @@ def _build_leaf_rule_trace(
             steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
         return steps, sec5_meta, matched_rule_summary
 
-    # Tier-2 顯式 EOF 狀態契約優先於 Tier-3 自然語言正則；若無契約則維持原有 Step 5/6 索引不變
-    last_text = ts_info.last_content.strip()
-    eof_sig = rp_mod.parse_eof_state_contract(last_text)
+    # Tier-2 顯式 EOF 狀態契約優先於 Tier-3 自然語言正則；必須傳入未 .strip() 原始文本以保留首行 4 空格縮排判斷
+    eof_sig = rp_mod.parse_eof_state_contract(ts_info.last_content)
     if eof_sig is not None:
         safe_excerpt = sanitize_diagnostic_text(
             eof_sig.gate or eof_sig.reason or eof_sig.state,
@@ -1848,6 +1851,7 @@ def _build_leaf_rule_trace(
         return steps, sec5_meta, matched_rule_summary
 
     # Step 5: BLOCKED_GATE (完全鏡射 classify_leaf_session 的圍欄剝除、歷史引用過濾與 ### Done 行內碼豁免)
+    last_text = ts_info.last_content.strip()
     non_fenced = rp_mod._strip_fenced_code(last_text)
     gate_full_lines = [ln for ln in non_fenced.splitlines() if ln.strip()]
     norm_full_lines = [rp_mod._strip_invisible_unicode(ln) for ln in gate_full_lines]

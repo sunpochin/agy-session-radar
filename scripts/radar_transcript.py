@@ -34,6 +34,7 @@ __all__ = [
     "_ANCHOR_TRUNCATED_SENTINEL",
     "_SEC5_COUNT_WORDS",
     "_SEC5_HEADING_RE",
+    "extract_anchor_section5",
     "read_anchor_section5",
 ]
 
@@ -350,35 +351,117 @@ _SEC5_HEADING_RE = re.compile(
 )
 
 
+def extract_anchor_section5(
+    raw_text: str,
+    *,
+    strip_fenced_fn: Any = None,
+    heading_re: Any = _SEC5_HEADING_RE,
+    count_words: str = _SEC5_COUNT_WORDS,
+) -> str:
+    """
+    從原始交接筆記擷取最淺層第五節區塊，並保留切點前尚未閉合的頂層 CommonMark 圍欄上下文。
+    原因：直接於標題處切片會丟棄前段未閉合的 ``` / ~~~，導致圍欄內的範例 <!-- radar-state:... --> 被誤判為有效契約。
+    """
+    if not raw_text:
+        return ""
+    raw_norm = (
+        raw_text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    stripper = _strip_fenced_code if strip_fenced_fn is None else strip_fenced_fn
+    txt = stripper(raw_norm)
+    if not txt.strip():
+        return ""
+    if heading_re is None:
+        return txt
+    headings = list(heading_re.finditer(txt))
+    if not headings:
+        return txt
+    # 取最淺層級（如 ## 5.）的首個匹配，防止巢狀 ### 5. 或 #### 5. files changed 取代前面之安全閘門
+    min_level = min(len(m.group(1)) for m in headings)
+    chosen = next(m for m in headings if len(m.group(1)) == min_level)
+    sec = txt[chosen.start() :]
+    next_sec = re.search(
+        rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{count_words}\b)|$)",
+        sec[1:],
+        re.IGNORECASE,
+    )
+    sec5 = sec[: next_sec.start() + 1] if next_sec else sec
+
+    # 在原始未剝除行上重播至切點行號以確認頂層圍欄是否仍開啟（已閉合圍欄若因 info string 含閘門詞保留首行，於此仍能正確判定已閉合）
+    chosen_line_idx = txt[: chosen.start()].count("\n")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw_ln in raw_norm.split("\n")[:chosen_line_idx]:
+        if not in_fence:
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw_ln)
+            if m_open:
+                marker = m_open.group(1)
+                rest = m_open.group(2)
+                if not (marker[0] == "`" and "`" in rest):
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+        else:
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", raw_ln):
+                in_fence = False
+    if in_fence:
+        # 以雙換行隔離補回之未閉合圍欄首行，避免下游段落級行內反引號剝除與第五節內文反引號意外配對
+        return f"{fence_char * fence_len}\n\n{sec5}"
+    return sec5
+
+
 def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
-    """讀取 Compaction Guard 交接筆記第五節（優先不可變 snapshot_path、超長時 fail-closed，並避開檔數／巢狀子標覆寫閘門）。"""
+    """讀取 Compaction Guard 交接筆記第五節（優先不可變 snapshot_path、O_NOFOLLOW 防 symlink/FIFO、超長時 fail-closed）。"""
     if not isinstance(relay, dict):
         return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for key in ("snapshot_path", "anchor_path"):
         p = str(relay.get(key) or "")
-        if p and os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    raw = f.read(MAX_RPC_BYTES + 1)
-                # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
-                if len(raw) > MAX_RPC_BYTES:
-                    return _ANCHOR_TRUNCATED_SENTINEL
-                txt = _strip_fenced_code(raw)
-                if not txt.strip():
-                    continue
-                headings = list(_SEC5_HEADING_RE.finditer(txt))
-                if headings:
-                    # 取最淺層級（如 ## 5.）的首個匹配，防止巢狀 ### 5. 或 #### 5. files changed 取代前面之安全閘門
-                    min_level = min(len(m.group(1)) for m in headings)
-                    chosen = next(m for m in headings if len(m.group(1)) == min_level)
-                    sec = txt[chosen.start():]
-                    next_sec = re.search(
-                        rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-                        sec[1:],
-                        re.IGNORECASE,
-                    )
-                    return sec[: next_sec.start() + 1] if next_sec else sec
-                return txt
-            except OSError:
+        if not p:
+            continue
+        try:
+            fd = os.open(p, flags)
+        except (OSError, ValueError):
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
                 continue
+            if st.st_size > MAX_RPC_BYTES:
+                return _ANCHOR_TRUNCATED_SENTINEL
+            set_blocking = getattr(os, "set_blocking", None)
+            if set_blocking is not None:
+                try:
+                    set_blocking(fd, True)
+                except OSError:
+                    pass
+            chunks: List[bytes] = []
+            total = 0
+            limit = MAX_RPC_BYTES + 1
+            while total < limit:
+                part = os.read(fd, min(65536, limit - total))
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+            if total > MAX_RPC_BYTES:
+                return _ANCHOR_TRUNCATED_SENTINEL
+            raw = b"".join(chunks).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
+        if len(raw) > MAX_RPC_BYTES:
+            return _ANCHOR_TRUNCATED_SENTINEL
+        sec5 = extract_anchor_section5(raw)
+        if sec5:
+            return sec5
     return ""

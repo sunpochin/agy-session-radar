@@ -91,6 +91,7 @@ from radar_transcript import (  # noqa: E402
     _ANCHOR_TRUNCATED_SENTINEL,
     _SEC5_COUNT_WORDS,
     _SEC5_HEADING_RE,
+    extract_anchor_section5,
     extract_user_request_body,
     inspect_transcript,
     load_anchor_store,
@@ -862,9 +863,8 @@ def classify_leaf_session(
             state_source="structural",
         )
 
-    # Tier-2 顯式 EOF 狀態契約：直接決定終端狀態並繞過 Tier-3 自然語言啟發式規則
-    last_text = ts_info.last_content.strip()
-    eof_contract = parse_eof_state_contract(last_text)
+    # Tier-2 顯式 EOF 狀態契約：必須傳入未呼叫 .strip() 的原始文本，避免削去首行 4 空格／Tab 縮排而將縮排程式碼範例誤判為真實契約
+    eof_contract = parse_eof_state_contract(ts_info.last_content)
     if eof_contract is not None:
         return SessionAuditItem(
             cid=cid,
@@ -887,6 +887,7 @@ def classify_leaf_session(
 
     # 4. Tier-3（已凍結維護模式）：命中憲法安全閘門或審查上限，必須由人類決策
     # 先剝除已閉合的圍欄程式碼區塊與空行，掃描完整非圍欄內容（不截斷 200 行／64K），防堵長列表推擠繞過
+    last_text = ts_info.last_content.strip()
     non_fenced = _strip_fenced_code(last_text)
     gate_full_lines = [ln for ln in non_fenced.splitlines() if ln.strip()]
     norm_full_lines = [_strip_invisible_unicode(ln) for ln in gate_full_lines]

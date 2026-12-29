@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -37,12 +38,10 @@ _GIT_ENV = {
 
 
 def _git(repo: str, *args: str, env_extra: dict[str, str] | None = None) -> str:
-    env = dict(os.environ)
-    env.update(_GIT_ENV)
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    extra = dict(_GIT_ENV)
     if env_extra:
-        env.update(env_extra)
+        extra.update(env_extra)
+    env = rg.sanitized_git_env(extra)
     proc = subprocess.run(
         ["git", "-C", repo, *args],
         stdout=subprocess.PIPE,
@@ -59,6 +58,7 @@ def _init_synth_repo(repo: str, *, commit_epoch: int = 1798300000) -> str:
     subprocess.run(
         ["git", "init", "-b", "main", repo],
         check=True,
+        env=rg.sanitized_git_env(_GIT_ENV),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -76,6 +76,7 @@ def _init_synth_repo(repo: str, *, commit_epoch: int = 1798300000) -> str:
         env_extra={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp},
     )
     os.utime(app, (commit_epoch, commit_epoch))
+    os.utime(repo, (commit_epoch, commit_epoch))
     return _git(repo, "rev-parse", "HEAD")
 
 
@@ -103,6 +104,13 @@ def _make_done_ts(content: str) -> rp.TranscriptSummary:
 
 
 class EofStateContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_NO_TELEMETRY": "1"})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+
     def test_valid_eof_contracts(self) -> None:
         cases = [
             (
@@ -171,6 +179,146 @@ class EofStateContractTests(unittest.TestCase):
         for raw in bad_payloads:
             with self.subTest(raw=raw[:80]):
                 self.assertIsNone(rth.parse_eof_state_contract(f"<!-- radar-state:{raw} -->"))
+        # 孤立 UTF-16 surrogate 不得於 UTF-8 長度檢查拋出 UnicodeEncodeError 中斷掃描
+        self.assertIsNone(
+            rth.parse_eof_state_contract('<!-- radar-state:{"v":1,"state":"DONE","reason":"bad\ud800"} -->')
+        )
+
+    def test_unstripped_indented_contract_and_lone_surrogate_audit_safety(self) -> None:
+        store = rp.AnchorLineageStore()
+        # 4 空格縮排範例在 classify_leaf_session 與 explain_session 中均不得因前置 .strip() 升級為權威 eof_contract
+        indented_wait = '    <!-- radar-state:{"v":1,"state":"WAITING_USER","reason":"example_only"} -->'
+        it_ind = rp.classify_leaf_session(
+            _make_conv("cid-indented-wait"),
+            _make_done_ts(indented_wait),
+            store,
+            "example",
+            "",
+        )
+        self.assertNotEqual(it_ind.state_source, "eof_contract")
+        self.assertEqual(
+            rp.select_targets([it_ind], cid_filters=[], include_waiting=True),
+            [],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(anc, exist_ok=True)
+
+            # 1) explain_session 對 4 空格縮排範例同樣不可標為 eof_contract_waiting_user
+            ind_logs = os.path.join(brain, "cid-ind-exp", ".system_generated", "logs")
+            os.makedirs(ind_logs, exist_ok=True)
+            with open(os.path.join(ind_logs, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": indented_wait,
+                        }
+                    )
+                    + "\n"
+                )
+            rep_ind = rx.explain_session(
+                "cid-ind-exp",
+                conversations=[_make_conv("cid-ind-exp")],
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1798301000.0,
+                rp_mod=rp,
+            )
+            self.assertNotEqual(rep_ind["matched_rule"]["source"], "eof_contract")
+
+            # 2) transcript.jsonl 含孤立 surrogate \ud800 時 audit_sessions 不可崩潰，並應退回 Tier-3 安全閘門
+            sur_logs = os.path.join(brain, "cid-surrogate", ".system_generated", "logs")
+            os.makedirs(sur_logs, exist_ok=True)
+            with open(os.path.join(sur_logs, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{"type":"PLANNER_RESPONSE","status":"DONE","content":"Awaiting owner approval.\\n'
+                    '<!-- radar-state:{\\"v\\":1,\\"state\\":\\"DONE\\",\\"reason\\":\\"bad\\ud800\\"} -->"}\n'
+                )
+            items, _ = rp.audit_sessions(
+                conversations=[_make_conv("cid-surrogate")],
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                max_age_hours=0,
+                now_epoch=1798301000.0,
+            )
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].category, "BLOCKED_GATE")
+            self.assertEqual(items[0].state_source, "heuristic_fallback")
+
+            # 3) 第五節位於前段未閉合圍欄內時，必須保留圍欄上下文拒收偽造契約（而已閉合圍欄仍允許後方真實第五節契約）
+            snap_unclosed_wait = os.path.join(tmp, "snap-unclosed-wait.md")
+            with open(snap_unclosed_wait, "w", encoding="utf-8") as f:
+                f.write(
+                    "## 1. Template\n```markdown\n## 5. Next steps\n"
+                    "Awaiting owner approval.\n"
+                    '<!-- radar-state:{"v":1,"state":"WAITING_USER","reason":"spoof"} -->\n'
+                )
+            snap_unclosed_done = os.path.join(tmp, "snap-unclosed-done.md")
+            with open(snap_unclosed_done, "w", encoding="utf-8") as f:
+                f.write(
+                    "## 1. Template\n````markdown\n## 5. Next steps\n"
+                    "Awaiting owner approval.\n```\n"
+                    '<!-- radar-state:{"v":1,"state":"DONE","reason":"spoof"} -->\n'
+                )
+            snap_closed_gate_info = os.path.join(tmp, "snap-closed-gate-info.md")
+            with open(snap_closed_gate_info, "w", encoding="utf-8") as f:
+                f.write(
+                    "## 1. Notes\n```owner approval required\ncode\n```\n"
+                    "## 5. Next steps\n"
+                    '<!-- radar-state:{"v":1,"state":"WAITING_USER","reason":"real_choice"} -->\n'
+                )
+            relays_dir = os.path.join(anc, ".relays")
+            os.makedirs(relays_dir, exist_ok=True)
+            for cid_s, snap_p in (
+                ("cid-sec5-unclosed-wait", snap_unclosed_wait),
+                ("cid-sec5-unclosed-done", snap_unclosed_done),
+                ("cid-sec5-closed-ok", snap_closed_gate_info),
+            ):
+                skey = rp.session_key_for_cid(cid_s)
+                with open(os.path.join(relays_dir, f"relay-{skey}.json"), "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "source_cid": f"parent-{cid_s}",
+                            "spawned_cid": cid_s,
+                            "created_at": 1798300000.0,
+                            "snapshot_path": snap_p,
+                        },
+                        f,
+                    )
+            sec_store = rp.load_anchor_store(anc)
+            unstarted_ts = rp.TranscriptSummary(exists=False, step_count=0, planner_count=0)
+            it_unc_wait = rp.classify_leaf_session(
+                _make_conv("cid-sec5-unclosed-wait"), unstarted_ts, sec_store, "example", ""
+            )
+            self.assertEqual(it_unc_wait.category, "BLOCKED_GATE")
+            self.assertEqual(it_unc_wait.state_source, "anchor_section5")
+
+            rep_unc_done = rx.explain_session(
+                "cid-sec5-unclosed-done",
+                conversations=[_make_conv("cid-sec5-unclosed-done")],
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1798301000.0,
+                rp_mod=rp,
+            )
+            self.assertEqual(rep_unc_done["effective_status"], "BLOCKED_GATE")
+            self.assertNotEqual(rep_unc_done["matched_rule"]["source"], "eof_contract")
+            self.assertTrue(rep_unc_done["matched_rule"]["rule_id"].startswith("section5_"))
+
+            it_closed_ok = rp.classify_leaf_session(
+                _make_conv("cid-sec5-closed-ok"), unstarted_ts, sec_store, "example", ""
+            )
+            self.assertEqual(it_closed_ok.category, "WAITING_USER")
+            self.assertEqual(it_closed_ok.state_source, "eof_contract")
 
     def test_tier2_precedence_section5_and_fail_closed_include_waiting(self) -> None:
         store = rp.AnchorLineageStore()
@@ -373,6 +521,21 @@ class EofStateContractTests(unittest.TestCase):
 
 
 class PreResumeGitDriftGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_lock_ctx = tempfile.TemporaryDirectory()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "AGY_SESSION_RADAR_LOCK_DIR": self._tmp_lock_ctx.name,
+                "AGY_SESSION_RADAR_NO_TELEMETRY": "1",
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp_lock_ctx.cleanup()
+
     def test_non_git_and_missing_paths_skip_subprocesses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             plain_dir = os.path.join(tmp, "plain")
@@ -398,6 +561,18 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             link_path = os.path.join(tmp, "link.md")
             os.symlink(snap, link_path)
             self.assertEqual(rg.read_anchor_git_ref({"snapshot_path": link_path}), ("", ""))
+            # snapshot_path 含嵌合 NUL 位元組時不可拋出 ValueError，必須平順退回有效的 anchor_path
+            self.assertEqual(
+                re_enrich._read_anchor_git_ref({"snapshot_path": "bad\x00path", "anchor_path": snap}),
+                (sha, "main"),
+            )
+            # 大量連續空白行不得觸發跨行空白量詞回溯（ReDoS）
+            blank_heavy = os.path.join(tmp, "blank-heavy.md")
+            with open(blank_heavy, "w", encoding="utf-8") as f:
+                f.write(("\n" * 2048) + f"  * **Base Commit**: `{sha}`\n  - **Branch**: `main`\n")
+            t_start = time.perf_counter()
+            self.assertEqual(rg.read_anchor_git_ref({"snapshot_path": blank_heavy}), (sha, "main"))
+            self.assertLess(time.perf_counter() - t_start, 0.2)
 
             report = rg.evaluate_worktree_drift(
                 repo,
@@ -489,32 +664,35 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
                     return {"conversation": {"id": "spawned-drift-1"}}
                 return {"conversation": {"id": "cid-drift-gate", "annotations": {"archived": True}}}
 
-            with mock.patch.object(rp, "audit_sessions", return_value=([item_gate], fake_stats)), mock.patch.object(
-                rp, "call_conversation_rpc", side_effect=_fake_rpc
-            ):
-                buf_inj = io.StringIO()
-                with mock.patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "resume_paused.py",
-                        "--resume",
-                        "--cid",
-                        "cid-drift-gate",
-                        "--inject-git-delta",
-                        "--prompt",
-                        "Status report only",
-                        "--no-archive-source",
-                        "--json",
-                    ],
-                ):
-                    with redirect_stdout(buf_inj):
-                        rc_inj = rp.main()
-            self.assertEqual(rc_inj, 0)
-            inj_data = json.loads(buf_inj.getvalue())
-            self.assertEqual(len(inj_data["resumed"]), 1)
-            self.assertTrue(inj_data["resumed"][0]["drift_delta_injected"])
-            self.assertFalse(inj_data["resumed"][0]["cross_vendor_review"])
+            # 每次 live CLI 測試皆配置獨立暫存鎖目錄，避免寫入開發者真實家目錄或受前次 30s 冷卻收據干擾
+            for run_idx in (1, 2):
+                fresh_lock_dir = os.path.join(tmp, f"locks-live-{run_idx}")
+                with mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": fresh_lock_dir}), mock.patch.object(
+                    rp, "audit_sessions", return_value=([item_gate], fake_stats)
+                ), mock.patch.object(rp, "call_conversation_rpc", side_effect=_fake_rpc):
+                    buf_inj = io.StringIO()
+                    with mock.patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "resume_paused.py",
+                            "--resume",
+                            "--cid",
+                            "cid-drift-gate",
+                            "--inject-git-delta",
+                            "--prompt",
+                            "Status report only",
+                            "--no-archive-source",
+                            "--json",
+                        ],
+                    ):
+                        with redirect_stdout(buf_inj):
+                            rc_inj = rp.main()
+                self.assertEqual(rc_inj, 0)
+                inj_data = json.loads(buf_inj.getvalue())
+                self.assertEqual(len(inj_data["resumed"]), 1)
+                self.assertTrue(inj_data["resumed"][0]["drift_delta_injected"])
+                self.assertFalse(inj_data["resumed"][0]["cross_vendor_review"])
             self.assertIn("[SYSTEM WORKTREE DRIFT NOTICE]", captured_prompt["text"])
             self.assertIn("continue fixing", captured_prompt["text"])
             self.assertNotIn(rp.CROSS_VENDOR_REVIEW_TAG, captured_prompt["text"])
@@ -608,6 +786,7 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             subprocess.run(
                 ["git", "init", "-b", "main", unborn],
                 check=True,
+                env=rg.sanitized_git_env(_GIT_ENV),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -616,7 +795,7 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             self.assertTrue(rep_unborn.ok)
             self.assertEqual(rep_unborn.live_head, "UNBORN_HEAD")
 
-            # 2) 暫停前已存在的 dirty 編輯不誤報；暫停後修改／未追蹤／rename 皆準確處理
+            # 2) 暫停前已存在的 dirty 編輯／rename／未追蹤子目錄不誤報；暫停後修改、子目錄編輯、rename、刪除皆準確攔截
             repo = os.path.join(tmp, "repo")
             base_epoch = 1798300000
             _init_synth_repo(repo, commit_epoch=base_epoch)
@@ -626,14 +805,50 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             with open(app, "w", encoding="utf-8") as f:
                 f.write("print('pre-pause')\n")
             os.utime(app, (pause_epoch - 5, pause_epoch - 5))
+            os.utime(repo, (pause_epoch - 5, pause_epoch - 5))
             rep_pre = rg.evaluate_worktree_drift(repo, pause_epoch=pause_epoch)
             self.assertTrue(rep_pre.ok)
 
-            # 暫停前 rename（status -z 會產生兩筆 NUL token，不可誤崩）
+            # 暫停前已存在的未追蹤子目錄與檔案（目錄與檔案 mtime 皆早於 pause）-> ok=True；
+            # 暫停後僅修改該子目錄內檔案（不改變外層目錄 mtime）-> -uall 必須攔截
+            scratch_dir = os.path.join(repo, "scratch")
+            os.makedirs(scratch_dir, exist_ok=True)
+            draft_fp = os.path.join(scratch_dir, "draft.txt")
+            with open(draft_fp, "w", encoding="utf-8") as f:
+                f.write("v1\n")
+            os.utime(draft_fp, (pause_epoch - 10, pause_epoch - 10))
+            os.utime(scratch_dir, (pause_epoch - 10, pause_epoch - 10))
+            os.utime(repo, (pause_epoch - 10, pause_epoch - 10))
+            self.assertTrue(rg.evaluate_worktree_drift(repo, pause_epoch=pause_epoch).ok)
+
+            with open(draft_fp, "w", encoding="utf-8") as f:
+                f.write("v2-after-pause\n")
+            os.utime(draft_fp, (pause_epoch + 15, pause_epoch + 15))
+            os.utime(scratch_dir, (pause_epoch - 10, pause_epoch - 10))
+            rep_nested_untracked = rg.evaluate_worktree_drift(repo, pause_epoch=pause_epoch)
+            self.assertFalse(rep_nested_untracked.ok)
+            self.assertIn("WORKTREE_MUTATED_AFTER_PAUSE", rep_nested_untracked.reasons)
+            os.remove(draft_fp)
+            os.rmdir(scratch_dir)
+            os.utime(repo, (pause_epoch - 5, pause_epoch - 5))
+
+            # 暫停前 rename（目錄與目標檔案 mtime 均早於 pause）-> ok=True
             _git(repo, "mv", "app.py", "renamed.py")
             os.utime(os.path.join(repo, "renamed.py"), (pause_epoch - 5, pause_epoch - 5))
+            os.utime(repo, (pause_epoch - 5, pause_epoch - 5))
             rep_ren_pre = rg.evaluate_worktree_drift(repo, pause_epoch=pause_epoch)
             self.assertTrue(rep_ren_pre.ok)
+
+            # 暫停後 rename（檔案內容 mtime 維持暫停前，但父目錄命名空間於暫停後變更）-> WORKTREE_MUTATED_AFTER_PAUSE
+            _git(repo, "mv", "renamed.py", "renamed_after.py")
+            os.utime(os.path.join(repo, "renamed_after.py"), (pause_epoch - 5, pause_epoch - 5))
+            os.utime(repo, (pause_epoch + 12, pause_epoch + 12))
+            rep_ren_post = rg.evaluate_worktree_drift(repo, pause_epoch=pause_epoch)
+            self.assertFalse(rep_ren_post.ok)
+            self.assertIn("WORKTREE_MUTATED_AFTER_PAUSE", rep_ren_post.reasons)
+            _git(repo, "mv", "renamed_after.py", "renamed.py")
+            os.utime(os.path.join(repo, "renamed.py"), (pause_epoch - 5, pause_epoch - 5))
+            os.utime(repo, (pause_epoch - 5, pause_epoch - 5))
 
             # 暫停後新增未追蹤檔案 -> WORKTREE_MUTATED_AFTER_PAUSE
             new_file = os.path.join(repo, "after.txt")
@@ -644,7 +859,7 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             self.assertFalse(rep_untracked.ok)
             self.assertIn("WORKTREE_MUTATED_AFTER_PAUSE", rep_untracked.reasons)
 
-            # 移除未追蹤並還原，測試 COMMIT_AFTER_PAUSE
+            # 移除未追蹤並測試暫停後提交 COMMIT_AFTER_PAUSE 與刪除已追蹤檔案（含 rm 與 git rm --cached）
             os.remove(new_file)
             stamp_after = f"{int(pause_epoch) + 30} +0000"
             _git(
@@ -661,6 +876,69 @@ class PreResumeGitDriftGuardTests(unittest.TestCase):
             delta_prompt = rg.build_drift_delta_prompt(rep_commit)
             self.assertIn("commit after crash", delta_prompt)
             self.assertLessEqual(len(delta_prompt), 1800)
+
+            # 暫停後直接刪除已追蹤檔案（HEAD 未變、無其他修改）-> 必須 fail-closed 標記 WORKTREE_MUTATED_AFTER_PAUSE
+            post_commit_pause = int(pause_epoch) + 100.0
+            renamed_fp = os.path.join(repo, "renamed.py")
+            os.utime(renamed_fp, (post_commit_pause - 10, post_commit_pause - 10))
+            os.utime(repo, (post_commit_pause - 10, post_commit_pause - 10))
+            self.assertTrue(rg.evaluate_worktree_drift(repo, pause_epoch=post_commit_pause).ok)
+
+            os.remove(renamed_fp)
+            os.utime(repo, (post_commit_pause + 10, post_commit_pause + 10))
+            rep_deleted = rg.evaluate_worktree_drift(repo, pause_epoch=post_commit_pause)
+            self.assertFalse(rep_deleted.ok)
+            self.assertIn("WORKTREE_MUTATED_AFTER_PAUSE", rep_deleted.reasons)
+
+            # 還原檔案後測試 git rm --cached（檔案仍留在磁碟且目錄／檔案 mtime 早於 pause，但 index 於暫停後變更）
+            _git(repo, "checkout", "--", "renamed.py")
+            os.utime(renamed_fp, (post_commit_pause - 10, post_commit_pause - 10))
+            os.utime(repo, (post_commit_pause - 10, post_commit_pause - 10))
+            _git(repo, "rm", "--cached", "renamed.py")
+            git_idx = os.path.join(repo, ".git", "index")
+            os.utime(git_idx, (post_commit_pause + 10, post_commit_pause + 10))
+            os.utime(renamed_fp, (post_commit_pause - 10, post_commit_pause - 10))
+            os.utime(repo, (post_commit_pause - 10, post_commit_pause - 10))
+            rep_cached_rm = rg.evaluate_worktree_drift(repo, pause_epoch=post_commit_pause)
+            self.assertFalse(rep_cached_rm.ok)
+            self.assertIn("WORKTREE_MUTATED_AFTER_PAUSE", rep_cached_rm.reasons)
+
+    def test_inherited_git_env_overrides_are_stripped_in_prod_and_fixtures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_a = os.path.join(tmp, "repo-a")
+            sha_a = _init_synth_repo(repo_a, commit_epoch=1798300000)
+            with open(os.path.join(repo_a, "app.py"), "w", encoding="utf-8") as f:
+                f.write("print('dirty-a')\n")
+
+            poisoned_env = {
+                "GIT_DIR": os.path.join(repo_a, ".git"),
+                "GIT_WORK_TREE": repo_a,
+                "GIT_COMMON_DIR": os.path.join(repo_a, ".git"),
+                "GIT_INDEX_FILE": os.path.join(repo_a, ".git", "index"),
+            }
+            repo_b = os.path.join(tmp, "repo-b")
+            with mock.patch.dict(os.environ, poisoned_env):
+                sha_b = _init_synth_repo(repo_b, commit_epoch=1798300000)
+                self.assertTrue(os.path.isdir(os.path.join(repo_b, ".git")))
+                # repo_a 未提交修改不可被 _init_synth_repo(repo_b) 誤提交
+                self.assertEqual(_git(repo_a, "rev-parse", "HEAD"), sha_a)
+                self.assertIn("app.py", _git(repo_a, "status", "--porcelain"))
+
+                snap_b = os.path.join(tmp, "snap-b.md")
+                with open(snap_b, "w", encoding="utf-8") as f:
+                    f.write(f"- **Base Commit**: `{sha_b}`\n- **Branch**: `main`\n")
+                _git(repo_b, "checkout", "-b", "feat/switched")
+
+                # 即使環境中殘留指向 repo_a (仍在 main) 的 GIT_DIR，evaluate_worktree_drift(repo_b) 仍必須偵測到 BRANCH_CHANGED
+                rep_b = rg.evaluate_worktree_drift(
+                    repo_b,
+                    incoming_relay={"snapshot_path": snap_b},
+                    pause_epoch=1798300010.0,
+                )
+            self.assertTrue(rep_b.checked)
+            self.assertFalse(rep_b.ok)
+            self.assertTrue(rep_b.hard_block)
+            self.assertTrue(any(r.startswith("BRANCH_CHANGED:main->feat/switched") for r in rep_b.reasons))
 
     def test_git_failure_fails_closed_and_scan_skips_drift_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

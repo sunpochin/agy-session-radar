@@ -185,7 +185,12 @@ def parse_eof_state_contract(text: str) -> Optional[EofStateContract]:
         return None
 
     raw_json = m.group(1)
-    if len(raw_json.encode("utf-8")) > _EOF_CONTRACT_MAX_BYTES:
+    # 外層 JSONL 可能將孤立 UTF-16 surrogate（如 \ud800）解碼進字串，直接 encode("utf-8") 會拋出 UnicodeEncodeError 中斷整批掃描
+    try:
+        raw_json_bytes = raw_json.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(raw_json_bytes) > _EOF_CONTRACT_MAX_BYTES:
         return None
 
     try:

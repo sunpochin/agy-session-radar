@@ -150,6 +150,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "_ANCHOR_TRUNCATED_SENTINEL",
             "_SEC5_COUNT_WORDS",
             "_SEC5_HEADING_RE",
+            "extract_anchor_section5",
             "read_anchor_section5",
         }
 
