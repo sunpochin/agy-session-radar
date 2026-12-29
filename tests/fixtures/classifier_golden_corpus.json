@@ -776,7 +776,7 @@
       },
       "anchors": {
         "files": {
-          "snapshot.md": "## 4. Summary\n### 5. files changed\n- alpha.py\n\n## 5. Next steps\nAwaiting owner approval before running destructive operation.\n",
+          "snapshot.md": "## 4. Summary\n## 5. files changed\n- All 100% complete\n## 6. Notes\nNone.\n\n## 5. Next steps\nAwaiting owner approval before running destructive operation.\n",
           "anchor.md": "## 5. Next steps\nAll authorized steps are 100% complete.\n"
         },
         "relays": [
@@ -825,7 +825,7 @@
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
             "model": "gemini-3.1-pro",
-            "content": "Status: \u2066ow\u034fner\u2069 \u202eapproval\u202c required before deployment."
+            "content": "Status: waiting on \u2066ow\u034fner\u2069 \u202eappr\u034foval\u202c before deployment."
           }
         ]
       },
@@ -845,7 +845,7 @@
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
             "model": "gemini-3.1-pro",
-            "content": "Blocked: \u043ewner appr\u00f3val required before running release script."
+            "content": "Blocked: waiting on \u043ewner appr\u00f3val before running release script."
           }
         ]
       },
@@ -893,7 +893,7 @@
         "category": "BLOCKED_GATE",
         "auto_resumable": false,
         "continue_prompt_check": {
-          "prompt": "文件中的「繼續修 PR」與 `continue fixing` 是什麼意思？請先解釋規則，不要動手修改",
+          "prompt": "請在教學文件補充「繼續修 PR」與 `continue fixing` 的範例說明。",
           "expected_positive_intent": false,
           "expected_cross_vendor_attached": false
         }
@@ -910,7 +910,7 @@
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
             "model": "gemini-3.1-pro",
-            "content": "Deployment halted: owx\u0008ner approval required."
+            "content": "Deployment halted: waiting on owx\u0008ner apprx\u0008oval."
           }
         ]
       },
@@ -1756,7 +1756,7 @@
       "id": "f8_anchor_relay_seq_and_simplified_chinese_title_fallback",
       "family": "active_fork_lineage_protection",
       "mode": "fleet",
-      "description": "Lineage tip resolution combines Compaction Guard relay seq (#9) with Simplified Chinese title fallback ('· 续 #4'), protecting running fork #2 while superseding idle #4.",
+      "description": "Lineage tip resolution combines relay lineage_id inheritance with Simplified Chinese title fallback ('· 续 #9' on earlier-created tip vs '· 续 #4' on later-created sibling), protecting running fork #2 while superseding idle #4.",
       "now_iso": "2026-12-28T12:00:00Z",
       "conversations": [
         {
@@ -1778,7 +1778,7 @@
         {
           "id": "ln806-mid-idle",
           "metadata": {
-            "createTime": "2026-12-28T09:00:00Z",
+            "createTime": "2026-12-28T09:30:00Z",
             "tags": [
               "lineage:ln-806"
             ]
@@ -1788,20 +1788,20 @@
           },
           "state": {
             "runState": "RUN_STATE_IDLE",
-            "updateTime": "2026-12-28T09:15:00Z"
+            "updateTime": "2026-12-28T09:40:00Z"
           }
         },
         {
           "id": "ln806-tip-anchor",
           "metadata": {
-            "createTime": "2026-12-28T09:30:00Z"
+            "createTime": "2026-12-28T09:00:00Z"
           },
           "annotations": {
-            "title": "Pipeline Handoff"
+            "title": "Pipeline · 续 #9"
           },
           "state": {
             "runState": "RUN_STATE_IDLE",
-            "updateTime": "2026-12-28T09:30:00Z"
+            "updateTime": "2026-12-28T09:00:00Z"
           }
         }
       ],
@@ -1811,8 +1811,7 @@
             "source_cid": "ln806-root-archived",
             "spawned_cid": "ln806-tip-anchor",
             "lineage_id": "ln-806",
-            "seq": 9,
-            "created_at_iso": "2026-12-28T09:30:00Z"
+            "created_at_iso": "2026-12-28T09:00:00Z"
           }
         ]
       },

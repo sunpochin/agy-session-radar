@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import posixpath
 import re
@@ -16,6 +17,7 @@ import tempfile
 from typing import Any, Dict, List, Set, Tuple
 import unittest
 from unittest import mock
+from urllib.parse import unquote
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
@@ -56,28 +58,83 @@ VALID_EVENT_TYPES: Set[str] = {
     "SYSTEM_EVENT",
 }
 
+VALID_RUN_STATES: Set[str] = {
+    "RUN_STATE_IDLE",
+    "RUN_STATE_RUNNING",
+    "RUN_STATE_CANCELLING",
+}
+
 _CASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 _SAFE_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# 限制合成對話 ID 僅能為單段安全識別碼，避免 os.path.join 遇到絕對路徑或 '..' 跳出暫存目錄
+_SAFE_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
 _REAL_UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
-_HTTP_URL_RE = re.compile(r"https?://[^\s\"'`<>)\]]+")
-_FILE_URL_RE = re.compile(r"file://(/[^\s\"'`<>)\]]+)")
-_WIN_DRIVE_RE = re.compile(r"(?i)(?:^|[\s\"'`(=])([a-z]:[\\/][^\s\"'`<>)\]]+)")
-_TILDE_HOME_RE = re.compile(r"(?:^|[\s\"'`(=])~[\\/]")
+_HTTP_URL_RE = re.compile(r"https?://[^\s\"'`<>\)\]]+")
+# 支援大小寫與 RFC 8089 file://localhost/ 主機權威段，避免繞過合成路徑檢查
+_FILE_URL_RE = re.compile(r"(?i)file://(?:localhost)?(/[^\s\"'`<>\)\]]+)")
+_WIN_DRIVE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_./\\])([a-z]:[\\/][^\s\"'`<>\)\]]+)")
+_TILDE_HOME_RE = re.compile(r"(?<![A-Za-z0-9_./\\])~[\\/]")
 _SENSITIVE_DOTDIR_RE = re.compile(r"(?i)\.(?:gemini|antigravity-anchors)(?:[\\/]|$)")
 _CREDENTIAL_LEAK_RE = re.compile(
     r"(?:ANTIGRAVITY_CSRF_TOKEN\s*=|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9]{20,})"
 )
-# 只要「/」前方不是英數字、底線、點或斜線（例如位於行首、空白、括號或全形標點「：」之後），即視為絕對路徑候選並強制驗證
+# 移除負向後顧中的 '/' 與 '.'，避免 '//Users/...' 多重斜線或 '../../../Users/...' 相對穿越漏檢
 _ABS_UNIX_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./\\])(/(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+|(?:[Uu]sers|[Hh]ome|[Pp]rivate|root)\b/?))"
+    r"(?<![A-Za-z0-9_\\])(/+(?:[A-Za-z0-9._-]+(?:/+[A-Za-z0-9._-]+)+|(?:[Uu]sers|[Hh]ome|[Pp]rivate|root)\b/?))"
 )
+_PARENT_TRAVERSAL_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:\.\.[\\/])+[^\s\"'`<>\)\]]*")
+
+
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: '{key}'")
+        obj[key] = val
+    return obj
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant forbidden: '{token}'")
+
+
+def _load_strict_json(path: str) -> Any:
+    """以嚴格模式載入 JSON 語料庫，拒絕重複鍵與 NaN/Infinity 等非有限數值。"""
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(
+            f,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+
+
+def _validate_safe_cid(value: Any, field_path: str) -> str:
+    if not isinstance(value, str) or not _SAFE_CID_RE.match(value) or ".." in value:
+        raise ValueError(
+            f"{field_path}: unsafe synthetic conversation id {value!r}; must match {_SAFE_CID_RE.pattern} without '..'"
+        )
+    return value
+
+
+def _decode_path_once_or_twice(raw_path: str) -> str:
+    # 最多解碼兩次，封堵 file:///tmp/%2e%2e/ 或雙重編碼 %252e%252e 的穿越繞過
+    decoded = raw_path
+    for _ in range(2):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return decoded
 
 
 def _is_allowed_synthetic_abs_path(raw_path: str) -> bool:
-    """正規化後僅允許位於 /tmp 或 /example 下的合成路徑，防堵 /tmp/.. 等上層路徑穿越繞過。"""
-    norm = posixpath.normpath(raw_path.replace("\\", "/"))
+    """解碼並正規化後僅允許位於 /tmp 或 /example 下的合成路徑，防堵 %2e%2e 與 /tmp/.. 穿越。"""
+    decoded = _decode_path_once_or_twice(raw_path).replace("\\", "/")
+    if ".." in decoded.split("/"):
+        return False
+    norm = posixpath.normpath(decoded)
     return norm in ("/tmp", "/example") or norm.startswith("/tmp/") or norm.startswith("/example/")
 
 
@@ -95,9 +152,9 @@ def _validate_string_hygiene(value: str, field_path: str, *, is_workspace_path: 
         raise ValueError(f"{field_path}: Windows drive path is forbidden in synthetic fixtures")
 
     if is_workspace_path:
-        if value and (".." in value.replace("\\", "/").split("/") or not _is_allowed_synthetic_abs_path(value)):
+        if not value.strip() or not _is_allowed_synthetic_abs_path(value):
             raise ValueError(
-                f"{field_path}: workspace_path '{value}' must stay strictly inside /tmp or /example"
+                f"{field_path}: workspace_path '{value}' must be non-empty and stay strictly inside /tmp or /example"
             )
         return
 
@@ -107,9 +164,13 @@ def _validate_string_hygiene(value: str, field_path: str, *, is_workspace_path: 
                 f"{field_path}: file:// URI '{m_file.group(0)}' points outside /tmp or /example"
             )
 
-    # 先遮罩一般 http(s) URL，避免查詢網址路徑被當成系統目錄；再驗證所有絕對路徑皆位於 /tmp 或 /example
-    without_http = _HTTP_URL_RE.sub(" ", _FILE_URL_RE.sub(" ", value))
-    for m_path in _ABS_UNIX_PATH_RE.finditer(without_http):
+    # 先遮罩一般 http(s) URL 與已驗證之 file:// URI，避免網址路徑誤報；再驗證所有絕對路徑與 '../' 相對穿越
+    without_urls = _HTTP_URL_RE.sub(" ", _FILE_URL_RE.sub(" ", value))
+    if _PARENT_TRAVERSAL_RE.search(without_urls):
+        raise ValueError(
+            f"{field_path}: parent-relative path traversal ('../') is forbidden in synthetic fixtures"
+        )
+    for m_path in _ABS_UNIX_PATH_RE.finditer(without_urls):
         candidate = m_path.group(1)
         if not _is_allowed_synthetic_abs_path(candidate):
             raise ValueError(
@@ -206,6 +267,8 @@ def _validate_anchors(anchors: Any, field_path: str) -> None:
                 "created_at_iso",
             },
         )
+        _validate_safe_cid(rel["source_cid"], f"{r_path}.source_cid")
+        _validate_safe_cid(rel["spawned_cid"], f"{r_path}.spawned_cid")
         if ("created_at" in rel) == ("created_at_iso" in rel):
             raise ValueError(f"{r_path}: specify exactly one of 'created_at' or 'created_at_iso'")
         if "created_at_iso" in rel:
@@ -213,8 +276,8 @@ def _validate_anchors(anchors: Any, field_path: str) -> None:
                 raise ValueError(f"{r_path}.created_at_iso: invalid ISO-8601 timestamp")
         else:
             val = rel["created_at"]
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
-                raise ValueError(f"{r_path}.created_at: must be positive number")
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{r_path}.created_at: must be finite positive number")
         for fkey in ("anchor_file", "snapshot_file"):
             if fkey in rel and rel[fkey] not in files:
                 raise ValueError(f"{r_path}.{fkey}: references undeclared file '{rel[fkey]}'")
@@ -227,6 +290,10 @@ def _validate_anchors(anchors: Any, field_path: str) -> None:
             required={"operation_id"},
             allowed={"operation_id", "delivery_state", "consumed_at"},
         )
+        if "consumed_at" in bind:
+            val = bind["consumed_at"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{b_path}.consumed_at: must be finite positive number")
 
     for idx, op in enumerate(anc.get("operations") or []):
         o_path = f"{field_path}.operations[{idx}]"
@@ -236,6 +303,12 @@ def _validate_anchors(anchors: Any, field_path: str) -> None:
             required={"source_cid", "operation_id", "phase"},
             allowed={"source_cid", "operation_id", "phase", "created_at", "updated_at"},
         )
+        _validate_safe_cid(op["source_cid"], f"{o_path}.source_cid")
+        for tkey in ("created_at", "updated_at"):
+            if tkey in op:
+                val = op[tkey]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                    raise ValueError(f"{o_path}.{tkey}: must be finite positive number")
 
 
 def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
@@ -294,7 +367,7 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
                 allowed={"id", "family", "mode", "description", "conversation", "transcript", "anchors", "expected"},
             )
             if "conversation" in case:
-                _require_exact_or_allowed_keys(
+                conv_cfg = _require_exact_or_allowed_keys(
                     case["conversation"],
                     f"{c_path}.conversation",
                     required=set(),
@@ -309,6 +382,18 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
                         "tags",
                     },
                 )
+                if "cid" in conv_cfg:
+                    _validate_safe_cid(conv_cfg["cid"], f"{c_path}.conversation.cid")
+                if "workspace_path" in conv_cfg:
+                    ws_val = conv_cfg["workspace_path"]
+                    if not isinstance(ws_val, str) or not ws_val.strip():
+                        raise ValueError(f"{c_path}.conversation.workspace_path: must be non-empty str")
+                if "run_state" in conv_cfg and conv_cfg["run_state"] not in VALID_RUN_STATES:
+                    raise ValueError(f"{c_path}.conversation.run_state: invalid run_state {conv_cfg['run_state']!r}")
+                for tkey in ("create_time", "update_time"):
+                    if tkey in conv_cfg:
+                        if not isinstance(conv_cfg[tkey], str) or rp.parse_iso_epoch(conv_cfg[tkey]) <= 0:
+                            raise ValueError(f"{c_path}.conversation.{tkey}: invalid ISO-8601 timestamp")
             ts = _require_exact_or_allowed_keys(
                 case["transcript"],
                 f"{c_path}.transcript",
@@ -326,6 +411,17 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
 
             if "anchors" in case:
                 _validate_anchors(case["anchors"], f"{c_path}.anchors")
+                eff_cid = (case.get("conversation") or {}).get("cid") or f"cid-{cid[:28]}"
+                for r_idx, rel in enumerate(case["anchors"].get("relays") or []):
+                    if eff_cid not in (rel["source_cid"], rel["spawned_cid"]):
+                        raise ValueError(
+                            f"{c_path}.anchors.relays[{r_idx}]: neither source_cid nor spawned_cid matches leaf cid '{eff_cid}'"
+                        )
+                for o_idx, op in enumerate(case["anchors"].get("operations") or []):
+                    if op["source_cid"] != eff_cid:
+                        raise ValueError(
+                            f"{c_path}.anchors.operations[{o_idx}]: source_cid '{op['source_cid']}' does not match leaf cid '{eff_cid}'"
+                        )
 
             exp = _require_exact_or_allowed_keys(
                 case["expected"],
@@ -382,10 +478,8 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
             )
             if not isinstance(case["now_iso"], str) or rp.parse_iso_epoch(case["now_iso"]) <= 0:
                 raise ValueError(f"{c_path}.now_iso: invalid ISO-8601 timestamp")
-            if "caller_cid" in case and (
-                not isinstance(case["caller_cid"], str) or not case["caller_cid"].strip()
-            ):
-                raise ValueError(f"{c_path}.caller_cid: must be non-empty str")
+            if "caller_cid" in case:
+                _validate_safe_cid(case["caller_cid"], f"{c_path}.caller_cid")
             convs = case["conversations"]
             if not isinstance(convs, list) or not convs:
                 raise ValueError(f"{c_path}.conversations: must be non-empty list")
@@ -398,19 +492,21 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
                     required={"id"},
                     allowed={"id", "metadata", "annotations", "state"},
                 )
-                conv_id = conv["id"]
-                if not isinstance(conv_id, str) or not conv_id.strip():
-                    raise ValueError(f"{cv_path}.id: must be non-empty str")
+                conv_id = _validate_safe_cid(conv["id"], f"{cv_path}.id")
                 if conv_id in conv_ids:
                     raise ValueError(f"{cv_path}.id: duplicate conversation id '{conv_id}'")
                 conv_ids.add(conv_id)
                 if "metadata" in conv:
-                    _require_exact_or_allowed_keys(
+                    meta = _require_exact_or_allowed_keys(
                         conv["metadata"],
                         f"{cv_path}.metadata",
                         required=set(),
                         allowed={"projectId", "createTime", "tags", "parentConversationId"},
                     )
+                    if "createTime" in meta and (
+                        not isinstance(meta["createTime"], str) or rp.parse_iso_epoch(meta["createTime"]) <= 0
+                    ):
+                        raise ValueError(f"{cv_path}.metadata.createTime: invalid ISO-8601 timestamp")
                 if "annotations" in conv:
                     _require_exact_or_allowed_keys(
                         conv["annotations"],
@@ -419,12 +515,18 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
                         allowed={"title", "archived", "tags"},
                     )
                 if "state" in conv:
-                    _require_exact_or_allowed_keys(
+                    st = _require_exact_or_allowed_keys(
                         conv["state"],
                         f"{cv_path}.state",
                         required=set(),
                         allowed={"runState", "updateTime", "summary"},
                     )
+                    if "runState" in st and st["runState"] not in VALID_RUN_STATES:
+                        raise ValueError(f"{cv_path}.state.runState: invalid runState {st['runState']!r}")
+                    if "updateTime" in st and (
+                        not isinstance(st["updateTime"], str) or rp.parse_iso_epoch(st["updateTime"]) <= 0
+                    ):
+                        raise ValueError(f"{cv_path}.state.updateTime: invalid ISO-8601 timestamp")
 
             transcripts = case.get("transcripts") or {}
             if not isinstance(transcripts, dict):
@@ -475,7 +577,12 @@ def validate_golden_corpus(corpus: Any, *, min_cases: int = 40) -> None:
 
 
 def _write_transcript_jsonl(brain_root: str, cid: str, events: List[Dict[str, Any]]) -> None:
+    _validate_safe_cid(cid, "transcript.cid")
     log_dir = os.path.join(brain_root, cid, ".system_generated", "logs")
+    real_brain = os.path.realpath(brain_root)
+    real_log = os.path.realpath(log_dir)
+    if os.path.commonpath([real_brain, real_log]) != real_brain:
+        raise ValueError(f"transcript path escapes brain_root for cid {cid!r}")
     os.makedirs(log_dir, exist_ok=True)
     tf_path = os.path.join(log_dir, "transcript.jsonl")
     with open(tf_path, "w", encoding="utf-8") as f:
@@ -536,8 +643,7 @@ def _materialize_anchors(tmp_root: str, anchors_cfg: Dict[str, Any]) -> str:
 class ClassifierGoldenCorpusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        with open(CORPUS_PATH, "r", encoding="utf-8") as f:
-            cls.corpus = json.load(f)
+        cls.corpus = _load_strict_json(CORPUS_PATH)
 
     def test_corpus_schema_coverage_and_synthetic_hygiene(self) -> None:
         validate_golden_corpus(self.corpus, min_cases=40)
@@ -572,15 +678,79 @@ class ClassifierGoldenCorpusTests(unittest.TestCase):
         linux_path = "/" + "/".join(("ho" + "me", "sample_owner", "project"))
         cjk_punct_path = "路徑：" + macos_path
         bracket_path = "[" + linux_path + "]"
+        multi_slash_path = "/" + macos_path
+        parent_rel_path = "../../../" + "/".join(("Us" + "ers", "sample_owner", "project"))
         traversal_path = "/tmp/../" + "/".join(("Us" + "ers", "sample_owner", "secret"))
+        file_localhost_url = "file://localhost" + macos_path
+        file_encoded_url = "FILE:///tmp/%2e%2e/" + "/".join(("Us" + "ers", "sample_owner", "secret"))
+        file_double_encoded_url = "file:///tmp/%252e%252e/" + "/".join(("Us" + "ers", "sample_owner", "secret"))
         win_path = "C:\\" + "\\".join(("Us" + "ers", "sample_owner", "repo"))
+        bracket_win_path = "[" + win_path + "]"
+        cjk_win_path = "路徑：" + win_path
 
-        for bad_path in (macos_path, linux_path, cjk_punct_path, bracket_path, traversal_path, win_path, "~/.gemini/config"):
+        for bad_path in (
+            macos_path,
+            linux_path,
+            cjk_punct_path,
+            bracket_path,
+            multi_slash_path,
+            parent_rel_path,
+            traversal_path,
+            file_localhost_url,
+            file_encoded_url,
+            file_double_encoded_url,
+            win_path,
+            bracket_win_path,
+            cjk_win_path,
+            "~/.gemini/config",
+            "[~/Desktop]",
+        ):
             with self.subTest(bad_path=bad_path):
                 mutated = copy.deepcopy(base)
                 mutated["cases"][0]["transcript"]["events"][-1]["content"] = f"Inspect {bad_path} output."
                 with self.assertRaises(ValueError):
                     validate_golden_corpus(mutated)
+
+        # 2b. conversation.cid 與 workspace_path 嚴格驗證，防止 os.path.join 脫離 TemporaryDirectory
+        for bad_cid in ("/tmp/outside_escape", "../../golden-escape", "cid..bad", "cid/sub"):
+            with self.subTest(bad_cid=bad_cid):
+                mutated = copy.deepcopy(base)
+                mutated["cases"][0]["conversation"] = {"cid": bad_cid}
+                with self.assertRaises(ValueError):
+                    validate_golden_corpus(mutated)
+        for bad_ws in ("", "   ", 123):
+            with self.subTest(bad_ws=bad_ws):
+                mutated = copy.deepcopy(base)
+                mutated["cases"][0]["conversation"] = {"workspace_path": bad_ws}
+                with self.assertRaises(ValueError):
+                    validate_golden_corpus(mutated)
+
+        # 2c. 嚴格 JSON 解析須拒絕重複鍵與 NaN，且 run_state 須屬於合法列舉值
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_json = os.path.join(tmp, "dup.json")
+            with open(dup_json, "w", encoding="utf-8") as f:
+                f.write('{"a": 1, "a": 2}')
+            with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+                _load_strict_json(dup_json)
+            nan_json = os.path.join(tmp, "nan.json")
+            with open(nan_json, "w", encoding="utf-8") as f:
+                f.write('{"x": NaN}')
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                _load_strict_json(nan_json)
+
+        bad_run_state = copy.deepcopy(base)
+        bad_run_state["cases"][0]["conversation"] = {"run_state": "RUN_STATE_BOGUS"}
+        with self.assertRaisesRegex(ValueError, "run_state"):
+            validate_golden_corpus(bad_run_state)
+
+        # 2d. _write_transcript_jsonl 本身也須阻擋路徑穿越 CID
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = os.path.join(tmp, "brain")
+            os.makedirs(brain_dir, exist_ok=True)
+            with self.assertRaises(ValueError):
+                _write_transcript_jsonl(brain_dir, "../../golden-escape", [])
+            with self.assertRaises(ValueError):
+                _write_transcript_jsonl(brain_dir, "/tmp/outside_escape", [])
 
         # 3. /tmp 與 /example 下的合成路徑必須放行
         for ok_path in ("/tmp/synthetic-worktree/app", "/example/workspace/demo"):
@@ -672,12 +842,16 @@ class ClassifierGoldenCorpusTests(unittest.TestCase):
                             cpc = exp["continue_prompt_check"]
                             pos = rp._has_positive_continue_fix_intent(cpc["prompt"])
                             self.assertEqual(pos, cpc["expected_positive_intent"])
-                            _, attached = rp.build_effective_continue_prompt(
+                            effective_prompt, attached = rp.build_effective_continue_prompt(
                                 item,
                                 cpc["prompt"],
                                 cross_vendor_review=cpc.get("cross_vendor_flag", False),
                             )
                             self.assertEqual(attached, cpc["expected_cross_vendor_attached"])
+                            self.assertEqual(
+                                rp.CROSS_VENDOR_REVIEW_TAG in effective_prompt,
+                                cpc["expected_cross_vendor_attached"],
+                            )
 
                     else:
                         now_epoch = rp.parse_iso_epoch(case["now_iso"])

@@ -126,9 +126,9 @@ Used for Families 7–8 (and any multi-conversation interaction). Materializes m
 
 `validate_golden_corpus()` in `tests/test_golden_corpus.py` fails closed on every test run if any fixture violates repository hygiene:
 
-- **Unique, slugified case IDs**: Every `id` must match `^[a-z0-9][a-z0-9_-]{3,63}$` with zero duplicates.
-- **Strict key allowlists**: Unknown JSON fields (e.g., a misspelled `"expect"` or `"transcripts"` in `"leaf"` mode) raise `ValueError` immediately rather than silently passing.
-- **Synthetic paths only (`/tmp` and `/example`)**: Any absolute host path outside `/tmp` or `/example` (including macOS/Linux/Windows user home paths, `~/` shortcuts, `.gemini` / `.antigravity-anchors` references, `file://` URIs outside `/tmp` or `/example`, and `/tmp/..` path-traversal bypasses) is rejected.
+- **Unique, slugified case IDs and safe synthetic CIDs**: Every `id` must match `^[a-z0-9][a-z0-9_-]{3,63}$` with zero duplicates, and every conversation/relay/operation ID must match `^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$` without `..` (blocking `os.path.join` traversal out of `TemporaryDirectory()`).
+- **Strict key allowlists and strict JSON loading**: Duplicate JSON keys, non-finite constants (`NaN`/`Infinity`), invalid `run_state`/`runState` or ISO timestamps, and unknown JSON fields (e.g., a misspelled `"expect"` or `"transcripts"` in `"leaf"` mode) raise `ValueError` immediately rather than silently passing.
+- **Synthetic paths only (`/tmp` and `/example`)**: Any absolute host path outside `/tmp` or `/example` (including macOS/Linux/Windows user home paths, `//` multi-slash paths, `../` relative traversals, bracketed/CJK-punctuated paths, `~/` shortcuts, `.gemini` / `.antigravity-anchors` references, case-insensitive `file://` / `file://localhost/` URIs, percent-encoded `%2e%2e` segments, and `/tmp/..` traversal bypasses) is rejected. `workspace_path` must be a non-empty string inside `/tmp` or `/example`.
 - **No real conversation UUIDs or tokens**: Canonical 36-character hex UUIDs (`8-4-4-4-12`) and credential/token prefixes are rejected so real `.jsonl` transcripts are never accidentally committed.
 
 ---
