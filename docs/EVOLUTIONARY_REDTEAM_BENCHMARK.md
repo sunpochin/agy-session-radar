@@ -60,7 +60,7 @@ All 244 JSON fixtures live in [`tests/fixtures/evolutionary_redteam_corpus.json`
 
 - `radar_html.CSP_POLICY` intact.
 - `validate_max_retries(5.0) == 5`, `validate_max_retries("+2") == 2`, `validate_max_retries(" 4 ") == 4`.
-- `process_hook_bytes(..., fallback_event=None)` supported; `--hint` and `--host` last-wins tests preserved; single flat alternation regex test preserved.
+- `process_hook_bytes(..., fallback_event=None)` supported; CLI rejects conflicting `--host` via `_RejectConflictingOptionAction` while fallback `_extract_raw_argv_option` preserves last-wins and `test_hook_adapter.py:1565` continues passing; single flat alternation regex test preserved.
 - File mode check rejects `S_IWOTH` while preserving `S_IWGRP`.
 - `radar_transcript.__all__` parity preserved (no extra module-level helpers added).
 

@@ -102,8 +102,8 @@ def _sanitize_for_json(obj: Any, _seen: Optional[set] = None) -> Any:
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
-        # 避免 Python 3.11+ int_max_str_digits (4300) 在序列化超大整數時觸發 ValueError
-        return max(-(10**9), min(10**9, obj))
+        # 避免 Python 3.11+ int_max_str_digits (4300) 在序列化超大整數時觸發 ValueError，同時保留奈秒時間戳與大位元組數
+        return max(-(10**100), min(10**100, obj))
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else 0.0
     if isinstance(obj, str):
@@ -228,7 +228,10 @@ def _format_scope_args(
     if not isinstance(max_age_hours, bool):
         age_val = _safe_float(max_age_hours, float(DEFAULT_MAX_AGE_HOURS))
         is_neg_zero = age_val == 0.0 and math.copysign(1.0, age_val) < 0
-        if math.isfinite(age_val) and not is_neg_zero and 0.0 <= age_val <= 1_000_000.0:
+        if math.isfinite(age_val) and not is_neg_zero and -1_000_000.0 <= age_val < 0.0:
+            # CLI 將任何 <= 0 的 --max-age-hours 視為停用時間窗；正規化為 0 避免漏掉旗標後退回預設 72h
+            parts.append("--max-age-hours 0")
+        elif math.isfinite(age_val) and not is_neg_zero and 0.0 <= age_val <= 1_000_000.0:
             if age_val != DEFAULT_MAX_AGE_HOURS:
                 # 使用無損 str(age_val) 而非 :g，避免超過 6 位有效數字的浮點數（如 1000.004）被截斷縮短掃描視窗
                 age_str = str(int(age_val)) if age_val.is_integer() else str(age_val)
@@ -277,6 +280,9 @@ def _is_safe_script_cmd(script_cmd: Any) -> bool:
             elif ch == "\\" and quote == '"' and i + 1 < n:
                 i += 2
                 continue
+            elif quote == '"' and ch in ("$", "`"):
+                # POSIX shell 在雙引號內仍會展開 $(...)、反引號與 $VAR，必須明確拒絕
+                return False
             i += 1
             continue
         if ch in ("'", '"'):
@@ -286,9 +292,7 @@ def _is_safe_script_cmd(script_cmd: Any) -> bool:
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "#" or _SHELL_META_OUTSIDE_QUOTE_RE.search(ch):
-            return False
-        if ch == "$" and i + 1 < n and stripped[i + 1] == "(":
+        if ch in ("#", "$", "`") or _SHELL_META_OUTSIDE_QUOTE_RE.search(ch):
             return False
         i += 1
     if quote is not None:
@@ -1107,7 +1111,7 @@ _DASHBOARD_JS = r"""
     var cat = session.category || "";
     if (filterKey === "ALL") return true;
     if (filterKey === "ACTIVE") return cat !== "DONE";
-    if (filterKey === "AUTO_RESUMABLE") return AUTO_RESUMABLE[cat] === true;
+    if (filterKey === "AUTO_RESUMABLE") return AUTO_RESUMABLE[cat] === true && session.stalled_loop !== true;
     if (filterKey === "CONFLICTS") return Boolean(session.has_conflicts);
     if (filterKey === "RUNNING_DONE") return cat === "RUNNING" || cat === "DONE";
     return cat === filterKey;
@@ -1669,6 +1673,8 @@ def render_fleet_html(
                 "category": cat,
                 "lineage_depth": depth,
                 "has_conflicts": bool(peers),
+                # 同步序列化斷路器狀態，讓前端 Auto-Resumable 篩選與頂端膠囊計數一致排除 STALLED_LOOP
+                "stalled_loop": bool(is_stalled),
                 "search_blob": " ".join(t for t in search_tokens if t).lower(),
             }
         )

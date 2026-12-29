@@ -50,7 +50,7 @@ _CG_ANCHOR_CMD_LINE_RE = re.compile(
     r"^(?:python3?\s+(?:-[A-Za-z]+\s+)*)?(?:'[^']*anchor\.py'|\"[^\"]*anchor\.py\"|[^\s'\"]*anchor\.py)\s+read-ref\s+[0-9a-fA-F]{64}(?:\s|$)"
 )
 _STRICT_ISO_EPOCH_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:0\d|1[0-4]):[0-5]\d)$"
 )
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$", re.ASCII)
 _CG_STEP_LABELS = frozenset(
@@ -224,7 +224,7 @@ def _parse_iso_epoch(ts: Any) -> float:
     if not _STRICT_ISO_EPOCH_RE.fullmatch(ts):
         return 0.0
     try:
-        clean = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+        clean = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
         dt = datetime.fromisoformat(clean)
         # 拒絕無時區資訊的 naive ISO 時間戳，避免不同機器時區解讀差異造成重試視窗漂移
         if dt.tzinfo is None:
@@ -417,17 +417,46 @@ def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
     return body
 
 
+_HUMAN_STOP_OVERRIDE_RE = re.compile(
+    r"(?i)(?:^|[\r\n])[\s>*_-]*(?:stop\b|wait\s+for\b|do\s+not\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
+)
+_EXPLICIT_OVERRIDE_MARKER_RE = re.compile(
+    r"(?:\bSTOP!|\bWAIT!|\bHOLD\s+ON\b|\bHUMAN\s+OVERRIDE\b|暫停[！!]|停下[！!]|\bhuman\s+override\b|\bactually\s+stop\b)",
+)
+
+
+def _extract_event_content_text(obj: Dict[str, Any]) -> str:
+    """從字串或 list 多模態區塊型態的 transcript 事件內容安全擷取純文字，供種子提示詞判斷共用。"""
+    raw_content = obj.get("content")
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: List[str] = []
+        for blk in raw_content:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+            elif isinstance(blk, str):
+                parts.append(blk)
+        return "\n".join(parts)
+    return ""
+
+
 def _matches_builtin_auto_continue_seed(norm_text: str) -> bool:
     if not norm_text:
         return True
     if norm_text == _AUTO_CONTINUE_PROMPT_PREFIX:
         return True
-    # 若自動前綴後附加了非制式真人覆寫指示（如 STOP!），不可憑子字串 handoff_session.py / .antigravity-anchors 吞掉真人介入
+    # 僅在自動交接摘要／跨廠商標記之前的指令開頭檢查明確真人暫停覆寫，避免任務描述含 stop / cancel / do not 誤重置斷路器
     if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX):
-        lower_tail = norm_text[len(_AUTO_CONTINUE_PROMPT_PREFIX):].lower()
-        for human_stop_kw in ("stop", "wait for", "do not", "hold on", "pause", "human override", "cancel", "abort", "暫停", "停下", "先別", "等我", "不要"):
-            if human_stop_kw in lower_tail:
-                return False
+        tail = norm_text[len(_AUTO_CONTINUE_PROMPT_PREFIX):]
+        marker_positions = [
+            tail.find(m)
+            for m in (_AUTO_HANDOFF_SUMMARY_MARKER, _AUTO_CROSS_VENDOR_TAG, "handoff_session.py", ".antigravity-anchors")
+            if tail.find(m) != -1
+        ]
+        head_before_marker = tail[: min(marker_positions)] if marker_positions else tail
+        if _HUMAN_STOP_OVERRIDE_RE.search(head_before_marker) or _EXPLICIT_OVERRIDE_MARKER_RE.search(tail):
+            return False
         if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_HANDOFF_SUMMARY_MARKER):
             return True
         if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_CROSS_VENDOR_TAG):
@@ -582,18 +611,18 @@ class LineageIndex:
                 if prev_bnd is not None
                 else -1.0
             )
-            # 僅當具雜湊檔名校驗或時間戳較新且未降級既有雜湊綁定時才更新 _bindings_by_child
-            if prev_bnd is None or (file_skey and ts_opt >= (prev_ts or 0.0)) or (
-                not getattr(self, "_verified_binding_children", set()).__contains__(spawned)
-                and ts_opt > (prev_ts or 0.0)
-            ):
+            if not hasattr(self, "_verified_binding_children"):
+                self._verified_binding_children: Set[str] = set()
+            already_verified = spawned in self._verified_binding_children
+            # 具檔名雜湊校驗之 binding 不論檔案讀取順序為何，皆須無條件覆蓋未驗證 binding 並鎖定 verified 集合
+            if file_skey:
+                if prev_bnd is None or not already_verified or ts_opt >= (prev_ts or 0.0):
+                    self._bindings_by_child[spawned] = bnd
+                self._verified_binding_children.add(spawned)
+            elif not already_verified and (prev_bnd is None or ts_opt > (prev_ts or 0.0)):
                 self._bindings_by_child[spawned] = bnd
-                if file_skey:
-                    if not hasattr(self, "_verified_binding_children"):
-                        self._verified_binding_children: Set[str] = set()
-                    self._verified_binding_children.add(spawned)
             # 未通過 binding-cid-<24hex> 檔名雜湊校驗之任意檔名綁定降級 priority=1，不得蓋過正式雜湊綁定
-            if not file_skey and spawned in getattr(self, "_verified_binding_children", set()):
+            if not file_skey and spawned in self._verified_binding_children:
                 return
             self._add_edge(
                 LineageEdge(
@@ -832,16 +861,8 @@ def _scan_transcript_window_for_user_explicit(
                 return True
             if obj.get("auto_resume") is True:
                 return False
-            raw_content = obj.get("content")
-            if isinstance(raw_content, list):
-                text_parts: List[str] = []
-                for blk in raw_content:
-                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
-                        text_parts.append(blk["text"])
-                    elif isinstance(blk, str):
-                        text_parts.append(blk)
-                raw_content = "\n".join(text_parts)
-            if not isinstance(raw_content, str) or not _extract_user_request_body(raw_content):
+            raw_content = _extract_event_content_text(obj)
+            if not raw_content or not _extract_user_request_body(raw_content):
                 return False
             events_out.append(obj)
             if incoming_edge is None:
@@ -999,7 +1020,7 @@ def has_new_user_explicit_message(
         return True
     return any(
         not _is_auto_resume_seed_prompt(
-            ev.get("content") if isinstance(ev.get("content"), str) else "",
+            _extract_event_content_text(ev),
             incoming_edge,
         )
         for ev in user_explicit_events
@@ -1083,28 +1104,52 @@ def compute_retry_depth(
         umsg_cache[cache_key] = res
         return res
 
-    def _walk_depth(cur_cid: str, visited: Set[str], hops_left: int) -> int:
+    memo_depth: Dict[str, Tuple[int, int]] = {}
+    steps_left = [max(512, MAX_LINEAGE_WALK_HOPS * 8)]
+
+    def _walk_depth(cur_cid: str, visited: Set[str], hops_left: int) -> Tuple[int, bool]:
+        """回傳 (最大深度, 是否命中環路回邊)；無環節點採含 hops_left 上界的記憶化，避免截斷結果污染更深查詢。"""
         if hops_left <= 0:
-            return 0
+            return 0, False
+        if steps_left[0] <= 0:
+            # 步數耗盡代表遇到超密或對抗性鑽石 DAG，保守回傳上限以確保斷路器攔截
+            return MAX_LINEAGE_WALK_HOPS, True
+        steps_left[0] -= 1
+        cached = memo_depth.get(cur_cid)
+        if cached is not None:
+            cached_depth, cached_hops = cached
+            if cached_depth < cached_hops or hops_left <= cached_hops:
+                return min(hops_left, cached_depth), False
         edges = lineage_index.parent_edges_for(cur_cid)
         if not edges:
-            return 0
+            memo_depth[cur_cid] = (0, hops_left)
+            return 0, False
         best_depth = 0
+        hit_cycle = False
         for edge in edges:
             if _has_user_msg(cur_cid, edge):
                 continue
             parent_cid = _as_valid_cid(edge.parent_cid)
-            if not parent_cid or parent_cid in visited:
+            if not parent_cid:
+                continue
+            if parent_cid in visited:
+                hit_cycle = True
                 continue
             parent_cat = _category_for_ancestor(parent_cid)
             if parent_cat not in PAUSED_LOOP_STATES:
                 continue
-            sub_d = 1 + _walk_depth(parent_cid, visited | {parent_cid}, hops_left - 1)
-            if sub_d > best_depth:
-                best_depth = sub_d
-        return best_depth
+            sub_d, sub_cycle = _walk_depth(parent_cid, visited | {parent_cid}, hops_left - 1)
+            if sub_cycle:
+                hit_cycle = True
+            cand_d = 1 + sub_d
+            if cand_d > best_depth:
+                best_depth = cand_d
+        if not hit_cycle:
+            memo_depth[cur_cid] = (best_depth, hops_left)
+        return best_depth, hit_cycle
 
-    return _walk_depth(cid, {cid}, MAX_LINEAGE_WALK_HOPS)
+    depth_val, _ = _walk_depth(cid, {cid}, MAX_LINEAGE_WALK_HOPS)
+    return min(MAX_LINEAGE_WALK_HOPS, depth_val)
 
 
 def annotate_retry_depths(

@@ -392,7 +392,9 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
                 sep = nl
             else:
                 sep = nl if nl < cr else cr
-            raw_bytes = raw_bytes[sep + 1 :] if sep != -1 else b""
+            # 遇 CRLF 須完整跳過兩個位元組，避免殘留開頭 LF 導致 step_count 多算 1
+            step = 2 if (sep != -1 and raw_bytes[sep : sep + 2] == b"\r\n") else 1
+            raw_bytes = raw_bytes[sep + step :] if sep != -1 else b""
         # 僅依 \r\n / \r / \n 切分 JSONL，避免未轉義 \u2028/\u2029/\x85 撕裂單行 JSON 造成跨模組 split-brain
         lines = [ln for ln in re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))]
         if lines and lines[-1] == "":
@@ -480,7 +482,10 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
             continue
         try:
             st_l = os.lstat(p)
-        except OSError:
+        except (OSError, UnicodeEncodeError, ValueError):
+            # 檔名含孤立 surrogate 等無效 Unicode 時 fail-closed，避免例外逃逸中斷掃描或降級讀取 anchor_path
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
             continue
         if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
             if key == "snapshot_path":
@@ -519,17 +524,27 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
             continue
         headings = list(_SEC5_HEADING_RE.finditer(txt))
         if headings:
-            # 彙整所有符合的 Section 5 區段，防止先出現的淺層 `# 5. Note` / `# 6. Tail` 遮蔽後方真正安全閘門
+            # 單次線性掃描並跳過已被前一個 Section 5 區段覆蓋的內層標題，杜絕重複切片造成的 O(N^2) CPU 與記憶體放大 DoS
             sections: List[str] = []
+            covered_end = 0
+            emitted_len = 0
             for h in headings:
+                if h.start() < covered_end:
+                    continue
                 h_level = len(h.group(1))
-                sec = txt[h.start():]
+                search_from = h.start() + 1
                 next_sec = re.search(
                     rf"(?m)^ {{0,3}}#{{1,{h_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-                    sec[1:],
+                    txt[search_from:],
                     re.IGNORECASE,
                 )
-                sections.append(sec[: next_sec.start() + 1] if next_sec else sec)
+                end_idx = (search_from + next_sec.start()) if next_sec else len(txt)
+                chunk = txt[h.start():end_idx]
+                sections.append(chunk)
+                emitted_len += len(chunk)
+                covered_end = end_idx
+                if emitted_len > MAX_RPC_BYTES:
+                    return _ANCHOR_TRUNCATED_SENTINEL
             return "\n".join(sections)
         return txt
     return ""

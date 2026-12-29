@@ -146,7 +146,6 @@ _ANSI_CSI_RE = re.compile(
 _ANSI_C_QUOTE_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'")
 _IFS_VAR_RE = re.compile(r"\$\{IFS(?::[^}]*)?\}|\$IFS(?![A-Za-z0-9_])")
 _SQL_LINE_COMMENT_RE = re.compile(r"(?:--[^\r\n]*|#[^\r\n]*)")
-_MYSQL_COND_COMMENT_RE = re.compile(r"/\*!\d+([\s\S]*?)\*/")
 _MAX_CMD_ARG_COMBOS = 32
 _MAX_REGEX_REPEATING_BRANCH_PATHS = 4
 _MAX_REGEX_REPEATING_TRAILING_NULLABLE = 1
@@ -1855,6 +1854,33 @@ def _strip_invisible_for_matching(text: str) -> str:
     return "".join(out)
 
 
+def _unwrap_mysql_conditional_comments(text: str) -> str:
+    """單次線性掃描展開 MySQL 條件註解（含無版號 /*!TABLE*/），防堵未閉合 /*!1 重複回溯至 EOF 的 O(N^2) ReDoS。"""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        pos = text.find("/*!", i)
+        if pos == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        j = pos + 3
+        while j < n and "0" <= text[j] <= "9":
+            j += 1
+        end = text.find("*/", j)
+        if end == -1:
+            # 未閉合條件註解僅會延伸至 EOF，直接以單次線性取代移除後續 /*! 開頭並結束，杜絕重複 find("*/") 退化為 O(N^2)
+            out.append(" ")
+            out.append(re.sub(r"/\*!\d*", " ", text[j:]))
+            break
+        out.append(" ")
+        out.append(text[j:end])
+        out.append(" ")
+        i = end + 2
+    return "".join(out)
+
+
 def _normalize_shell_quotes_for_matching(text: str) -> str:
     """僅展開 ${IFS} 並移除 shell 引號／反斜線跳脫，保留 CLI 長旗標 `--hard` 等字樣以免被 SQL 註解規則誤刪。"""
     expanded = _IFS_VAR_RE.sub(" ", text)
@@ -1921,9 +1947,9 @@ def _append_candidate_string(results: List[str], value: str) -> None:
     nfkc = unicodedata.normalize("NFKC", stripped)
     if nfkc != stripped and nfkc != value:
         results.append(nfkc)
-    # 額外保留 MySQL /*!50000...*/ 條件註解內文副本，避免 /*...*/ 轉空白誤刪 SQL 關鍵字
+    # 額外保留 MySQL /*!50000...*/ 與無版號 /*!TABLE*/ 條件註解內文副本，避免 /*...*/ 轉空白誤刪 SQL 關鍵字
     if "/*!" in nfkc:
-        mysql_unwrapped = _MYSQL_COND_COMMENT_RE.sub(r" \1 ", nfkc)
+        mysql_unwrapped = _unwrap_mysql_conditional_comments(nfkc)
         if mysql_unwrapped not in results:
             results.append(mysql_unwrapped)
         mysql_norm = _normalize_shell_and_sql_for_matching(mysql_unwrapped)
@@ -1931,12 +1957,31 @@ def _append_candidate_string(results: List[str], value: str) -> None:
             results.append(mysql_norm)
     if "$'" in nfkc:
         ansi_decoded = _decode_ansi_c_quotes_for_matching(nfkc)
-        ansi_shell_norm = _normalize_shell_quotes_for_matching(ansi_decoded)
-        if ansi_shell_norm and ansi_shell_norm not in results:
-            results.append(ansi_shell_norm)
-        ansi_norm = _normalize_shell_and_sql_for_matching(ansi_decoded)
-        if ansi_norm and ansi_norm not in results:
-            results.append(ansi_norm)
+        # 解碼後的 ANSI-C 字串仍須完整執行隱形字元／ANSI／退格與同形字摺疊，防堵 $'r\u200bm' 與 git $'\u0441lean'
+        ansi_stripped = _strip_invisible_for_matching(ansi_decoded)
+        ansi_nfkc = unicodedata.normalize("NFKC", ansi_stripped)
+        ansi_variants = [ansi_decoded, ansi_stripped, ansi_nfkc]
+        if any(ch != " " and unicodedata.category(ch) == "Zs" for ch in ansi_decoded):
+            ansi_zs_rm = "".join(
+                ch for ch in ansi_decoded if ch == " " or unicodedata.category(ch) != "Zs"
+            )
+            ansi_variants.append(_strip_invisible_for_matching(ansi_zs_rm))
+        ansi_folded = _fold_denylist_text(ansi_nfkc)
+        if ansi_folded != ansi_nfkc:
+            ansi_variants.append(ansi_folded)
+        if "\u04cf" in ansi_nfkc:
+            ansi_variants.append(_fold_denylist_text(ansi_nfkc.replace("\u04cf", "i")))
+        for av in ansi_variants:
+            if not av:
+                continue
+            if av not in results:
+                results.append(av)
+            av_shell = _normalize_shell_quotes_for_matching(av)
+            if av_shell and av_shell not in results:
+                results.append(av_shell)
+            av_norm = _normalize_shell_and_sql_for_matching(av)
+            if av_norm and av_norm not in results:
+                results.append(av_norm)
     if "--" in nfkc:
         shell_norm = _normalize_shell_quotes_for_matching(nfkc)
         if shell_norm and shell_norm not in results:
@@ -1962,12 +2007,13 @@ def _append_candidate_string(results: List[str], value: str) -> None:
             results.append(palochka_i)
 
 
-def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
-    """以簡單引號感知線性切分 shell 管線／串接段落，避免 shlex 拋出例外或觸發正則回溯。"""
-    segments: List[List[str]] = []
+def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]]]:
+    """以簡單引號感知線性切分 shell 管線／串接段落並保留前導分隔符，避免把 `;` 或 `&&` 誤判為 pipe `|`。"""
+    segments: List[Tuple[str, List[str]]] = []
     cur_tokens: List[str] = []
     buf: List[str] = []
     quote: Optional[str] = None
+    prev_sep = ""
     i = 0
     n = len(cmd)
 
@@ -1976,11 +2022,13 @@ def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
             cur_tokens.append("".join(buf))
             buf.clear()
 
-    def _flush_seg() -> None:
+    def _flush_seg(next_sep: str) -> None:
+        nonlocal prev_sep
         _flush_tok()
         if cur_tokens:
-            segments.append(cur_tokens.copy())
+            segments.append((prev_sep, cur_tokens.copy()))
             cur_tokens.clear()
+        prev_sep = next_sep
 
     while i < n:
         ch = cmd[i]
@@ -2004,14 +2052,15 @@ def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
             i += 2
             continue
         if ch in (";", "\n", "|"):
-            _flush_seg()
             if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
+                _flush_seg("||")
                 i += 2
                 continue
+            _flush_seg(ch)
             i += 1
             continue
         if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
-            _flush_seg()
+            _flush_seg("&&")
             i += 2
             continue
         if ch.isspace():
@@ -2020,34 +2069,154 @@ def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
             continue
         buf.append(ch)
         i += 1
-    _flush_seg()
+    _flush_seg("")
     return segments
 
 
-def _matches_destructive_shell_semantics(candidates: Sequence[str]) -> bool:
-    """線性檢查 destructive-guard 旗標語意（rm -R/-f 亂序、git -C/-c/--no-pager、supabase/vercel 旗標與 base64|sh）。"""
+def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
+    """保留既有純段落切分介面，內部委派含分隔符版本避免重複邏輯。"""
+    return [tokens for _, tokens in _split_shell_segments_with_sep_linear(cmd)]
+
+
+def _enabled_destructive_families(patterns: Sequence[str]) -> frozenset[str]:
+    """依策略實際宣告的 deny 樣式精準啟用語意檢查家族，避免自訂單一 rm 規則連帶封鎖 git/vercel/supabase。"""
+    enabled: set[str] = set()
+    for pat in patterns:
+        if "rm\\s+-" in pat or "\\brm\\b" in pat:
+            enabled.add("rm")
+        if "reset\\s+--hard" in pat:
+            enabled.add("git_reset")
+        if "clean\\s+-" in pat:
+            enabled.add("git_clean")
+        if "supabase\\s+db" in pat:
+            enabled.add("supabase")
+        if "vercel\\s+deploy" in pat:
+            enabled.add("vercel")
+        if "base64" in pat or "xxd" in pat or ("\\|" in pat and "sh" in pat):
+            enabled.add("pipe_shell")
+    # 內建 destructive-guard 同時含完整五大破壞性樣式時一併啟用 base64|sh 管線語意防護
+    if {"rm", "git_reset", "git_clean", "supabase", "vercel"}.issubset(enabled):
+        enabled.add("pipe_shell")
+    return frozenset(enabled)
+
+
+def _extract_command_substitutions(text: str) -> List[str]:
+    """有界線性擷取 $(...) 與反引號內層子命令，僅供 destructive-guard 語意檢查副本使用。"""
+    subs: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0 and j - 1 > i + 2:
+                subs.append(text[i + 2:j - 1])
+            i = j
+            continue
+        if text[i] == "`":
+            end = text.find("`", i + 1)
+            if end != -1 and end > i + 1:
+                subs.append(text[i + 1:end])
+                i = end + 1
+                continue
+        i += 1
+    return subs
+
+
+def _matches_destructive_shell_semantics(
+    candidates: Sequence[str],
+    enabled_families: Optional[frozenset[str]] = None,
+    _depth: int = 0,
+) -> bool:
+    """線性檢查 destructive-guard 旗標語意（依家族門控，支援 env/sudo 帶值旗標、git -C/path、$(...) 與 sh -c）。"""
+    if _depth > 4:
+        return False
+    families = (
+        enabled_families
+        if enabled_families is not None
+        else frozenset({"rm", "git_reset", "git_clean", "supabase", "vercel", "pipe_shell"})
+    )
+    if not families:
+        return False
+    sudo_value_flags = frozenset({"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t"})
+    env_value_flags = frozenset({"-u", "-C", "-S"})
     for cand in candidates:
-        segments = _split_shell_segments_linear(cand)
+        for sub_cmd in _extract_command_substitutions(cand):
+            if _matches_destructive_shell_semantics([sub_cmd], families, _depth + 1):
+                return True
+        segments = _split_shell_segments_with_sep_linear(cand)
         prev_was_decoder = False
-        for tokens in segments:
+        for prev_sep, tokens in segments:
+            # 僅單一管線 `|` 會將解碼輸出導向 shell；遇 `;`、`&&`、`||` 或換行必須重置解碼狀態
+            if prev_sep != "|":
+                prev_was_decoder = False
             if not tokens:
                 prev_was_decoder = False
                 continue
-            # 略過 env / command / builtin 等常見薄包裝指令
+            # 略過 env VAR=val、sudo -u root、command/builtin/exec/nohup 等常見包裝與賦值
             idx = 0
-            while idx < len(tokens) and tokens[idx] in ("env", "command", "builtin", "sudo"):
-                idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                base_tok = os.path.basename(tok)
+                if base_tok == "env":
+                    idx += 1
+                    while idx < len(tokens):
+                        et = tokens[idx]
+                        if et in env_value_flags:
+                            idx += 2
+                        elif et.startswith("-"):
+                            idx += 1
+                        elif "=" in et and not et.startswith("="):
+                            idx += 1
+                        else:
+                            break
+                    continue
+                if base_tok == "sudo":
+                    idx += 1
+                    while idx < len(tokens):
+                        st = tokens[idx]
+                        if st in sudo_value_flags:
+                            idx += 2
+                        elif st.startswith("-"):
+                            idx += 1
+                        else:
+                            break
+                    continue
+                if base_tok in ("command", "builtin", "exec", "nohup"):
+                    idx += 1
+                    while idx < len(tokens) and tokens[idx].startswith("-"):
+                        idx += 1
+                    continue
+                break
             if idx >= len(tokens):
                 prev_was_decoder = False
                 continue
             cmd = os.path.basename(tokens[idx])
             args = tokens[idx + 1:]
 
-            if prev_was_decoder and cmd in ("sh", "bash", "zsh", "dash"):
+            if "pipe_shell" in families and prev_was_decoder and cmd in ("sh", "bash", "zsh", "dash"):
                 return True
             prev_was_decoder = cmd in ("base64", "xxd")
 
-            if cmd == "rm":
+            # 遞迴檢查 sh/bash/zsh/dash -c '<body>' 內層指令
+            if cmd in ("sh", "bash", "zsh", "dash"):
+                for ai, at in enumerate(args):
+                    if at == "-c" and ai + 1 < len(args):
+                        if _matches_destructive_shell_semantics([args[ai + 1]], families, _depth + 1):
+                            return True
+                        break
+                    if at.startswith("-") and not at.startswith("--") and "c" in at[1:] and ai + 1 < len(args):
+                        if _matches_destructive_shell_semantics([args[ai + 1]], families, _depth + 1):
+                            return True
+                        break
+
+            if cmd == "rm" and "rm" in families:
                 has_r = False
                 has_f = False
                 for tok in args:
@@ -2065,29 +2234,45 @@ def _matches_destructive_shell_semantics(candidates: Sequence[str]) -> bool:
                             has_f = True
                 if has_r and has_f:
                     return True
-            elif cmd == "git":
+            elif cmd == "git" and ("git_reset" in families or "git_clean" in families):
                 j = 0
                 while j < len(args):
                     a = args[j]
                     if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
                         j += 2
                         continue
-                    if a.startswith(("--git-dir=", "--work-tree=", "--namespace=", "--no-pager", "--paginate", "-P")):
+                    if (
+                        (a.startswith("-C") and len(a) > 2)
+                        or (a.startswith("-c") and len(a) > 2)
+                        or a.startswith(
+                            (
+                                "--git-dir=",
+                                "--work-tree=",
+                                "--namespace=",
+                                "--no-pager",
+                                "--paginate",
+                                "--no-optional-locks",
+                                "--bare",
+                                "-P",
+                                "-p",
+                            )
+                        )
+                    ):
                         j += 1
                         continue
                     break
                 if j < len(args):
                     sub = args[j]
                     sub_args = args[j + 1:]
-                    if sub == "reset" and "--hard" in sub_args:
+                    if sub == "reset" and "git_reset" in families and "--hard" in sub_args:
                         return True
-                    if sub == "clean":
+                    if sub == "clean" and "git_clean" in families:
                         for sa in sub_args:
                             if sa == "--":
                                 break
                             if sa == "--force" or (sa.startswith("-") and not sa.startswith("--") and "f" in sa[1:]):
                                 return True
-            elif cmd == "supabase":
+            elif cmd == "supabase" and "supabase" in families:
                 j = 0
                 while j < len(args):
                     a = args[j]
@@ -2100,7 +2285,7 @@ def _matches_destructive_shell_semantics(candidates: Sequence[str]) -> bool:
                     break
                 if j + 1 < len(args) and args[j] == "db" and args[j + 1] in ("reset", "push"):
                     return True
-            elif cmd == "vercel":
+            elif cmd == "vercel" and "vercel" in families:
                 j = 0
                 while j < len(args):
                     a = args[j]
@@ -2186,6 +2371,7 @@ def _extract_input_strings(
             # 針對 {"cmd": "rm", "args": ["-rf", "/", 0]} 或巢狀 args 鍵合成有界 cmd × args 視圖；超過預算一律 fail-closed
             cmd_views: List[List[str]] = []
             arg_views: List[List[str]] = []
+            has_cmd_key = any(isinstance(k, str) and k.lower() in _COMMAND_FIELD_NAMES for k in current.keys())
             for k, v in current.items():
                 if not isinstance(k, str):
                     continue
@@ -2198,14 +2384,14 @@ def _extract_input_strings(
                     leaves = _collect_string_leaves(v, max_depth=max_depth, max_nodes=max_nodes)
                     if leaves:
                         arg_views.append(leaves)
-                elif isinstance(v, (dict, list, tuple)):
-                    # 僅當兄弟層已有命令鍵時，額外蒐集巢狀子物件內的 args 欄位
+                elif has_cmd_key and isinstance(v, (dict, list, tuple)):
+                    # 僅當兄弟層確實存在命令鍵時才蒐集巢狀子物件內的 args 欄位，超深分支採 continue 避免跳過同層後續兄弟
                     sub_stack: List[Tuple[Any, int]] = [(v, depth + 1)]
                     sub_seen = 0
                     while sub_stack:
                         sn, sd = sub_stack.pop()
                         if sd > max_depth:
-                            break
+                            continue
                         sub_seen += 1
                         if sub_seen > max_nodes:
                             break
@@ -2344,15 +2530,15 @@ def evaluate_policy_decision(
                     rule_id="policy_denied_input_pattern",
                 )
 
-        # 當策略包含 destructive-guard 關鍵樣式時，啟用線性語意檢查以涵蓋亂序旗標、git -C 空白路徑與 base64|sh
-        if any("reset\\s+--hard" in p or "rm\\s+-" in p for p in valid_policy.denied_input_patterns):
-            if _matches_destructive_shell_semantics(input_strings):
-                return HookDecision(
-                    action="deny",
-                    reason=f"Tool '{tool_name}' input matched destructive shell guard.",
-                    remediation=hint or "Remove restricted arguments or obtain explicit manual approval.",
-                    rule_id="policy_denied_input_pattern",
-                )
+        # 僅依策略實際宣告之樣式家族啟用線性語意檢查，避免自訂單一規則誤攔無關指令
+        enabled_families = _enabled_destructive_families(valid_policy.denied_input_patterns)
+        if enabled_families and _matches_destructive_shell_semantics(input_strings, enabled_families):
+            return HookDecision(
+                action="deny",
+                reason=f"Tool '{tool_name}' input matched destructive shell guard.",
+                remediation=hint or "Remove restricted arguments or obtain explicit manual approval.",
+                rule_id="policy_denied_input_pattern",
+            )
 
         if tool_name in valid_policy.ask_tools or (folded_tool_candidates & ask_folded):
             return HookDecision(
@@ -2692,10 +2878,14 @@ def process_hook_bytes(
         return (code, payload, decision)
 
     decision = evaluate_policy_decision(normalized, effective_policy)
-    # 僅在呼叫端顯式釘選 fallback_event 時才將失敗決策鎖回 safe_fallback；保留未傳 fallback_event 的既有 Stop 寬鬆降級契約
-    response_event: Union[NormalizedHookEvent, str] = (
-        safe_fallback if (fallback_event is not None and decision.fail_closed) else normalized
-    )
+    # PreToolUse 失敗絕不可因外部釘選 fallback_event="SessionStart" 而降級為 noop；
+    # 僅在非 PreToolUse 且顯式釘選 fallback_event 時才鎖回 safe_fallback（保留既有 PreToolUse 釘選保護）。
+    if decision.fail_closed and normalized.event == "PreToolUse":
+        response_event: Union[NormalizedHookEvent, str] = normalized
+    elif fallback_event is not None and decision.fail_closed:
+        response_event = safe_fallback
+    else:
+        response_event = normalized
     code, payload = render_host_response(validated_host, response_event, decision)
     return (code, payload, decision)
 

@@ -127,12 +127,12 @@ _SECRET_KEY_NAMES = (
 _SECRET_KEY_PREFIX = r"(?i)(" + _SECRET_KEY_NAMES + r")"
 _SEP_PATTERN = r"(?:[:=]|%3[Dd]|\\u003[AaDd])"
 _SEP_WS_PATTERN = r"(?:\\t|\s)*"
-# 允許 JSON \t 與跳脫引號（\"...\"）搭配，且禁止未逸出 " 吞掉跳脫 \" 的反斜線而提前結束
+# 允許 JSON \t 與鍵值不同跳脫層數（例如 {"password":\"...\"}、\\\"password\\\":\\\"...\\\"），以線性掃描比對配對結尾引號
 _SECRET_KV_ESCAPED_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'\\"(?:\\[^"]|[^\\\r\n])*(?:\\"|[\r\n]|\Z)'
+    _SECRET_KEY_PREFIX + r'(?:\\*")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(\\+)"'
 )
 _SECRET_KV_ESCAPED_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"\\'(?:\\[^']|[^\\\r\n])*(?:\\'|[\r\n]|\Z)"
+    _SECRET_KEY_PREFIX + r"(?:\\*')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(\\+)'"
 )
 _SECRET_KV_DQUOTED_RE = re.compile(
     _SECRET_KEY_PREFIX + r'(?<!\\)"?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(?<!\\)"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
@@ -145,9 +145,9 @@ _SECRET_KV_RE = re.compile(
 )
 _SECRET_TAIL_PREFIX_RE = re.compile(
     r"(?i)(?:authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
-    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
-    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|"
     r"set-cookie|cookie|token|bearer)\s*(?:[:=]|\s)\s*$"
 )
 
@@ -275,6 +275,45 @@ def _format_iso_utc(epoch: float) -> str:
         return ""
 
 
+def _redact_escaped_quoted_kv(text: str, pattern: re.Pattern[str], quote_char: str) -> str:
+    """單次線性掃描遮罩多層跳脫引號 KV 值：僅於反斜線長度等於開頭引號時收尾，並防範內層跳脫引號提早截斷。"""
+    if f"\\{quote_char}" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = pattern.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        open_bs_len = len(m.group(3))
+        out.append(text[pos : m.start()])
+        out.append(m.group(1))
+        out.append(m.group(2))
+        out.append("[REDACTED]")
+        scan = m.end()
+        end_idx = n
+        while scan < n:
+            ch = text[scan]
+            if ch == "\r" or ch == "\n":
+                end_idx = scan
+                break
+            if ch == quote_char:
+                # 回算緊鄰引號前的連續反斜線數量；僅長度與開頭相同時視為配對結尾
+                bs = 0
+                k = scan - 1
+                while k >= m.end() and text[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs == open_bs_len:
+                    end_idx = scan + 1
+                    break
+            scan += 1
+        pos = end_idx
+    return "".join(out)
+
+
 def sanitize_diagnostic_text(
     text: Any,
     max_len: int = MAX_TAIL_SNIPPET_CHARS,
@@ -328,6 +367,22 @@ def sanitize_diagnostic_text(
                         raw = tail_part
                 else:
                     raw = tail_part
+            elif cut_idx > 0 and raw[cut_idx - 1] in ",;}{":
+                # 引號內的秘密值可能含有逗號、分號或大括號，額外跨過這些分隔符往回探測未閉合引號
+                q_scan = cut_idx
+                scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
+                while q_scan > scan_floor and raw[q_scan - 1] not in "\r\n\"'":
+                    q_scan -= 1
+                if q_scan > 0 and raw[q_scan - 1] in "\"'":
+                    hdr_probe = raw[max(0, q_scan - 65) : q_scan - 1]
+                    if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                        stop_pat = r'[^"\r\n]+"?' if raw[q_scan - 1] == '"' else r"[^'\r\n]+'?"
+                        end_m = re.match(stop_pat, tail_part)
+                        raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                    else:
+                        raw = tail_part
+                else:
+                    raw = tail_part
             else:
                 raw = tail_part
         else:
@@ -339,8 +394,8 @@ def sanitize_diagnostic_text(
     lower_scrub = scrubbed.lower()
     # 引號 KV 必須先於 _CSRF_HEADER_RE 執行，防止含空白的 "part1 part2" 被提前截斷而漏出 part2
     if "=" in scrubbed or ":" in scrubbed or "\\u003" in lower_scrub or "%3d" in lower_scrub:
-        scrubbed = _SECRET_KV_ESCAPED_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
-        scrubbed = _SECRET_KV_ESCAPED_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+        scrubbed = _redact_escaped_quoted_kv(scrubbed, _SECRET_KV_ESCAPED_DQUOTED_RE, '"')
+        scrubbed = _redact_escaped_quoted_kv(scrubbed, _SECRET_KV_ESCAPED_SQUOTED_RE, "'")
         scrubbed = _SECRET_KV_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
     if "csrf" in lower_scrub:
@@ -514,7 +569,9 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
                 sep = nl
             else:
                 sep = nl if nl < cr else cr
-            data = data[sep + 1 :] if sep != -1 else b""
+            # 遇 CRLF 須完整跨過兩個位元組，避免殘留開頭 LF 造成行數多算 1
+            step = 2 if (sep != -1 and data[sep : sep + 2] == b"\r\n") else 1
+            data = data[sep + step :] if sep != -1 else b""
         return data, skip_partial
     except OSError:
         return None, False
@@ -598,7 +655,7 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path_str, flags)
-        except OSError:
+        except (OSError, UnicodeEncodeError, ValueError):
             return False
         try:
             return stat.S_ISREG(os.fstat(fd).st_mode)
@@ -659,6 +716,7 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                     verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
+    max_relay_epoch = time.time() + 300.0
     relays_dir = os.path.join(anc_dir, ".relays")
     if os.path.isdir(relays_dir) and _is_contained_under(anc_dir, relays_dir):
         for fp in _list_json_fps(relays_dir):
@@ -677,22 +735,29 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             dst = _as_valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(r.get("created_at"))
+            # 排除自指 relay 與超過未來容許窗口之偽造時間戳，與 radar_transcript.load_anchor_store 對齊
             if src and dst and src == dst:
                 continue
-            # 中和 symlink / FIFO / 非一般檔案的 anchor 路徑，確保 classify_leaf_session 與 _inspect_anchor_section5_meta 行為一致
+            if rel_ts > max_relay_epoch:
+                continue
+            # 中和 symlink / FIFO / 非一般檔案路徑；若 snapshot_path 不安全則同步清空 anchor_path，嚴禁降級讀取可變 anchor_path
             sanitized_r = dict(r)
-            for path_key in ("snapshot_path", "anchor_path"):
-                cand_p = str(sanitized_r.get(path_key) or "")
-                if cand_p and not _is_safe_anchor_file(cand_p):
-                    sanitized_r[path_key] = ""
+            snap_p = str(sanitized_r.get("snapshot_path") or "")
+            if snap_p and not _is_safe_anchor_file(snap_p):
+                sanitized_r["snapshot_path"] = ""
+                sanitized_r["anchor_path"] = ""
+            else:
+                anc_p = str(sanitized_r.get("anchor_path") or "")
+                if anc_p and not _is_safe_anchor_file(anc_p):
+                    sanitized_r["anchor_path"] = ""
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
+            if src and dst and op_id:
+                completed_ops.add((src, op_id))
             if dst and rel_ts > 0:
                 prev = store.incoming_by_spawned.get(dst)
                 if not prev or rel_ts >= rp_mod._finite_epoch(prev.get("created_at")):
                     store.incoming_by_spawned[dst] = sanitized_r
-                if src and op_id:
-                    completed_ops.add((src, op_id))
 
     ops_dir = os.path.join(anc_dir, ".operations")
     if os.path.isdir(ops_dir) and _is_contained_under(anc_dir, ops_dir):
@@ -803,6 +868,11 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
         names = sorted(name for name in os.listdir(bindings_dir) if name.endswith(".json"))
     except OSError:
         return []
+    binding_file_key_re = getattr(
+        rp_mod,
+        "_BINDING_FILE_KEY_RE",
+        re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$"),
+    )
     for name in names:
         fp = os.path.join(bindings_dir, name)
         if not _is_contained_under(anchor_dir, fp):
@@ -818,6 +888,9 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
             continue
         parent = _as_valid_cid(obj.get("parent_cid"))
         spawned = _as_valid_cid(obj.get("spawned_cid"))
+        m_key = binding_file_key_re.match(name)
+        if m_key and (not spawned or rp_mod.session_key_for_cid(spawned) != m_key.group(1)):
+            continue
         if parent and spawned and parent != spawned:
             records.append(
                 {
@@ -1135,38 +1208,16 @@ def _build_diagnostic_index(
     anchor_store = _safe_load_anchor_store(anc_dir, rp_mod)
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
-    # 淘汰與封存邊前先對重複 CID 做順序不變的 fail-closed 去重（偏好最新更新、RUNNING、非封存與畸形狀態）
-    def _conv_dedupe_rank(c: Dict[str, Any]) -> Tuple[int, int, int, float, float, str]:
-        m_d = rp_mod._as_dict(c.get("metadata"))
-        a_opt = rp_mod._optional_dict(c.get("annotations"))
-        s_opt = rp_mod._optional_dict(c.get("state"))
-        malformed = 1 if (a_opt is None or s_opt is None) else 0
-        rs = str((s_opt or {}).get("runState") or "RUN_STATE_IDLE")
-        is_run = 1 if rs in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
-        not_arch = 0 if (a_opt is not None and a_opt.get("archived")) else 1
-        c_ts = rp_mod._finite_epoch(rp_mod.parse_iso_epoch(m_d.get("createTime")))
-        u_ts = rp_mod._finite_epoch(rp_mod.parse_iso_epoch((s_opt or {}).get("updateTime"))) or c_ts
-        tags_k = "|".join(sorted(rp_mod._as_str_list(m_d.get("tags")) + rp_mod._as_str_list((a_opt or {}).get("tags"))))
-        return (is_run, malformed, not_arch, u_ts, c_ts, tags_k)
-
-    dedup_active: Dict[str, Dict[str, Any]] = {}
-    dedup_ranks: Dict[str, Tuple[int, int, int, float, float, str]] = {}
-    for conv in active_convs:
-        if not isinstance(conv, dict):
-            continue
-        cid = _as_valid_cid(conv.get("id"))
-        if not cid:
-            continue
-        rk = _conv_dedupe_rank(conv)
-        prev = dedup_ranks.get(cid)
-        if prev is None or rk > prev:
-            dedup_ranks[cid] = rk
-            dedup_active[cid] = conv
-    active_convs = [dedup_active[k] for k in sorted(dedup_active.keys())]
+    # 直接共用 resume_paused._dedupe_conversations_deterministic，消除重複去重邏輯與 WAITING/未來時間戳差異
+    active_convs = rp_mod._dedupe_conversations_deterministic(active_convs, max_epoch=max_epoch)
 
     # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
     _, older_lineage_siblings, tag_edges, older_lineage_tips = rp_mod._collect_tag_lineage_details(
         active_convs, anchor_store
+    )
+    # 診斷封存資格獨立使用 allow_title_seq_fallback=False，與 find_superseded_conversations 嚴格規則一致
+    _, strict_older_lineage_siblings, _, strict_older_lineage_tips = rp_mod._collect_tag_lineage_details(
+        active_convs, anchor_store, allow_title_seq_fallback=False
     )
     supersession_edges = rp_mod._build_supersession_edges(anchor_store, tag_edges)
 
@@ -1504,17 +1555,19 @@ def _build_diagnostic_index(
             and node.run_state == "RUN_STATE_IDLE"
         ):
             strict_sup = False
-            if cid in older_lineage_siblings and tip_cid:
+            s_tip_cid, s_tip_ts = strict_older_lineage_tips.get(cid, ("", 0.0))
+            if cid in strict_older_lineage_siblings and s_tip_cid:
                 s_tip_eff = rp_mod.effective_supersession_epoch(
                     brain_dir,
-                    tip_ts,
-                    tip_cid,
+                    s_tip_ts,
+                    s_tip_cid,
                     source_cid=cid,
                     active_cids=strict_active_cids,
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
                 )
-                if (s_tip_eff > 0 or tip_ts <= 0) and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0):
+                # 須比照 find_superseded_conversations 要求 tip 具正時間戳證據，不可對無時戳 tip 回報可封存
+                if s_tip_eff > 0 and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0):
                     strict_sup = True
             if not strict_sup:
                 s_eff, s_dst = rp_mod._best_supersession_target(

@@ -361,6 +361,336 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
             for tok in token_re.findall(text):
                 self.assertIn(tok, allowed_synthetic_tokens, f"Unexpected token-like string {tok!r} in {path.name}")
 
+    def test_round1_review_regressions(self) -> None:
+        # 1. read_anchor_section5 重複 Section 5 標題須線性執行且不發生記憶體放大
+        with tempfile.TemporaryDirectory() as tmp:
+            repeated = os.path.join(tmp, "rep.md")
+            Path(repeated).write_text("## 5. Gate\nx\n" * 18000, encoding="utf-8")
+            t0 = time.perf_counter()
+            out = rt.read_anchor_section5({"snapshot_path": repeated})
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+            self.assertLessEqual(len(out), rt.MAX_RPC_BYTES + 128)
+
+        # 2. _safe_load_anchor_store 遇到不安全 snapshot_path 時不得降級讀取可變 anchor_path
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, ".relays"))
+            outside = os.path.join(tmp, "outside.md")
+            Path(outside).write_text("## 5. Gate\nAwaiting owner approval\n", encoding="utf-8")
+            sym_snap = os.path.join(tmp, "sym-snap.md")
+            os.symlink(outside, sym_snap)
+            clean_anchor = os.path.join(tmp, "anchor.md")
+            Path(clean_anchor).write_text("## 5. Next\nall clear\n", encoding="utf-8")
+            Path(os.path.join(tmp, ".relays", "r1.json")).write_text(
+                json.dumps({"source_cid": "p-r1", "spawned_cid": "c-r1", "created_at": NOW_BASE - 30, "snapshot_path": sym_snap, "anchor_path": clean_anchor}),
+                encoding="utf-8",
+            )
+            st = rx._safe_load_anchor_store(tmp, rp)
+            self.assertNotIn("all clear", rt.read_anchor_section5(st.incoming_by_spawned["c-r1"]))
+
+        # 3 & 4 & 5. ANSI-C 解碼後摺疊、MySQL 無版號與未閉合條件註解線性防護、語意家族門控與包裝指令
+        dg = ha.get_builtin_policy_preset("destructive-guard")
+        for cmd in (
+            "$'r\\u200bm' -rf /tmp/x",
+            "$'rm\\x1b[31m' -rf /tmp/x",
+            "$'rx\\bm' -rf /tmp/x",
+            "git $'\\u0441lean' -f",
+            "DROP/*!TABLE*/users",
+            "env FOO=1 rm -R -f /tmp/x",
+            "sudo -u root rm -R -f /tmp/x",
+            "git -C/tmp/repo reset --hard",
+            "git --no-optional-locks reset --hard",
+            "echo $(rm -R -f /tmp/x)",
+            "sh -c 'rm -R -f /tmp/x'",
+        ):
+            ev = ha.NormalizedHookEvent(
+                host="claude", event="PreToolUse", native_event="PreToolUse",
+                session_id="r1-ha", tool_name="Bash", tool_input={"command": cmd},
+            )
+            self.assertEqual(ha.evaluate_policy_decision(ev, dg).action, "deny", f"missed {cmd!r}")
+
+        t0 = time.perf_counter()
+        cands: List[str] = []
+        ha._append_candidate_string(cands, "/*!1" * 4000)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+
+        rm_only = ha.HookPolicy(denied_input_patterns=(r"\brm\s+-rf\b",))
+        for safe_cmd in ("git reset --hard", "vercel deploy --prod", "supabase db reset", "echo hi | base64 -d | sh"):
+            ev = ha.NormalizedHookEvent(
+                host="claude", event="PreToolUse", native_event="PreToolUse",
+                session_id="r1-scoped", tool_name="Bash", tool_input={"command": safe_cmd},
+            )
+            self.assertEqual(ha.evaluate_policy_decision(ev, rm_only).action, "noop", f"over-blocked {safe_cmd!r}")
+
+        # 6. 雙引號內 $(...)、`...`、$VAR 必須在 _is_safe_script_cmd 被拒絕
+        for bad_cmd in ('python3 "$(touch /tmp/pwn)"', 'python3 "`id`"', 'python3 "$HOME/x.py"', "python3 $HOME/x.py"):
+            self.assertFalse(rh._is_safe_script_cmd(bad_cmd), f"should reject {bad_cmd!r}")
+
+        # 7. 14 層鑽石 DAG 在記憶化後必須在有界時間內完成
+        diamond_convs = []
+        for layer in range(14):
+            for branch in ("a", "b"):
+                cid = f"d-{layer}-{branch}"
+                tags = [f"resumed-from:d-{layer - 1}-a", f"resumed-from:d-{layer - 1}-b"] if layer > 0 else []
+                diamond_convs.append(_mk_conv(cid, tags=tags, create_ts=NOW_BASE - 2000 + layer * 10))
+        with tempfile.TemporaryDirectory() as brain:
+            idx = rcb.LineageIndex(conversations=diamond_convs, max_epoch=NOW_BASE + 300.0)
+            t0 = time.perf_counter()
+            depth = rcb.compute_retry_depth(
+                "d-13-a", "PAUSED_UNSTARTED",
+                lineage_index=idx, brain_root=brain, anchor_store=None,
+                classify_fn=lambda conv, *_: type("I", (), {"category": "PAUSED_UNSTARTED"})(),
+                inspect_fn=lambda *_: type("T", (), {"exists": False})(),
+            )
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+            self.assertEqual(depth, 13)
+
+        # 8. 含 stop/cancel/do not 的自動續跑摘要不應被誤判為真人介入
+        benign_auto = (
+            f"{rcb._AUTO_CONTINUE_PROMPT_PREFIX} {rcb._AUTO_HANDOFF_SUMMARY_MARKER} "
+            "Do not edit README.md; fix cancel button and stop cleanly."
+        )
+        self.assertTrue(rcb._matches_builtin_auto_continue_seed(benign_auto))
+        human_stop = f"{rcb._AUTO_CONTINUE_PROMPT_PREFIX}\nSTOP! Wait for owner review."
+        self.assertFalse(rcb._matches_builtin_auto_continue_seed(human_stop))
+
+        # 9. list 多模態 content 的自動續跑種子不應被誤判為真人新訊息
+        with tempfile.TemporaryDirectory() as brain:
+            tdir = os.path.join(brain, "list-seed", ".system_generated", "logs")
+            os.makedirs(tdir)
+            seed_txt = "Continue remaining checks automatically."
+            Path(os.path.join(tdir, "transcript.jsonl")).write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": [{"type": "text", "text": seed_txt}]}) + "\n",
+                encoding="utf-8",
+            )
+            edge = rcb.LineageEdge(
+                parent_cid="p-list", child_cid="list-seed", source="relay", edge_epoch=NOW_BASE - 60,
+                priority=3,
+                relay={"automatic": True, "continue_prompt": seed_txt},
+            )
+            self.assertFalse(rcb.has_new_user_explicit_message(brain, "list-seed", edge))
+
+        # P2 迴歸：_sanitize_for_json 保留 Unix 秒級整數、annotate_worktree_conflicts 不自撞、from_tail 跨逗號引號遮罩
+        self.assertEqual(rh.escape_json_for_script({"ts": 1798000000}), '{"ts":1798000000}')
+        import radar_guardrails as rg
+        self.assertEqual(
+            rg.annotate_worktree_conflicts([
+                _mk_item("abcd1234", "RUNNING", workspace_path="/tmp/synth/repo"),
+                _mk_item("abcd1234", "PAUSED_UNSTARTED", workspace_path="/tmp/synth/repo"),
+            ]),
+            {},
+        )
+        comma_secret = "a" * 100 + 'password="part1,SUPERSECRETVALUE' + ("x" * 263144) + '"'
+        self.assertNotIn("SUPERSECRETVALUE", rx.sanitize_diagnostic_text(comma_secret, 180, from_tail=True))
+        self.assertEqual(rcb._parse_iso_epoch("2026-01-01T00:00:00z"), 1767225600.0)
+
+    def test_coderabbit_round1_regressions(self) -> None:
+        # CR #1: 未閉合 /*!1 條件註解須真正單次線性掃描（不可對每個 opener 重複 find("*/") 至 EOF）
+        t0 = time.perf_counter()
+        unwrapped = ha._unwrap_mysql_conditional_comments("/*!1" * 4000)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 100.0)
+        self.assertNotIn("/*!", unwrapped)
+
+        # CR #2: decoder 後接 `;` 或 `&&` 非 pipe 分隔符不可誤判為 base64|sh
+        dg = ha.get_builtin_policy_preset("destructive-guard")
+        for ok_cmd in (
+            "base64 --decode input.txt; bash --version",
+            "base64 -d input.txt && sh --version",
+            "xxd -r a.hex || zsh --version",
+        ):
+            ev = ha.NormalizedHookEvent(
+                host="claude", event="PreToolUse", native_event="PreToolUse",
+                session_id="cr2-ok", tool_name="Bash", tool_input={"command": ok_cmd},
+            )
+            self.assertEqual(ha.evaluate_policy_decision(ev, dg).action, "noop", f"over-blocked {ok_cmd!r}")
+        pipe_ev = ha.NormalizedHookEvent(
+            host="claude", event="PreToolUse", native_event="PreToolUse",
+            session_id="cr2-bad", tool_name="Bash", tool_input={"command": "base64 -d input.txt | sh"},
+        )
+        self.assertEqual(ha.evaluate_policy_decision(pipe_ev, dg).action, "deny")
+
+        # CR #3: Codex PreToolUse 超過走訪預算觸發 fail-closed 時，即使釘選 fallback_event="SessionStart" 仍須 exit 2 阻斷
+        deep_payload: Dict[str, Any] = {"leaf": "ok"}
+        for _ in range(ha.MAX_INPUT_WALK_DEPTH + 4):
+            deep_payload = {"nested": deep_payload}
+        codex_raw = json.dumps({
+            "hook_event_name": "PreToolUse",
+            "session_id": "cr3-codex",
+            "tool_name": "shell",
+            "tool_input": deep_payload,
+        }).encode("utf-8")
+        code, payload, decision = ha.process_hook_bytes("codex", codex_raw, fallback_event="SessionStart")
+        self.assertEqual(code, 2)
+        self.assertTrue(decision.fail_closed)
+        self.assertEqual(payload.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+        # CR #4: 原生 resume_single_session 產生之交接摘要（含 Previous session stopped / Do not redo）不可誤判為真人覆寫
+        native_item = _mk_item("cr4src11", "PAUSED_UNSTARTED", workspace_path="/tmp/synth/repo")
+        captured_prompts: List[str] = []
+
+        def _fake_rpc(method: str, body: Dict[str, Any]) -> Dict[str, Any]:
+            if method == "CreateConversation":
+                captured_prompts.append(body["prompt"][0]["text"])
+                return {"conversation": {"id": "cr4dst11"}}
+            return {}
+
+        native_res = rp.resume_single_session(
+            native_item, prompt="", dry_run=False, archive_source=False, rpc_fn=_fake_rpc
+        )
+        self.assertTrue(native_res["ok"])
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertTrue(rcb._matches_builtin_auto_continue_seed(rcb._collapse_ws(captured_prompts[0])))
+
+        # CR #5: 記憶化必須連同 hops_left 上界判斷，不可被淺層截斷結果污染深層查詢
+        chain = [_mk_conv(f"ch-{i}", tags=[f"resumed-from:ch-{i-1}"] if i > 0 else [], create_ts=NOW_BASE - 500 + i * 5) for i in range(6)]
+        with tempfile.TemporaryDirectory() as brain:
+            idx = rcb.LineageIndex(conversations=chain, max_epoch=NOW_BASE + 300.0)
+            self.assertEqual(
+                rcb.compute_retry_depth(
+                    "ch-5", "PAUSED_UNSTARTED",
+                    lineage_index=idx, brain_root=brain, anchor_store=None,
+                    classify_fn=lambda *_: type("I", (), {"category": "PAUSED_UNSTARTED"})(),
+                    inspect_fn=lambda *_: type("T", (), {"exists": False})(),
+                ),
+                5,
+            )
+
+        # CR #6: 1 / 2 / 3 層跳脫引號秘密值皆必須完整遮罩且不遺留尾端片段
+        for sample in (
+            r'\"password\":\"S3cr3tOne\"',
+            r'\\\"password\\\":\\\"S3cr3tTwo\\\"',
+            r'password=\\\"S3cr3tEq2\\\"',
+            r'\\\\\\\"password\\\\\\\":\\\\\\\"S3cr3tThree\\\\\\\"',
+            r'\\\"password\\\":\\\"part1\\\\\\\"S3cr3tInner\\\" , ok=1',
+            r"password=\\\'S3cr3tSq2\\\'",
+        ):
+            scrubbed = rx.sanitize_diagnostic_text(sample, 200)
+            for frag in ("S3cr3t", "One", "Two", "Eq2", "Three", "Inner", "Sq2", "part1"):
+                self.assertNotIn(frag, scrubbed, f"leaked {frag!r} in {scrubbed!r} from {sample!r}")
+        keep_ok = rx.sanitize_diagnostic_text(r'password=\\\"S3cr3tVal\\\", visible=yes', 200)
+        self.assertNotIn("S3cr3tVal", keep_ok)
+        self.assertIn("visible=yes", keep_ok)
+
+        # CR #7: 較舊的畸形 runState=123 與較新 IDLE 共享 CID 時，診斷索引須對齊共享去重器保留 malformed
+        with tempfile.TemporaryDirectory() as tmp:
+            convs = [
+                {
+                    "id": "cr7dup11", "metadata": {"createTime": _iso(NOW_BASE - 200)},
+                    "annotations": {"title": "old"}, "state": {"runState": 123, "updateTime": _iso(NOW_BASE - 100)},
+                },
+                {
+                    "id": "cr7dup11", "metadata": {"createTime": _iso(NOW_BASE - 50)},
+                    "annotations": {"title": "new"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(NOW_BASE - 10)},
+                },
+            ]
+            nodes, _ = rx._build_diagnostic_index(
+                rp_mod=rp, limit=80, max_age_hours=72.0, caller_cid=None,
+                brain_root=tmp, config_root=tmp, anchor_root=tmp,
+                conversations=convs, now_epoch=NOW_BASE,
+            )
+            self.assertTrue(nodes["cr7dup11"].malformed_rpc)
+            self.assertFalse(nodes["cr7dup11"].archival_eligible)
+
+        # CR #8: --max-age-hours -1 不可被靜默丟棄退回預設 72h，應正規化為 --max-age-hours 0
+        self.assertEqual(rh._format_scope_args(max_age_hours=-1.0), " --max-age-hours 0")
+
+        # CR #9: 前端 Auto-Resumable 篩選與序列化紀錄須排除 STALLED_LOOP
+        stalled_it = _mk_item("cr9st111", "PAUSED_UNSTARTED", retry_depth=5)
+        stalled_it.stalled_loop = True
+        doc = rh.render_fleet_html([stalled_it], {}, 3.0, script_cmd="python3 /tmp/r.py")
+        self.assertIn('"stalled_loop":true', doc)
+        self.assertIn('session.stalled_loop !== true', doc)
+
+        # CR #10: 截斷尾端遇 CRLF 須完整跨過兩位元組，不可留下空 LF 行導致行數多算 1
+        with tempfile.TemporaryDirectory() as brain:
+            tdir = os.path.join(brain, "cr10crlf", ".system_generated", "logs")
+            os.makedirs(tdir)
+            tf = os.path.join(tdir, "transcript.jsonl")
+            line1 = b'{"type":"PLANNER_RESPONSE","content":"' + (b"x" * (16 * 1024 * 1024)) + b'"}'
+            line2 = json.dumps({"type": "PLANNER_RESPONSE", "content": "ok"}).encode("utf-8")
+            Path(tf).write_bytes(line1 + b"\r\n" + line2 + b"\r\n")
+            info = rt.inspect_transcript(brain, "cr10crlf")
+            self.assertEqual(info.step_count, 1)
+            raw_tail, skipped = rx._read_regular_file_tail_bounded(tf, len(line2) + 8)
+            self.assertTrue(skipped)
+            self.assertEqual(len([ln for ln in raw_tail.decode("utf-8").splitlines()]), 1)
+
+        # CR #11: snapshot_path 含孤立 surrogate 不得拋出 UnicodeEncodeError，須回傳 fail-closed 哨兵
+        sec5 = rt.read_anchor_section5({"snapshot_path": "\ud800", "anchor_path": "/tmp/should-not-read.md"})
+        self.assertEqual(sec5, rt._ANCHOR_TRUNCATED_SENTINEL)
+
+        # CR #13: relay source_cid / binding spawned_cid 填非法值（True、../other）須拒絕，不可當成省略
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(os.path.join(anc, ".relays"))
+            os.makedirs(os.path.join(anc, ".bindings"))
+            src_id, dst_id = "cr13src1", "cr13dst1"
+            skey = rp.session_key_for_cid(src_id)
+            ckey = rp.session_key_for_cid(dst_id)
+            Path(os.path.join(anc, ".relays", f"relay-{skey}.json")).write_text(
+                json.dumps({"source_cid": True, "spawned_cid": dst_id, "created_at": NOW_BASE - 30}),
+                encoding="utf-8",
+            )
+            def _cr13_rpc(method: str, body: Dict[str, Any]) -> Dict[str, Any]:
+                if method == "ListConversations":
+                    return {"conversations": [_mk_conv(src_id, create_ts=NOW_BASE - 200), _mk_conv(dst_id, create_ts=NOW_BASE - 100)]}
+                return {}
+
+            res_rel = rp.archive_after_stop_worker(
+                src_id, dst_id, brain_root=brain, anchor_root=anc, now_epoch=NOW_BASE, dry_run=True, rpc_fn=_cr13_rpc,
+            )
+            self.assertFalse(res_rel["ok"])
+            self.assertEqual(res_rel["reason"], "MISSING_SUPERSESSION_TIMESTAMP")
+            Path(os.path.join(anc, ".relays", f"relay-{skey}.json")).unlink()
+            Path(os.path.join(anc, ".bindings", f"binding-{ckey}.json")).write_text(
+                json.dumps({"parent_cid": src_id, "spawned_cid": "../other", "created_at": NOW_BASE - 30}),
+                encoding="utf-8",
+            )
+            res_bnd = rp.archive_after_stop_worker(
+                src_id, dst_id, brain_root=brain, anchor_root=anc, now_epoch=NOW_BASE, dry_run=True, rpc_fn=_cr13_rpc,
+            )
+            self.assertFalse(res_bnd["ok"])
+            self.assertEqual(res_bnd["reason"], "MISSING_SUPERSESSION_TIMESTAMP")
+
+        # CR #14: 同 CID 的重複頂層與子代理紀錄不論輸入順序皆應保留頂層紀錄
+        top = _mk_conv("cr14cid1", create_ts=NOW_BASE - 100)
+        sub = _mk_conv("cr14cid1", create_ts=NOW_BASE - 100)
+        sub["metadata"]["parentConversationId"] = "parent-1"
+        self.assertEqual(rp._dedupe_conversations_deterministic([sub, top])[0]["metadata"].get("parentConversationId", ""), "")
+        self.assertEqual(rp._dedupe_conversations_deterministic([top, sub])[0]["metadata"].get("parentConversationId", ""), "")
+
+        # CR #15 & #16: 診斷封存資格須禁用標題序號回退並要求正時間戳
+        with tempfile.TemporaryDirectory() as tmp:
+            title_seq_convs = [
+                {
+                    "id": "cr15old1", "metadata": {"createTime": _iso(NOW_BASE - 200)},
+                    "annotations": {"title": "Task Alpha · 續 #99"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(NOW_BASE - 200)},
+                },
+                {
+                    "id": "cr15new1", "metadata": {"createTime": _iso(NOW_BASE - 50)},
+                    "annotations": {"title": "Task Alpha · 續 #2"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(NOW_BASE - 50)},
+                },
+            ]
+            n15, _ = rx._build_diagnostic_index(
+                rp_mod=rp, limit=80, max_age_hours=72.0, caller_cid=None,
+                brain_root=tmp, config_root=tmp, anchor_root=tmp,
+                conversations=title_seq_convs, now_epoch=NOW_BASE,
+            )
+            self.assertFalse(n15["cr15new1"].archival_eligible)
+
+            nots_convs = [
+                {"id": "cr16old1", "metadata": {"tags": ["lineage:demo"]}, "annotations": {"title": "a · 續 #1"}, "state": {"runState": "RUN_STATE_IDLE"}},
+                {"id": "cr16new1", "metadata": {"tags": ["lineage:demo"]}, "annotations": {"title": "a · 續 #2"}, "state": {"runState": "RUN_STATE_IDLE"}},
+            ]
+            n16, _ = rx._build_diagnostic_index(
+                rp_mod=rp, limit=80, max_age_hours=72.0, caller_cid=None,
+                brain_root=tmp, config_root=tmp, anchor_root=tmp,
+                conversations=nots_convs, now_epoch=NOW_BASE,
+            )
+            self.assertFalse(n16["cr16old1"].archival_eligible)
+
 
 if __name__ == "__main__":
     unittest.main()

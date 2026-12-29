@@ -295,9 +295,12 @@ def archive_after_stop_worker(
             real_root=os.path.realpath(anc_dir),
         )
         if isinstance(rel, dict):
-            rel_src = rcb._as_valid_cid(rel.get("source_cid")) if rel.get("source_cid") else ""
+            raw_rel_src = rel.get("source_cid")
+            rel_src_omitted = raw_rel_src is None or (isinstance(raw_rel_src, str) and not raw_rel_src.strip())
+            rel_src = "" if rel_src_omitted else rcb._as_valid_cid(raw_rel_src)
             rel_spawned = rcb._as_valid_cid(rel.get("spawned_cid"))
-            if not rel_src or rel_src == src:
+            # 僅允許 genuinely omitted 的 source_cid 略過比對；若欄位有值但驗證失敗（如 True、../other）則拒絕採信
+            if rel_src_omitted or rel_src == src:
                 if not child:
                     child = rel_spawned
                 if child and rel_spawned == child:
@@ -320,8 +323,12 @@ def archive_after_stop_worker(
             )
             if isinstance(bnd, dict):
                 bnd_parent = rcb._as_valid_cid(bnd.get("parent_cid"))
-                bnd_spawned = rcb._as_valid_cid(bnd.get("spawned_cid")) if bnd.get("spawned_cid") else ""
-                if bnd_parent == src and (not bnd_spawned or bnd_spawned == child):
+                raw_bnd_spawned = bnd.get("spawned_cid")
+                bnd_spawned_omitted = raw_bnd_spawned is None or (
+                    isinstance(raw_bnd_spawned, str) and not raw_bnd_spawned.strip()
+                )
+                bnd_spawned = "" if bnd_spawned_omitted else rcb._as_valid_cid(raw_bnd_spawned)
+                if bnd_parent == src and (bnd_spawned_omitted or bnd_spawned == child):
                     relay_ts = _finite_epoch(bnd.get("created_at"))
 
     if relay_ts <= 0:
@@ -482,7 +489,10 @@ def _dedupe_conversations_deterministic(
         tags_key = "|".join(
             sorted(_as_str_list(meta.get("tags")) + _as_str_list((ann_opt or {}).get("tags")))
         )
-        rank = (is_running, malformed, not_idle, not_archived, u_ts, c_ts, tags_key)
+        parent_key = str(meta.get("parentConversationId") or "").strip()
+        # 同 rank 下優先保留頂層會話（避免順序相依地讓重複子代理紀錄掩蓋主會話），並以 parent_key 穩定打破平手
+        is_top_level = 0 if parent_key else 1
+        rank = (is_running, malformed, not_idle, not_archived, is_top_level, u_ts, c_ts, tags_key, parent_key)
         prev = ranks.get(cid)
         if prev is None or rank > prev:
             ranks[cid] = rank
@@ -1066,8 +1076,14 @@ def find_superseded_conversations(
     brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
 
+    # 先驗證 now_epoch 並計算 max_epoch 再去重，避免偽造未來時間戳覆寫合法狀態
+    now = time.time() if now_epoch is None else now_epoch
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        return []
+    max_epoch = now + 300.0
+
     raw_convs = conversations if conversations is not None else list_recent_conversations(limit)
-    convs = _dedupe_conversations_deterministic(raw_convs)
+    convs = _dedupe_conversations_deterministic(raw_convs, max_epoch=max_epoch)
     anchor_store = load_anchor_store(anc_dir)
     _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
         convs, anchor_store, allow_title_seq_fallback=False
@@ -1088,11 +1104,6 @@ def find_superseded_conversations(
         if conv_ann is not None and not conv_ann.get("archived"):
             active_cids.add(conv_id)
     transcript_cache: Dict[str, TranscriptSummary] = {}
-    # 未指定時鐘覆寫時預設採用真實系統時間，確保正式路徑同樣執行未來時間戳防護；非有限值或 bool 直接 fail-closed。
-    now = time.time() if now_epoch is None else now_epoch
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
-        return []
-    max_epoch = now + 300.0
 
     candidates: List[Dict[str, Any]] = []
     for conv in convs:
