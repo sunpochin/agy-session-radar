@@ -35,10 +35,24 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --scan --mobile
   ```
 
+- **State transition diff & periodic watch (`--since-last` / `--watch`)**:
+  Compare the live scan against the previous minimal `0o600` snapshot (`~/.antigravity-anchors/.radar-state.json`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`; add `--dry-run` to inspect transitions without updating the snapshot), or poll read-only deltas every N seconds (`--max-iterations <int>` defaults to `0` = until `SIGINT`, `--json` emits line-delimited JSON):
+  ```bash
+  python3 "$RADAR_PY" --scan --since-last
+  python3 "$RADAR_PY" --watch 10 --max-iterations 3 --json
+  ```
+
 Optional read-only cross-layer probe, SVG fleet card, and offline interactive HTML fleet dashboard (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash
 python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg --export-html /tmp/fleet.html
+```
+
+Optional read-only rule trace and multi-generation lineage DAG visualizer (supports `--json`; `--explain` fails closed with `AMBIGUOUS_CID` / exit code 2 if a prefix matches multiple sessions):
+
+```bash
+python3 "$RADAR_PY" --explain <cid-or-prefix>
+python3 "$RADAR_PY" --tree
 ```
 
 If a terminal sandbox blocks loopback HTTP (`SANDBOX_BLOCKED` / `SERVICE_OFFLINE`
@@ -84,6 +98,8 @@ The scanner automatically:
   Single Source of Truth for PR delivery gates, cross-vendor re-review, and
   quota-fallback rules.
 - **Preview payloads without creating conversations**: add `--dry-run`.
+- **Priority ordering & burst throttling**: targets are ordered deterministically (`PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`, tie-broken by `update_epoch` descending then `cid`). Use `--max-resume <int>` (default `0` = unlimited; excess reported in `skipped` with `skipped_reason="MAX_RESUME_CAP"`), `--max-workers <int>` (default `6`, clamped `1..16`), and `--stagger-ms <float>` (default `0.0`, range `0..300000`, monotonic launch pacing with `0` sleep during `--dry-run`) to avoid rate-limit or CPU bursts when 10+ sessions are paused.
+- **Retry budget & `STALLED_LOOP` circuit breaker**: `--resume` automatically skips paused leaves that have reached `--max-retries <int>` (default `3`; `0` disables; `< 0` or non-finite values fail with exit code `2` `INVALID_ARGS`) consecutive unprogressed auto-resumes (`PAUSED_*` ancestors with zero new human `USER_EXPLICIT` messages) with `skipped_reason="RETRY_BUDGET_EXCEEDED"`, and surfaces `retry_depth` / `STALLED_LOOP` in `--scan` and `--json`. After fixing the underlying environment or permission issue, override explicitly for a specific session via `--cid <id-prefix> --allow-stalled-loop` (optionally with `--prompt "..."`).
 - **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash
@@ -92,6 +108,17 @@ The scanner automatically:
   *(Note: `--resume` and the `Stop` / `SessionStart` hook in `hooks.json`
   automatically archive replaced `IDLE` parent sessions once the successor
   conversation exists.)*
+- **Inspect privacy-safe local operational metrics (`--stats`)**:
+  ```bash
+  python3 "$RADAR_PY" --stats
+  python3 "$RADAR_PY" --stats --stats-days 30 --json
+  ```
+  Summarizes total scans, measured `p50`/`p95` scan latency, paused sessions
+  recovered, superseded parents archived, guardrail collision/lock saves, and
+  modeled multi-turn LLM discovery tokens avoided from `0o600`
+  `~/.antigravity-anchors/.radar-telemetry.jsonl` (zero PII; override via
+  `AGY_SESSION_RADAR_TELEMETRY_FILE`, disable via
+  `AGY_SESSION_RADAR_NO_TELEMETRY=1`).
 
 Report each newly spawned continuation using clickable
 `[<title>](conversation://<spawned-id>)` links, and list any `BLOCKED_GATE` or
