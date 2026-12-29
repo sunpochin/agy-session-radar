@@ -937,19 +937,26 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
         )
         self.assertEqual(proc_ov.returncode, 2)
 
-        # P1-C: 含 = / , 及內層 \\\" 之跨視窗引號秘密不得外洩尾字
+        # P1-C: 含 = / , 及內層 \\\" 之跨視窗引號秘密不得外洩尾字，且跨切點 \" 須計入前導反斜線，已閉合秘密不誤抹正常欄位
+        pad_tail_split = '"' + ("x" * (131072 - 1 - len('S3cr3tSplitQuote"'))) + 'S3cr3tSplitQuote"'
+        s_split = '"password":"' + ("y" * 150000) + "\\" + pad_tail_split
         for sample in (
             "a" * 100 + '"password":"part1=' + "x" * 300000 + 'S3cr3tEqTail"',
             "a" * 100 + '"password":"part1,' + "x" * 300000 + 'S3cr3tCommaTail"',
             "a" * 100 + r'\"password\":\"p1 ' + "x" * 300000 + r'\\\"S3cr3tInnerEscTail\"',
+            s_split,
         ):
             self.assertNotIn("S3cr3t", rx.sanitize_diagnostic_text(sample, 180, from_tail=True))
+        s_jsonl = '{"token":"abc","reply":"' + ("x" * 300000) + 'Hello world final answer"}'
+        self.assertIn("Hello world final answer", rx.sanitize_diagnostic_text(s_jsonl, 180, from_tail=True))
 
-        # P2-A: POSIX 反斜線接行、外層單引號 '$(' 後命令替換、eval --
+        # P2-A: POSIX 反斜線接行、雙引號內撇號、註解內撇號、外層單引號 '$(' 後命令替換、eval --
         dg = ha.get_builtin_policy_preset("destructive-guard")
         for ev_cmd in (
             "r\\\nm -R -f /tmp/dummy",
             '"r\\\nm" -R -f /tmp/dummy',
+            'echo "don\'t"; dr\\\nop table users',
+            "# don't\n\"$(sh -c 'rm -R -f /tmp/dummy')\"",
             'echo \'$(\' "$(sh -c \'rm -R -f /tmp/dummy\')"',
             'eval -- "rm -R -f /tmp/dummy"',
         ):

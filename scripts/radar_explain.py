@@ -315,8 +315,13 @@ def _redact_escaped_quoted_kv(text: str, pattern: re.Pattern[str], quote_char: s
     return "".join(out)
 
 
-def _find_matching_quote_end(text: str, quote_char: str, open_bs_len: int) -> int:
-    """從已截斷尾段起線性尋找與開頭跳脫反斜線數量相等的閉合引號（或換行），避免內層 \\\" 提早截斷洩密。"""
+def _find_matching_quote_end(
+    text: str,
+    quote_char: str,
+    open_bs_len: int,
+    leading_bs: int = 0,
+) -> int:
+    """從已截斷尾段起線性尋找與開頭跳脫反斜線數量相等的閉合引號（或換行），避免內層 \\\" 與跨切點跳脫提早截斷洩密。"""
     scan = 0
     n = len(text)
     while scan < n:
@@ -329,10 +334,38 @@ def _find_matching_quote_end(text: str, quote_char: str, open_bs_len: int) -> in
             while k >= 0 and text[k] == "\\":
                 bs += 1
                 k -= 1
+            # 若連續反斜線直達尾段起點，補計 cut_idx 前緊鄰的反斜線數，避免跨切點 \" 被誤認為未跳脫閉合引號
+            if k < 0:
+                bs += leading_bs
             if bs == open_bs_len:
                 return scan + 1
         scan += 1
     return n
+
+
+def _is_quote_closed_before(
+    text: str,
+    start: int,
+    end: int,
+    quote_char: str,
+    open_bs_len: int,
+) -> bool:
+    """檢查開頭位於 start - 1 的引號是否已在 cut_idx (end) 前閉合，防止前段已閉合秘密誤抹同列後續正常欄位。"""
+    scan = start
+    while scan < end:
+        ch = text[scan]
+        if ch == "\r" or ch == "\n":
+            return True
+        if ch == quote_char:
+            bs = 0
+            k = scan - 1
+            while k >= start and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs == open_bs_len:
+                return True
+        scan += 1
+    return False
 
 
 def sanitize_diagnostic_text(
@@ -370,6 +403,11 @@ def sanitize_diagnostic_text(
             elif cut_idx > 0:
                 redacted_tail: Optional[str] = None
                 scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
+                tail_leading_bs = 0
+                lbk = cut_idx - 1
+                while lbk >= 0 and raw[lbk] == "\\":
+                    tail_leading_bs += 1
+                    lbk -= 1
                 if raw[cut_idx - 1] not in "\r\n,;}{":
                     tok_start = cut_idx
                     while tok_start > scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'=":
@@ -390,13 +428,13 @@ def sanitize_diagnostic_text(
                                 while bk >= 0 and raw[bk] == "\\":
                                     open_bs += 1
                                     bk -= 1
-                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs)
+                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs, tail_leading_bs)
                                 redacted_tail = "[REDACTED]" + tail_part[end_pos:]
                             else:
                                 end_m = re.match(r"[^\s'\",;}{]+", tail_part)
                                 redacted_tail = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
                 if redacted_tail is None:
-                    # 秘密值內部可能含 = / , / ; / { / } 或內層跳脫引號，一律回溯同列候選引號並比對開頭反斜線數量
+                    # 秘密值內部可能含 = / , / ; / { / } 或內層跳脫引號，一律回溯同列尚未在 cut_idx 前閉合的候選引號
                     q_scan = cut_idx
                     while q_scan > scan_floor and raw[q_scan - 1] not in "\r\n":
                         if raw[q_scan - 1] in "\"'":
@@ -408,9 +446,10 @@ def sanitize_diagnostic_text(
                                 while bk >= 0 and raw[bk] == "\\":
                                     open_bs += 1
                                     bk -= 1
-                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs)
-                                redacted_tail = "[REDACTED]" + tail_part[end_pos:]
-                                break
+                                if not _is_quote_closed_before(raw, q_scan, cut_idx, q_ch, open_bs):
+                                    end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs, tail_leading_bs)
+                                    redacted_tail = "[REDACTED]" + tail_part[end_pos:]
+                                    break
                         q_scan -= 1
                 raw = redacted_tail if redacted_tail is not None else tail_part
             else:

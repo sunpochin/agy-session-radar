@@ -1904,8 +1904,10 @@ def _strip_posix_line_continuations(text: str) -> str:
                 out.append(text[i + 1])
                 i += 2
                 continue
-        elif ch in ("'", '"'):
-            quote = None if quote == ch else ch
+        elif quote is None and ch in ("'", '"'):
+            quote = ch
+        elif ch == quote:
+            quote = None
         out.append(ch)
         i += 1
     return "".join(out)
@@ -2192,6 +2194,13 @@ def _extract_command_substitutions(text: str) -> List[str]:
                 i += 1
                 continue
         else:
+            # 略過未加引號的 shell 註解，避免註解內的撇號（如 `# don't`）誤開單引號吞沒後續命令替換
+            if ch == "#" and (i == 0 or text[i - 1] in " \t\r\n;|&("):
+                nl = text.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl
+                continue
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
