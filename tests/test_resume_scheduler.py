@@ -472,5 +472,37 @@ class ResumeSchedulerTests(unittest.TestCase):
             self.assertEqual(json.loads(proc.stdout)["error_code"], "INVALID_ARGS")
 
 
+    def test_stalled_loop_does_not_consume_max_resume_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_stalled = os.path.join(tmp, "ws-stalled")
+            ws_healthy_1 = os.path.join(tmp, "ws-healthy-1")
+            ws_healthy_2 = os.path.join(tmp, "ws-healthy-2")
+            for p in (ws_stalled, ws_healthy_1, ws_healthy_2):
+                os.makedirs(p, exist_ok=True)
+
+            stalled = _make_item("stalled-top", "PAUSED_PENDING_RELAY", update_epoch=999.0, workspace_path=ws_stalled)
+            stalled.retry_depth = 3
+            stalled.stalled_loop = True
+            healthy_1 = _make_item("healthy-1", "PAUSED_INTERRUPTED", update_epoch=500.0, workspace_path=ws_healthy_1)
+            healthy_2 = _make_item("healthy-2", "PAUSED_UNSTARTED", update_epoch=100.0, workspace_path=ws_healthy_2)
+
+            items = [stalled, healthy_1, healthy_2]
+            with mock.patch.object(rp, "audit_sessions", return_value=(items, {"listed": 3, "superseded_skipped": 0})):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = rp.main(["--resume", "--dry-run", "--max-retries", "3", "--max-resume", "1", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual([r["source_cid"] for r in payload["resumed"]], ["healthy-1"])
+            skipped_by_cid = {s["cid"]: s["skipped_reason"] for s in payload["skipped"]}
+            self.assertEqual(
+                skipped_by_cid,
+                {
+                    "stalled-top": "RETRY_BUDGET_EXCEEDED",
+                    "healthy-2": "MAX_RESUME_CAP",
+                },
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

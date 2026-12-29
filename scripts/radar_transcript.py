@@ -11,8 +11,10 @@ import glob
 import json
 import os
 import re
+import stat
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import unicodedata
 import urllib.parse
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -83,75 +85,129 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
     if not os.path.isdir(anchor_root):
         return store
     store.available = True
+    real_anchor_root = os.path.realpath(anchor_root)
+
+    # 將檔案安全輔助封裝於函式內部，維持頂層 __all__ 與無環依賴契約不變，同時防堵 symlink、FIFO 阻塞與非字串 CID 強制轉型
+    def _valid_cid(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        s = val.strip()
+        if not s or len(s) > 256 or s in {".", ".."} or s.startswith("-"):
+            return ""
+        if "/" in s or "\\" in s or ".." in s or (os.altsep and os.altsep in s):
+            return ""
+        if os.path.isabs(s) or os.path.splitdrive(s)[0]:
+            return ""
+        for ch in s:
+            if ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
+                return ""
+        return s
+
+    def _has_symlink(rel_parts: Sequence[str]) -> bool:
+        cur = anchor_root
+        for part in rel_parts:
+            cur = os.path.join(cur, part)
+            try:
+                if stat.S_ISLNK(os.lstat(cur).st_mode):
+                    return True
+            except OSError:
+                return False
+        return False
+
+    def _read_regular_json(fp: str, rel_parts: Sequence[str]) -> Optional[Dict[str, Any]]:
+        if _has_symlink(rel_parts):
+            return None
+        try:
+            real_fp = os.path.realpath(fp)
+            if os.path.commonpath([real_anchor_root, real_fp]) != real_anchor_root or real_fp == real_anchor_root:
+                return None
+        except (OSError, ValueError):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(fp, flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_RPC_BYTES:
+                return None
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, min(65536, MAX_RPC_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RPC_BYTES:
+                    return None
+                chunks.append(chunk)
+            obj = json.loads(b"".join(chunks).decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     bindings_dir = os.path.join(anchor_root, ".bindings")
-    if os.path.isdir(bindings_dir):
+    if os.path.isdir(bindings_dir) and not _has_symlink((".bindings",)):
         for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    b = json.load(f)
-                if not isinstance(b, dict):
-                    continue
-                op_id = str(b.get("operation_id") or "").strip()
-                if op_id:
-                    store.bindings_by_op[op_id] = b
-            except (OSError, ValueError, RecursionError):
+            b = _read_regular_json(fp, (".bindings", os.path.basename(fp)))
+            if b is None:
                 continue
+            op_id = str(b.get("operation_id") or "").strip()
+            if op_id:
+                store.bindings_by_op[op_id] = b
 
     completed_ops: Set[Tuple[str, str]] = set()
     relays_dir = os.path.join(anchor_root, ".relays")
-    if os.path.isdir(relays_dir):
+    if os.path.isdir(relays_dir) and not _has_symlink((".relays",)):
         for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    r = json.load(f)
-                if not isinstance(r, dict):
-                    continue
-                src = str(r.get("source_cid") or "").strip()
-                dst = str(r.get("spawned_cid") or "").strip()
-                op_id = str(r.get("operation_id") or "").strip()
-                rel_ts = _finite_epoch(r.get("created_at"))
-                # 排除自指 relay，防止偽造或異常紀錄覆蓋真正的父->子交棒紀錄
-                if src and dst and src == dst:
-                    continue
-                if src:
-                    store.outgoing_by_source.setdefault(src, []).append(r)
-                if dst and rel_ts > 0:
-                    prev = store.incoming_by_spawned.get(dst)
-                    if not prev or rel_ts >= _finite_epoch(prev.get("created_at")):
-                        store.incoming_by_spawned[dst] = r
-                    if src and op_id:
-                        completed_ops.add((src, op_id))
-            except (OSError, ValueError, RecursionError):
+            r = _read_regular_json(fp, (".relays", os.path.basename(fp)))
+            if r is None:
                 continue
+            src = _valid_cid(r.get("source_cid"))
+            dst = _valid_cid(r.get("spawned_cid"))
+            op_id = str(r.get("operation_id") or "").strip()
+            rel_ts = _finite_epoch(r.get("created_at"))
+            # 排除自指 relay，防止偽造或異常紀錄覆蓋真正的父->子交棒紀錄
+            if src and dst and src == dst:
+                continue
+            if src:
+                store.outgoing_by_source.setdefault(src, []).append(r)
+            if dst and rel_ts > 0:
+                prev = store.incoming_by_spawned.get(dst)
+                if not prev or rel_ts >= _finite_epoch(prev.get("created_at")):
+                    store.incoming_by_spawned[dst] = r
+                if src and op_id:
+                    completed_ops.add((src, op_id))
 
     ops_dir = os.path.join(anchor_root, ".operations")
-    if os.path.isdir(ops_dir):
+    if os.path.isdir(ops_dir) and not _has_symlink((".operations",)):
         for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    op = json.load(f)
-                if not isinstance(op, dict):
-                    continue
-                src = str(op.get("source_cid") or "").strip()
-                phase = str(op.get("phase") or "").strip()
-                op_id = str(op.get("operation_id") or "").strip()
-                # 若同筆 operation_id 已寫出完整 relay，視為當機殘留的孤兒交易檔，不應永久卡在 PAUSED_PENDING_RELAY
-                if src and op_id and (src, op_id) in completed_ops:
-                    continue
-                # 僅標記尚未完成綁定且未放棄的中途卡死交易；多檔併存時保留時間戳最新者
-                if src and phase in {"writing", "prepared", "dispatching", "created"}:
-                    prev_op = store.pending_ops_by_source.get(src)
-                    op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
-                    prev_ts = (
-                        _finite_epoch(prev_op.get("updated_at") or prev_op.get("created_at"))
-                        if prev_op
-                        else 0.0
-                    )
-                    if prev_op is None or op_ts >= prev_ts:
-                        store.pending_ops_by_source[src] = op
-            except (OSError, ValueError, RecursionError):
+            op = _read_regular_json(fp, (".operations", os.path.basename(fp)))
+            if op is None:
                 continue
+            src = _valid_cid(op.get("source_cid"))
+            phase = str(op.get("phase") or "").strip()
+            op_id = str(op.get("operation_id") or "").strip()
+            # 若同筆 operation_id 已寫出完整 relay，視為當機殘留的孤兒交易檔，不應永久卡在 PAUSED_PENDING_RELAY
+            if src and op_id and (src, op_id) in completed_ops:
+                continue
+            # 僅標記尚未完成綁定且未放棄的中途卡死交易；多檔併存時保留時間戳最新者
+            if src and phase in {"writing", "prepared", "dispatching", "created"}:
+                prev_op = store.pending_ops_by_source.get(src)
+                op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
+                prev_ts = (
+                    _finite_epoch(prev_op.get("updated_at") or prev_op.get("created_at"))
+                    if prev_op
+                    else 0.0
+                )
+                if prev_op is None or op_ts >= prev_ts:
+                    store.pending_ops_by_source[src] = op
 
     return store
 
@@ -171,17 +227,82 @@ class TranscriptSummary:
 
 def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
     """只掃描輕量 transcript.jsonl 取得最後狀態與最新使用者發言時間，避免載入巨型 transcript_full.jsonl。"""
-    tf = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript.jsonl")
     summary = TranscriptSummary()
-    if not os.path.isfile(tf):
+    if not isinstance(cid, str) or not brain_root or not os.path.isdir(brain_root):
         return summary
-    summary.exists = True
-    try:
-        with open(tf, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    except OSError:
+    safe_cid = cid.strip()
+    if (
+        not safe_cid
+        or len(safe_cid) > 256
+        or safe_cid in {".", ".."}
+        or safe_cid.startswith("-")
+        or "/" in safe_cid
+        or "\\" in safe_cid
+        or ".." in safe_cid
+        or (os.altsep and os.altsep in safe_cid)
+        or os.path.isabs(safe_cid)
+        or os.path.splitdrive(safe_cid)[0]
+        or any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in safe_cid)
+    ):
         return summary
 
+    rel_parts = (safe_cid, ".system_generated", "logs", "transcript.jsonl")
+    cur = brain_root
+    for part in rel_parts:
+        cur = os.path.join(cur, part)
+        try:
+            if stat.S_ISLNK(os.lstat(cur).st_mode):
+                return summary
+        except OSError:
+            return summary
+
+    tf = os.path.join(brain_root, *rel_parts)
+    try:
+        real_brain = os.path.realpath(brain_root)
+        real_tf = os.path.realpath(tf)
+        if os.path.commonpath([real_brain, real_tf]) != real_brain or real_tf == real_brain:
+            return summary
+    except (OSError, ValueError):
+        return summary
+
+    # 以 O_NOFOLLOW | O_NONBLOCK + S_ISREG 開啟並限制讀取視窗上限（16 MiB），防堵 FIFO 掛死與超大檔案記憶體暴增
+    max_scan_bytes = 16 * 1024 * 1024
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(tf, flags)
+    except OSError:
+        return summary
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
+            return summary
+        chunks: List[bytes] = []
+        remaining = max_scan_bytes
+        if st.st_size > remaining:
+            os.lseek(fd, max(0, st.st_size - remaining), os.SEEK_SET)
+            skip_partial = True
+        else:
+            skip_partial = False
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        if skip_partial:
+            nl = raw_bytes.find(b"\n")
+            raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return summary
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    summary.exists = True
     summary.step_count = len(lines)
     for raw in lines:
         if not raw.strip():
@@ -209,8 +330,13 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
 
 
 def extract_user_request_body(raw: str) -> str:
-    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
-    body = m.group(1) if m else raw
+    # 兩段式線性搜尋取代跨行萬用字元，避免未閉合 <USER_REQUEST> 觸發 O(N^2) 回溯
+    m_open = re.search(r"<USER_REQUEST(?:\s[^<>]*)?>", raw, re.IGNORECASE)
+    if m_open is not None:
+        m_close = re.search(r"</USER_REQUEST>", raw[m_open.end() :], re.IGNORECASE)
+        body = raw[m_open.end() : m_open.end() + m_close.start()] if m_close is not None else raw
+    else:
+        body = raw
     return re.sub(r"\s+", " ", body).strip()
 
 
