@@ -170,18 +170,22 @@ def parse_iso_epoch(ts: Any) -> float:
     if clean.endswith(("Z", "z")):
         clean = clean[:-1] + "+00:00"
     try:
-        epoch = datetime.fromisoformat(clean).timestamp()
+        dt = datetime.fromisoformat(clean)
+        # 拒絕無時區資訊之 naive ISO 時間戳，與 radar_circuit_breaker 維持 fail-closed 一致性
+        if dt.tzinfo is None:
+            return 0.0
+        epoch = dt.timestamp()
     except (ValueError, OverflowError, OSError):
         return 0.0
     return epoch if math.isfinite(epoch) else 0.0
 
 
 def _finite_epoch(value: Any) -> float:
-    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 bool/NaN/Inf/負數以維持 fail-closed。"""
+    """將時間戳正規化為有限且大於 0 的 epoch 秒數，拒絕 bool/NaN/Inf/負數/超大整數溢位以維持 fail-closed。"""
     if isinstance(value, bool):
         return 0.0
     try:
         num = float(value or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return num if math.isfinite(num) and num > 0 else 0.0

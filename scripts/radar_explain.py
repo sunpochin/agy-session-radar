@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import glob
+import hashlib
 import json
 import math
 import os
@@ -64,34 +65,35 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
 )
 _MAX_TREE_INDENT_DEPTH = 32
 
-# 一併清除 C1 控制碼（\x80-\x9f）、BiDi 覆寫字元與未配對 UTF-16 surrogate，避免終端機注入與 UTF-8 編碼崩潰
+# 保留 \u200b-\u200d 供 lineage_id 雜湊碰撞防護前區分，並涵蓋 C1/BiDi/BOM/surrogate
 _CONTROL_OR_WS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff\s]+"
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff\s]+"
 )
-# 錨定第二分支於字串開頭（\A），避免缺少 END 標記時退化成 O(N^2) 回溯
+# 錨定第二分支於字串開頭（\A），並允許連字號（例如 ML-DSA），避免缺少 END 標記時退化成 O(N^2) 回溯
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)|"
-    r"\A[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----",
+    r"-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)|"
+    r"\A[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----",
     re.IGNORECASE,
 )
-# 負向後行與 32 字元 scheme 上限，避免含 . / - 的長字串在尋找 :// 時退化為 O(N^2) 回溯
+# 允許 URL 密碼內含 '@'（貪婪匹配至 '/' 前最後一個 '@'），避免 user:p@ssSECRET@host 漏出後半密碼
 _URL_CRED_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)(?:[^/\s:@]+(?::[^/\s@]*)?|:[^/\s@]+)@",
+    r"(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)[^/\s]+@",
     re.IGNORECASE,
 )
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|key|api[_-]?key|apikey|secret|sig|signature|code|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|"
-    r"x-amz-signature|x-amz-security-token)=)[^&\s#'\"<>]+"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|auth|jwt|password|passwd|session|"
+    r"x-amz-signature|x-amz-security-token|x-goog-signature)(?:=|%3[Dd]))(?:(?!%26)[^&\s#'\"<>])+"
 )
 _COOKIE_HEADER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+"
+    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"
 )
 # 整行遮罩未加引號之 Authorization 標頭（涵蓋無 scheme raw key 與 Digest response="..." 等多參數形式）；已加引號之 JSON/dict 值由 _SECRET_KV_* 優先局部遮罩
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(authorization\s*[:=]\s*)(?!\[REDACTED\](?=[,}\]]|\s*$))[^\r\n]+"
 )
-_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(bearer\s+)[A-Za-z0-9._~+/=-]{12,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:bearer|basic|token|apikey)\s+)[A-Za-z0-9._~+/=:-]{12,}")
+_DIGEST_RESP_RE = re.compile(r'(?i)(?<![A-Za-z0-9_-])(response\s*=\s*"?)[^"\s,;]+("?)')
 _CSRF_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(x-antigravity-csrf-token(?:\\?['\"])?\s*[:=]\s*)(?:\\?['\"])?[^\s'\",;}{\\]+(?:\\?['\"])?"
 )
@@ -109,33 +111,44 @@ _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"AIza[0-9A-Za-z_-]{20,}|"
     r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
-    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.ey[A-Za-z0-9_-]{8,}"
     r")"
 )
 _SECRET_KEY_NAMES = (
     r"authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
-    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
-    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|"
     r"set-cookie|cookie|token"
 )
 # 使用負向後行限定每個識別字只從開頭嘗試一次，搭配 64 字元前綴上限杜絕 '.' / '-' 引發的 O(N^2) 回溯
-_SECRET_KEY_PREFIX = r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}?(?:" + _SECRET_KEY_NAMES + r"))"
-# 允許未閉合或跨行被截斷的引號憑證於換行或字串尾端提前結束，防止退回 _SECRET_KV_RE 在左引號處截斷外洩
-_SECRET_KV_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*([:=])\s*"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
-)
-_SECRET_KV_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*([:=])\s*'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
-)
+# 不加負向字元前瞻與 {0,64}? 回溯，防止超長英數前綴（如 x*140000 + password="..."）繞過憑證遮罩並維持線性掃描
+_SECRET_KEY_PREFIX = r"(?i)(" + _SECRET_KEY_NAMES + r")"
+_SEP_PATTERN = r"(?:[:=]|%3[Dd]|\\u003[AaDd])"
+_SEP_WS_PATTERN = r"(?:\\t|\s)*"
+# 允許 JSON \t 與跳脫引號（\"...\"）搭配，且禁止未逸出 " 吞掉跳脫 \" 的反斜線而提前結束
 _SECRET_KV_ESCAPED_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*([:=])\s*\\"(?:\\[^"]|[^\\\r\n])*(?:\\"|[\r\n]|\Z)'
+    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'\\"(?:\\[^"]|[^\\\r\n])*(?:\\"|[\r\n]|\Z)'
 )
 _SECRET_KV_ESCAPED_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*([:=])\s*\\'(?:\\[^']|[^\\\r\n])*(?:\\'|[\r\n]|\Z)"
+    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"\\'(?:\\[^']|[^\\\r\n])*(?:\\'|[\r\n]|\Z)"
+)
+_SECRET_KV_DQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r'(?<!\\)"?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(?<!\\)"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
+)
+_SECRET_KV_SQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r"(?<!\\)'?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(?<!\\)'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
 )
 _SECRET_KV_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?['\"])?\s*([:=])\s*([^\s'\",;}{\\]+)"
+    _SECRET_KEY_PREFIX + r"(?:\\?['\"])?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"([^\s'\",;}{]+)"
+)
+_SECRET_TAIL_PREFIX_RE = re.compile(
+    r"(?i)(?:authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|"
+    r"set-cookie|cookie|token|bearer)\s*(?:[:=]|\s)\s*$"
 )
 
 # 細分 _GATE_PATTERNS 的具名子規則，讓 --explain 能指出精確命中的安全閘門類別，同時以 rp.matches_gate_pattern 為最終判定準則
@@ -275,34 +288,71 @@ def sanitize_diagnostic_text(
     if not raw:
         return ""
 
-    # 必須在截斷尾端視窗前先遮罩 PEM 私鑰區塊，避免 >16KB 未閉合 PEM 的 BEGIN 標頭被切掉而外洩私鑰內容
+    # 必須在截斷尾端視窗前先遮罩 PEM 私鑰區塊與 live CSRF token，避免跨切點被切半外洩
     if "PRIVATE KEY" in raw.upper():
         raw = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", raw)
-
-    # 先以有界視窗限制後續正規表示式掃描長度，並在視窗內先遮罩再截斷以免劈開 [REDACTED]
-    if len(raw) > _REDACT_WINDOW_CHARS * 2:
-        raw = raw[-_REDACT_WINDOW_CHARS:] if from_tail else raw[:_REDACT_WINDOW_CHARS]
-
     live_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if len(live_csrf) >= 4 and live_csrf in raw:
         raw = raw.replace(live_csrf, "[REDACTED_CSRF_TOKEN]")
 
+    # 先以有界視窗限制後續正規表示式掃描長度，並在視窗內先遮罩再截斷以免劈開 [REDACTED]
+    if len(raw) > _REDACT_WINDOW_CHARS * 2:
+        if from_tail:
+            cut_idx = len(raw) - _REDACT_WINDOW_CHARS
+            tail_part = raw[cut_idx:]
+            # 若尾端截斷點落在超長憑證値中間（含 >1MiB 無空白值或含空白的引號值），或落在金鑰名稱中間，向前回溯並保守整段遮罩
+            key_split_m = re.match(
+                r"^[A-Za-z0-9_.-]{0,64}\s*(?:[:=]|%3[Dd]|\\u003[AaDd])", tail_part
+            )
+            if key_split_m and cut_idx > 0 and raw[cut_idx - 1] not in "\r\n,;}{\"'=":
+                cut_idx = max(0, cut_idx - 96)
+                raw = raw[cut_idx:]
+            elif cut_idx > 0 and raw[cut_idx - 1] not in "\r\n,;}{":
+                tok_start = cut_idx
+                scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
+                while tok_start > scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'=":
+                    tok_start -= 1
+                prefix_start = max(0, tok_start - 64)
+                hit_limit = tok_start == scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'="
+                if hit_limit:
+                    end_m = re.match(r"[^\r\n,;}{\"']+", tail_part)
+                    raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                elif tok_start > 0 and raw[tok_start - 1] in ":=\"' ":
+                    hdr_end = tok_start - 1 if raw[tok_start - 1] in "\"'" else tok_start
+                    hdr_probe = raw[prefix_start:hdr_end]
+                    if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                        stop_pat = r'[^"\r\n]+"?' if raw[tok_start - 1] == '"' else (r"[^'\r\n]+'?" if raw[tok_start - 1] == "'" else r"[^\s'\",;}{]+")
+                        end_m = re.match(stop_pat, tail_part)
+                        raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                    else:
+                        raw = tail_part
+                else:
+                    raw = tail_part
+            else:
+                raw = tail_part
+        else:
+            raw = raw[:_REDACT_WINDOW_CHARS]
+
     scrubbed = _URL_CRED_RE.sub(r"\1[REDACTED]@", raw) if "://" in raw and "@" in raw else raw
-    if "=" in scrubbed and ("?" in scrubbed or "&" in scrubbed):
+    if ("=" in scrubbed or "%3d" in scrubbed.lower()) and ("?" in scrubbed or "&" in scrubbed or "%26" in scrubbed.lower()):
         scrubbed = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", scrubbed)
     lower_scrub = scrubbed.lower()
-    if "csrf" in lower_scrub:
-        scrubbed = _CSRF_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    if "bearer" in lower_scrub:
-        scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
-    scrubbed = _KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", scrubbed)
-    if "cookie" in lower_scrub:
-        scrubbed = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    if "=" in scrubbed or ":" in scrubbed:
+    # 引號 KV 必須先於 _CSRF_HEADER_RE 執行，防止含空白的 "part1 part2" 被提前截斷而漏出 part2
+    if "=" in scrubbed or ":" in scrubbed or "\\u003" in lower_scrub or "%3d" in lower_scrub:
         scrubbed = _SECRET_KV_ESCAPED_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_ESCAPED_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+    if "csrf" in lower_scrub:
+        scrubbed = _CSRF_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    if any(k in lower_scrub for k in ("bearer", "basic", "token", "apikey")):
+        scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "digest" in lower_scrub and "response" in lower_scrub:
+        scrubbed = _DIGEST_RESP_RE.sub(r"\1[REDACTED]\2", scrubbed)
+    scrubbed = _KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", scrubbed)
+    if "cookie" in lower_scrub:
+        scrubbed = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "=" in scrubbed or ":" in scrubbed or "\\u003" in lower_scrub or "%3d" in lower_scrub:
         if "authorization" in lower_scrub:
             scrubbed = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", scrubbed)
@@ -457,7 +507,14 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
         data = b"".join(chunks)
         if skip_partial:
             nl = data.find(b"\n")
-            data = data[nl + 1 :] if nl != -1 else b""
+            cr = data.find(b"\r")
+            if nl == -1:
+                sep = cr
+            elif cr == -1:
+                sep = nl
+            else:
+                sep = nl if nl < cr else cr
+            data = data[sep + 1 :] if sep != -1 else b""
         return data, skip_partial
     except OSError:
         return None, False
@@ -481,7 +538,9 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     if raw_bytes is None:
         return summary
     summary.exists = True
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    lines = re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))
+    if lines and lines[-1] == "":
+        lines.pop()
     summary.step_count = len(lines)
     extract_fn = getattr(rp_mod, "extract_user_request_body", None)
     for raw in lines:
@@ -516,14 +575,26 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
     if store_cls is None:
         return rp_mod.load_anchor_store(os.path.join(anc_dir, "__nonexistent__"))
     store = store_cls()
-    if not os.path.isdir(anc_dir) or os.path.islink(anc_dir):
+    clean_anc = anc_dir.rstrip(os.sep) or anc_dir if anc_dir else ""
+    if not clean_anc or not os.path.isdir(clean_anc) or os.path.islink(clean_anc):
         return store
+    anc_dir = clean_anc
     store.available = True
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
+    binding_file_key_re = re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$")
 
     def _is_safe_anchor_file(path_str: str) -> bool:
-        if not path_str:
+        # 允許合法的 anchor_root 外部快照（與 radar_transcript.read_anchor_section5 對齊），但拒讀 symlink、非系統父目錄 symlink、NUL 與非一般檔
+        if not path_str or "\x00" in path_str:
             return False
+        abs_p = os.path.abspath(path_str)
+        cur_p = os.path.dirname(abs_p)
+        while cur_p and cur_p != os.path.dirname(cur_p):
+            if os.path.islink(cur_p):
+                real_cur = os.path.realpath(cur_p)
+                if not (cur_p in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur_p}"):
+                    return False
+            cur_p = os.path.dirname(cur_p)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path_str, flags)
@@ -539,9 +610,22 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             except OSError:
                 pass
 
+    def _list_json_fps(directory: str, prefix: str = "") -> List[str]:
+        # 以 os.listdir 取代 glob.glob，避免目錄路徑含 "[" / "]" 等萬用字元時靜默漏讀
+        try:
+            return [
+                os.path.join(directory, name)
+                for name in sorted(os.listdir(directory))
+                if name.endswith(".json") and (not prefix or name.startswith(prefix))
+            ]
+        except OSError:
+            return []
+
+    verified_op_ids: Set[str] = set()
+    rejected_op_ids: Set[str] = set()
     bindings_dir = os.path.join(anc_dir, ".bindings")
     if os.path.isdir(bindings_dir) and _is_contained_under(anc_dir, bindings_dir):
-        for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
+        for fp in _list_json_fps(bindings_dir):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -554,13 +638,30 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             if not isinstance(b, dict):
                 continue
             op_id = str(b.get("operation_id") or "").strip()
+            m_key = binding_file_key_re.match(os.path.basename(fp))
+            if m_key:
+                raw_sp = b.get("spawned_cid")
+                if raw_sp is None or (isinstance(raw_sp, str) and not raw_sp.strip()):
+                    raw_sp = b.get("child_cid")
+                sp_cid = _as_valid_cid(raw_sp)
+                if not sp_cid or rp_mod.session_key_for_cid(sp_cid) != m_key.group(1):
+                    # 具名 binding-cid-<hex> 校驗失敗時封鎖該 operation_id，防止任意檔名補位污染
+                    if op_id:
+                        rejected_op_ids.add(op_id)
+                        if op_id not in verified_op_ids:
+                            store.bindings_by_op.pop(op_id, None)
+                    continue
             if op_id:
+                if not m_key and (op_id in verified_op_ids or op_id in rejected_op_ids):
+                    continue
                 store.bindings_by_op[op_id] = b
+                if m_key:
+                    verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
     relays_dir = os.path.join(anc_dir, ".relays")
     if os.path.isdir(relays_dir) and _is_contained_under(anc_dir, relays_dir):
-        for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
+        for fp in _list_json_fps(relays_dir):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -595,7 +696,7 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
 
     ops_dir = os.path.join(anc_dir, ".operations")
     if os.path.isdir(ops_dir) and _is_contained_under(anc_dir, ops_dir):
-        for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
+        for fp in _list_json_fps(ops_dir, prefix="cid-"):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -652,7 +753,10 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
     counts["truncated"] = truncated
     by_type: Dict[str, int] = {}
     try:
-        for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        raw_lines = re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))
+        if raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+        for raw_line in raw_lines:
             if True:
                 counts["total_lines"] += 1
                 stripped = raw_line.strip()
@@ -688,12 +792,19 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
     補讀 .bindings/binding-*.json 內的 parent_cid -> spawned_cid 關聯。
     原因：部分早期或孤兒交接紀錄可能僅留存 binding 檔而缺漏 relay 檔，納入診斷圖譜可完整還原家譜鏈。
     """
+    if not anchor_dir or os.path.islink(anchor_dir) or not os.path.isdir(anchor_dir):
+        return []
     bindings_dir = os.path.join(anchor_dir, ".bindings")
     if not os.path.isdir(bindings_dir) or not _is_contained_under(anchor_dir, bindings_dir):
         return []
     records: List[Dict[str, Any]] = []
     max_binding_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
-    for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
+    try:
+        names = sorted(name for name in os.listdir(bindings_dir) if name.endswith(".json"))
+    except OSError:
+        return []
+    for name in names:
+        fp = os.path.join(bindings_dir, name)
         if not _is_contained_under(anchor_dir, fp):
             continue
         raw_bytes, truncated = _read_regular_file_bounded(fp, max_binding_bytes)
@@ -1024,7 +1135,36 @@ def _build_diagnostic_index(
     anchor_store = _safe_load_anchor_store(anc_dir, rp_mod)
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
-    # 淘汰與封存邊僅由 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
+    # 淘汰與封存邊前先對重複 CID 做順序不變的 fail-closed 去重（偏好最新更新、RUNNING、非封存與畸形狀態）
+    def _conv_dedupe_rank(c: Dict[str, Any]) -> Tuple[int, int, int, float, float, str]:
+        m_d = rp_mod._as_dict(c.get("metadata"))
+        a_opt = rp_mod._optional_dict(c.get("annotations"))
+        s_opt = rp_mod._optional_dict(c.get("state"))
+        malformed = 1 if (a_opt is None or s_opt is None) else 0
+        rs = str((s_opt or {}).get("runState") or "RUN_STATE_IDLE")
+        is_run = 1 if rs in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
+        not_arch = 0 if (a_opt is not None and a_opt.get("archived")) else 1
+        c_ts = rp_mod._finite_epoch(rp_mod.parse_iso_epoch(m_d.get("createTime")))
+        u_ts = rp_mod._finite_epoch(rp_mod.parse_iso_epoch((s_opt or {}).get("updateTime"))) or c_ts
+        tags_k = "|".join(sorted(rp_mod._as_str_list(m_d.get("tags")) + rp_mod._as_str_list((a_opt or {}).get("tags"))))
+        return (is_run, malformed, not_arch, u_ts, c_ts, tags_k)
+
+    dedup_active: Dict[str, Dict[str, Any]] = {}
+    dedup_ranks: Dict[str, Tuple[int, int, int, float, float, str]] = {}
+    for conv in active_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = _as_valid_cid(conv.get("id"))
+        if not cid:
+            continue
+        rk = _conv_dedupe_rank(conv)
+        prev = dedup_ranks.get(cid)
+        if prev is None or rk > prev:
+            dedup_ranks[cid] = rk
+            dedup_active[cid] = conv
+    active_convs = [dedup_active[k] for k in sorted(dedup_active.keys())]
+
+    # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
     _, older_lineage_siblings, tag_edges, older_lineage_tips = rp_mod._collect_tag_lineage_details(
         active_convs, anchor_store
     )
@@ -1034,22 +1174,21 @@ def _build_diagnostic_index(
     audit_active_cids: Set[str] = set()
     strict_active_cids: Set[str] = set()
     convs_by_id: Dict[str, Dict[str, Any]] = {}
-    listed_count = 0
     for conv in active_convs:
-        if not isinstance(conv, dict):
-            continue
         cid = _as_valid_cid(conv.get("id"))
         if not cid:
             continue
-        listed_count += 1
-        if cid not in convs_by_id:
+        if str(rp_mod._as_dict(conv.get("metadata")).get("parentConversationId") or "").strip():
             convs_by_id[cid] = conv
+            continue
+        convs_by_id[cid] = conv
         ann_loose = rp_mod._as_dict(conv.get("annotations"))
         if not ann_loose.get("archived"):
             audit_active_cids.add(cid)
         ann_strict = rp_mod._optional_dict(conv.get("annotations"))
         if ann_strict is not None and not ann_strict.get("archived"):
             strict_active_cids.add(cid)
+    listed_count = len(convs_by_id)
 
     # 已封存紀錄僅補進視覺化圖譜，不影響活躍淘汰判定與 listed 統計
     for conv in archived_convs:
@@ -1124,7 +1263,8 @@ def _build_diagnostic_index(
             m_seq = re.search(r"·\s*(?:续|續)\s*#(\d+)\b", title_str)
             if m_seq:
                 seq = rp_mod._parse_nonneg_int(m_seq.group(1))
-        lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
+        # 內部群組鍵必須使用原始 strip 字串，避免 >96 字元或 \t/\s 差異被截斷壓平後誤合併不同 lineage
+        lin_id = str(inc.get("lineage_id") or "").strip()
         parents: List[str] = []
         for tag in tags:
             if tag.startswith(rp_mod.RESUMED_FROM_PREFIX):
@@ -1135,7 +1275,7 @@ def _build_diagnostic_index(
                         parents.append(p_cid)
                     _record_edge(p_cid, cid, "resumed-from", created_ts or updated_ts)
             elif tag.startswith("lineage:") and not lin_id:
-                lin_id = sanitize_diagnostic_text(tag.split(":", 1)[1], 96)
+                lin_id = tag.split(":", 1)[1].strip()
         resumed_from_by_cid[cid] = parents
         if lin_id:
             lineage_by_cid[cid] = lin_id
@@ -1146,10 +1286,10 @@ def _build_diagnostic_index(
     for cid in all_cids:
         inc = rp_mod._as_dict(anchor_store.incoming_by_spawned.get(cid))
         if cid not in lineage_by_cid:
-            lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
+            lin_id = str(inc.get("lineage_id") or "").strip()
             if not lin_id:
                 for out_rel in anchor_store.outgoing_by_source.get(cid, ()):
-                    cand = sanitize_diagnostic_text(out_rel.get("lineage_id") or "", 96)
+                    cand = str(out_rel.get("lineage_id") or "").strip()
                     if cand:
                         lin_id = cand
                         break
@@ -1484,12 +1624,18 @@ def _assign_retention_reason(
         return
 
     if node.reactivated_by_user and node.superseded_by:
-        delta = node.ts_info.last_user_epoch - node.effective_supersession_epoch
         node.retained = True
         node.retention_code = "REACTIVATED_BY_USER"
-        node.retention_detail = (
-            f"user input +{delta:.0f}s after effective supersession (>10s grace; target {node.superseded_by[:8]})"
-        )
+        if node.effective_supersession_epoch > 0.0:
+            delta = node.ts_info.last_user_epoch - node.effective_supersession_epoch
+            delta_str = f"{delta:.0f}" if abs(delta - round(delta)) < 1e-6 else f"{delta:.3f}"
+            node.retention_detail = (
+                f"user input +{delta_str}s after effective supersession (>10s grace; target {node.superseded_by[:8]})"
+            )
+        else:
+            node.retention_detail = (
+                f"user input recorded on parent after supersession (target {node.superseded_by[:8]})"
+            )
         return
 
     if node.archival_eligible:
@@ -1564,6 +1710,10 @@ def _resolve_explain_target(
     q_low = clean_q.lower()
     ordered = [nodes[k] for k in sorted(nodes.keys())]
 
+    # 先區分大小寫精確比對，避免 AbC-11111111 與 abc-11111111 同時存在時誤判為模糊碰撞
+    exact_cs = [n for n in ordered if n.cid == clean_q]
+    if len(exact_cs) == 1:
+        return exact_cs[0]
     exact = [n for n in ordered if n.cid.lower() == q_low]
     if len(exact) == 1:
         return exact[0]
@@ -2053,7 +2203,7 @@ def explain_session(
     )
     tip_cid, tip_ts = (
         ctx["lineage_tip_by_group"].get(target.lineage_id, ("", 0.0))
-        if target.lineage_id
+        if (target.lineage_id and not target.is_subagent)
         else ("", 0.0)
     )
 
@@ -2289,7 +2439,7 @@ def build_lineage_tree(
             continue
         ordered_members = sorted(
             members,
-            key=lambda n: (n.seq or 0, n.create_epoch or n.update_epoch, n.cid),
+            key=lambda n: (n.seq or 0, n.create_epoch or n.update_epoch, n.update_epoch, n.cid),
         )
         anchor_root_node = ordered_members[0]
         base_comp = _component_of(anchor_root_node.cid)
@@ -2368,7 +2518,14 @@ def build_lineage_tree(
                 connector = "" if depth == 1 else ("└── " if is_last else "├── ")
                 depth_tag = f"[d={depth}] " if depth > _MAX_TREE_INDENT_DEPTH else ""
                 if incoming_edge is not None:
-                    safe_srcs = "+".join(sanitize_diagnostic_text(s, 128) for s in incoming_edge.sources)
+                    safe_srcs = "+".join(
+                        sanitize_diagnostic_text(s, 128)
+                        .replace("[", "(")
+                        .replace("]", ")")
+                        .replace("**", "")
+                        .replace("`", "'")
+                        for s in incoming_edge.sources
+                    )
                     via_str = f"{_md_inline_code('(' + safe_srcs + ')')} {depth_tag}"
                 else:
                     via_str = depth_tag
@@ -2427,7 +2584,20 @@ def build_lineage_tree(
             root_cids.append(rem.cid)
             _render_iterative(rem.cid)
 
-        lin_ids = sorted({n.lineage_id for n in comp_nodes if n.lineage_id})
+        lin_ids = sorted(
+            {
+                (
+                    sanitize_diagnostic_text(n.lineage_id, 96)
+                    + (
+                        f"#{hashlib.sha256(n.lineage_id.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+                        if sanitize_diagnostic_text(n.lineage_id, 96) != n.lineage_id
+                        else ""
+                    )
+                )
+                for n in comp_nodes
+                if n.lineage_id
+            }
+        )
         proj_names = sorted({n.project_name for n in comp_nodes if n.project_name and n.project_name != "global"})
         primary_proj = proj_names[0] if proj_names else "global"
         sort_epoch = max((n.update_epoch or n.create_epoch for n in comp_nodes), default=0.0)
@@ -2452,7 +2622,14 @@ def build_lineage_tree(
                     "archived": n.archived,
                     "effective_status": n.effective_status,
                     "leaf_category": str(n.leaf_item.category),
-                    "lineage_id": sanitize_diagnostic_text(n.lineage_id, 96),
+                    "lineage_id": (
+                        sanitize_diagnostic_text(n.lineage_id, 96)
+                        + (
+                            f"#{hashlib.sha256(n.lineage_id.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+                            if n.lineage_id and sanitize_diagnostic_text(n.lineage_id, 96) != n.lineage_id
+                            else ""
+                        )
+                    ),
                     "seq": n.seq,
                     "is_parent": bool(children_by_cid.get(n.cid)),
                     "retained": n.retained,
@@ -2517,14 +2694,32 @@ def _format_tree_node_line(
     cat_note = f":{node.leaf_item.category}" if status in {"SUPERSEDED", "AGE_SKIPPED"} else ""
     seq_note = f" #{node.seq}" if node.seq else ""
     fork_note = f" (fork:{out_count})" if out_count >= 2 else ""
+    # 將標題與保留明細中的 Markdown / HTML / autolink / table pipe 符號轉義，防止偽造 [RETAINED:...] 或注入惡意標籤
+    safe_title = (
+        node.title.replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", "&#124;")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("**", "")
+        .replace("`", "'")
+    )
     badge_extra = ""
     if node.retained and node.retention_code:
-        badge_extra = f" **[RETAINED:{node.retention_code} — {node.retention_detail}]**"
+        safe_detail = (
+            sanitize_diagnostic_text(node.retention_detail, 240)
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("|", "&#124;")
+            .replace("[", "(")
+            .replace("]", ")")
+            .replace("**", "")
+            .replace("`", "'")
+        )
+        badge_extra = f" **[RETAINED:{node.retention_code} — {safe_detail}]**"
     elif node.retention_code == "SUPERSEDED_PENDING_ARCHIVE":
         target_short = _md_inline_code(node.superseded_by[:8]) if node.superseded_by else "`tip`"
         badge_extra = f" *[SUPERSEDED_PENDING_ARCHIVE -> {target_short}]*"
-    # 將標題內的 Markdown 連結與粗體徽章符號轉義，防止偽造 [RETAINED:...] 或注入惡意超連結
-    safe_title = node.title.replace("[", "(").replace("]", ")").replace("**", "").replace("`", "'")
     return (
         f"{prefix}{connector}{via_str}{_md_inline_code(node.cid[:8])}{seq_note} "
         f"`[{status}{cat_note}]` {safe_title}{fork_note}{badge_extra}"
@@ -2584,7 +2779,8 @@ def normalize_explain_argv(argv: Optional[Sequence[str]]) -> List[str]:
             continue
         if tok == "--explain" and idx + 1 < total:
             nxt = tokens[idx + 1]
-            if nxt != "-h" and nxt.startswith("-") and not nxt.startswith("--"):
+            # 連同 "-h" 一併綁定為 --explain 值，與 normalize_max_retries_argv 一致避免靜默 exit 0
+            if nxt.startswith("-") and not nxt.startswith("--"):
                 out.append(f"--explain={nxt}")
                 idx += 2
                 continue

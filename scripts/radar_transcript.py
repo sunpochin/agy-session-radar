@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import glob
+import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import urllib.parse
@@ -39,21 +40,58 @@ __all__ = [
 
 
 def load_projects_map(config_root: str) -> Dict[str, Tuple[str, str]]:
-    """讀取 ~/.gemini/config/projects/*.json，回傳 project_id -> (project_name, workspace_path)。"""
+    """讀取 ~/.gemini/config/projects/*.json，回傳 project_id -> (project_name, workspace_path)，防堵 symlink/FIFO/超大檔。"""
     projects_dir = os.path.join(config_root, "projects")
     mapping: Dict[str, Tuple[str, str]] = {}
-    if not os.path.isdir(projects_dir):
+    clean_cfg = config_root.rstrip(os.sep) or config_root if config_root else ""
+    if not clean_cfg or os.path.islink(clean_cfg) or os.path.islink(projects_dir) or not os.path.isdir(projects_dir):
         return mapping
-    for fp in sorted(glob.glob(os.path.join(projects_dir, "*.json"))):
+    real_proj_dir = os.path.realpath(projects_dir)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    # 以 os.listdir 取代 glob.glob，避免目錄路徑含 "[" / "]" 等萬用字元時靜默漏讀
+    try:
+        json_names = sorted(name for name in os.listdir(projects_dir) if name.endswith(".json"))
+    except OSError:
+        return mapping
+    for base_name in json_names:
+        fp = os.path.join(projects_dir, base_name)
         try:
-            with open(fp, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            if stat.S_ISLNK(os.lstat(fp).st_mode):
+                continue
+            real_fp = os.path.realpath(fp)
+            if os.path.commonpath([real_proj_dir, real_fp]) != real_proj_dir or real_fp == real_proj_dir:
+                continue
+            fd = os.open(fp, flags)
+        except (OSError, ValueError):
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_RPC_BYTES:
+                continue
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, min(65536, MAX_RPC_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RPC_BYTES:
+                    chunks = []
+                    break
+                chunks.append(chunk)
+            if not chunks:
+                continue
+            data = json.loads(b"".join(chunks).decode("utf-8"))
             if not isinstance(data, dict):
                 continue
-            pid = str(data.get("id") or "").strip()
+            raw_pid = data.get("id")
+            if not isinstance(raw_pid, str):
+                continue
+            pid = raw_pid.strip()
             if not pid:
                 continue
-            name = str(data.get("name") or pid[:8]).strip()
+            raw_name = data.get("name")
+            name = (raw_name if isinstance(raw_name, str) and raw_name.strip() else pid[:8]).strip()
             ws_path = ""
             resources = _as_dict(data.get("projectResources")).get("resources")
             if isinstance(resources, list):
@@ -65,8 +103,13 @@ def load_projects_map(config_root: str) -> Dict[str, Tuple[str, str]]:
                         ws_path = urllib.parse.unquote(urllib.parse.urlsplit(uri).path)
                         break
             mapping[pid] = (name, ws_path)
-        except (OSError, ValueError, TypeError, RecursionError):
+        except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
             continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return mapping
 
 
@@ -80,14 +123,36 @@ class AnchorLineageStore:
 
 
 def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
-    """選配讀取 Compaction Guard 資料；若使用者未安裝該插件則自動回傳空結構，不產生耦合錯誤。"""
+    """選配讀取 Compaction Guard 資料；若使用者未安裝該插件或根目錄為 symlink 則 fail-closed 回傳空結構。"""
     store = AnchorLineageStore()
-    if not os.path.isdir(anchor_root):
+    clean_root = anchor_root.rstrip(os.sep) or anchor_root if anchor_root else ""
+    if not clean_root or os.path.islink(clean_root) or not os.path.isdir(clean_root):
         return store
+    anchor_root = clean_root
     store.available = True
     real_anchor_root = os.path.realpath(anchor_root)
 
     # 將檔案安全輔助封裝於函式內部，維持頂層 __all__ 與無環依賴契約不變，同時防堵 symlink、FIFO 阻塞與非字串 CID 強制轉型
+    binding_file_key_re = re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$")
+
+    def _list_dir_json_names(directory: str, *, prefix: str = "") -> List[str]:
+        try:
+            return sorted(
+                name
+                for name in os.listdir(directory)
+                if name.endswith(".json") and (not prefix or name.startswith(prefix))
+            )
+        except OSError:
+            return []
+
+    def _session_key_for_cid(cid: str) -> str:
+        c = cid.strip()
+        if not c:
+            return ""
+        if c.startswith("cid-") and len(c) == 28 and re.fullmatch(r"cid-[0-9a-f]{24}", c):
+            return c
+        return "cid-" + hashlib.sha256(c.encode("utf-8")).hexdigest()[:24]
+
     def _valid_cid(val: Any) -> str:
         if not isinstance(val, str):
             return ""
@@ -152,43 +217,69 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
             except OSError:
                 pass
 
+    verified_op_ids: Set[str] = set()
+    rejected_op_ids: Set[str] = set()
     bindings_dir = os.path.join(anchor_root, ".bindings")
     if os.path.isdir(bindings_dir) and not _has_symlink((".bindings",)):
-        for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
-            b = _read_regular_json(fp, (".bindings", os.path.basename(fp)))
+        for base_name in _list_dir_json_names(bindings_dir):
+            fp = os.path.join(bindings_dir, base_name)
+            b = _read_regular_json(fp, (".bindings", base_name))
             if b is None:
                 continue
             op_id = str(b.get("operation_id") or "").strip()
+            # 若檔名為 binding-cid-<24hex>.json，必須核對內文 spawned_cid 雜湊相符，防堵錯置檔污染 store
+            m_key = binding_file_key_re.match(base_name)
+            if m_key:
+                raw_sp = b.get("spawned_cid")
+                if raw_sp is None or (isinstance(raw_sp, str) and not raw_sp.strip()):
+                    raw_sp = b.get("child_cid")
+                sp_cid = _valid_cid(raw_sp)
+                if not sp_cid or _session_key_for_cid(sp_cid) != m_key.group(1):
+                    # 具名 binding-cid-<hex> 校驗失敗時同步封鎖同 op_id 的未驗證檔名覆蓋
+                    if op_id:
+                        rejected_op_ids.add(op_id)
+                        if op_id not in verified_op_ids:
+                            store.bindings_by_op.pop(op_id, None)
+                    continue
             if op_id:
+                if not m_key and (op_id in verified_op_ids or op_id in rejected_op_ids):
+                    continue
                 store.bindings_by_op[op_id] = b
+                if m_key:
+                    verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
+    max_relay_epoch = time.time() + 300.0
     relays_dir = os.path.join(anchor_root, ".relays")
     if os.path.isdir(relays_dir) and not _has_symlink((".relays",)):
-        for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
-            r = _read_regular_json(fp, (".relays", os.path.basename(fp)))
+        for base_name in _list_dir_json_names(relays_dir):
+            fp = os.path.join(relays_dir, base_name)
+            r = _read_regular_json(fp, (".relays", base_name))
             if r is None:
                 continue
             src = _valid_cid(r.get("source_cid"))
             dst = _valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = _finite_epoch(r.get("created_at"))
-            # 排除自指 relay，防止偽造或異常紀錄覆蓋真正的父->子交棒紀錄
+            # 排除自指 relay 與超過未來容許窗口之偽造時間戳，防止劫持 incoming_by_spawned
             if src and dst and src == dst:
+                continue
+            if rel_ts > max_relay_epoch:
                 continue
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(r)
+            if src and dst and op_id:
+                completed_ops.add((src, op_id))
             if dst and rel_ts > 0:
                 prev = store.incoming_by_spawned.get(dst)
                 if not prev or rel_ts >= _finite_epoch(prev.get("created_at")):
                     store.incoming_by_spawned[dst] = r
-                if src and op_id:
-                    completed_ops.add((src, op_id))
 
     ops_dir = os.path.join(anchor_root, ".operations")
     if os.path.isdir(ops_dir) and not _has_symlink((".operations",)):
-        for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
-            op = _read_regular_json(fp, (".operations", os.path.basename(fp)))
+        for base_name in _list_dir_json_names(ops_dir, prefix="cid-"):
+            fp = os.path.join(ops_dir, base_name)
+            op = _read_regular_json(fp, (".operations", base_name))
             if op is None:
                 continue
             src = _valid_cid(op.get("source_cid"))
@@ -228,8 +319,10 @@ class TranscriptSummary:
 def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
     """只掃描輕量 transcript.jsonl 取得最後狀態與最新使用者發言時間，避免載入巨型 transcript_full.jsonl。"""
     summary = TranscriptSummary()
-    if not isinstance(cid, str) or not brain_root or not os.path.isdir(brain_root):
+    clean_brain = brain_root.rstrip(os.sep) or brain_root if brain_root else ""
+    if not isinstance(cid, str) or not clean_brain or os.path.islink(clean_brain) or not os.path.isdir(clean_brain):
         return summary
+    brain_root = clean_brain
     safe_cid = cid.strip()
     if (
         not safe_cid
@@ -292,8 +385,18 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
         raw_bytes = b"".join(chunks)
         if skip_partial:
             nl = raw_bytes.find(b"\n")
-            raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+            cr = raw_bytes.find(b"\r")
+            if nl == -1:
+                sep = cr
+            elif cr == -1:
+                sep = nl
+            else:
+                sep = nl if nl < cr else cr
+            raw_bytes = raw_bytes[sep + 1 :] if sep != -1 else b""
+        # 僅依 \r\n / \r / \n 切分 JSONL，避免未轉義 \u2028/\u2029/\x85 撕裂單行 JSON 造成跨模組 split-brain
+        lines = [ln for ln in re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))]
+        if lines and lines[-1] == "":
+            lines.pop()
     except OSError:
         return summary
     finally:
@@ -351,34 +454,82 @@ _SEC5_HEADING_RE = re.compile(
 
 
 def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
-    """讀取 Compaction Guard 交接筆記第五節（優先不可變 snapshot_path、超長時 fail-closed，並避開檔數／巢狀子標覆寫閘門）。"""
+    """讀取 Compaction Guard 交接筆記第五節（以 O_NOFOLLOW|O_NONBLOCK 拒讀 symlink/FIFO、超長時 fail-closed）。"""
     if not isinstance(relay, dict):
         return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for key in ("snapshot_path", "anchor_path"):
-        p = str(relay.get(key) or "")
-        if p and os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    raw = f.read(MAX_RPC_BYTES + 1)
-                # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
-                if len(raw) > MAX_RPC_BYTES:
-                    return _ANCHOR_TRUNCATED_SENTINEL
-                txt = _strip_fenced_code(raw)
-                if not txt.strip():
-                    continue
-                headings = list(_SEC5_HEADING_RE.finditer(txt))
-                if headings:
-                    # 取最淺層級（如 ## 5.）的首個匹配，防止巢狀 ### 5. 或 #### 5. files changed 取代前面之安全閘門
-                    min_level = min(len(m.group(1)) for m in headings)
-                    chosen = next(m for m in headings if len(m.group(1)) == min_level)
-                    sec = txt[chosen.start():]
-                    next_sec = re.search(
-                        rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-                        sec[1:],
-                        re.IGNORECASE,
-                    )
-                    return sec[: next_sec.start() + 1] if next_sec else sec
-                return txt
-            except OSError:
+        raw_p = relay.get(key)
+        p = raw_p if isinstance(raw_p, str) else ""
+        if not p or "\x00" in p:
+            continue
+        # 若路徑任一非系統父目錄為 symlink，拒絕跟隨讀取；snapshot_path 若存在卻不安全則 fail-closed 不降級至 anchor_path
+        abs_p = os.path.abspath(p)
+        cur_p = os.path.dirname(abs_p)
+        parent_sym = False
+        while cur_p and cur_p != os.path.dirname(cur_p):
+            if os.path.islink(cur_p):
+                real_cur = os.path.realpath(cur_p)
+                if not (cur_p in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur_p}"):
+                    parent_sym = True
+                    break
+            cur_p = os.path.dirname(cur_p)
+        if parent_sym:
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
+            continue
+        try:
+            st_l = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
+            continue
+        try:
+            fd = os.open(p, flags)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
                 continue
+            chunks: List[bytes] = []
+            total = 0
+            limit = MAX_RPC_BYTES + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                chunks.append(chunk)
+            raw = b"".join(chunks).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
+        if len(raw) > MAX_RPC_BYTES or total > MAX_RPC_BYTES:
+            return _ANCHOR_TRUNCATED_SENTINEL
+        txt = _strip_fenced_code(raw)
+        if not txt.strip():
+            continue
+        headings = list(_SEC5_HEADING_RE.finditer(txt))
+        if headings:
+            # 彙整所有符合的 Section 5 區段，防止先出現的淺層 `# 5. Note` / `# 6. Tail` 遮蔽後方真正安全閘門
+            sections: List[str] = []
+            for h in headings:
+                h_level = len(h.group(1))
+                sec = txt[h.start():]
+                next_sec = re.search(
+                    rf"(?m)^ {{0,3}}#{{1,{h_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
+                    sec[1:],
+                    re.IGNORECASE,
+                )
+                sections.append(sec[: next_sec.start() + 1] if next_sec else sec)
+            return "\n".join(sections)
+        return txt
     return ""
