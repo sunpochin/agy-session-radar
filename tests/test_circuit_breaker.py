@@ -1052,6 +1052,31 @@ class RetryCircuitBreakerTests(unittest.TestCase):
                     self.assertTrue(all(s["skipped_reason"] == "RETRY_BUDGET_EXCEEDED" for s in multi_payload["skipped"]))
                     m_resume.assert_not_called()
 
+    def test_linear_time_unwrapping_resists_polynomial_backtracking_dos(self) -> None:
+        import time
+
+        edge = rcb.LineageEdge(
+            parent_cid="dos-p0",
+            child_cid="dos-c1",
+            source="relay",
+            edge_epoch=100.0,
+            priority=3,
+            relay={"source_cid": "dos-p0", "spawned_cid": "dos-c1", "automatic": True, "continue_prompt": "ok"},
+        )
+        synth_hex = "a" * 64
+        # 構造三類曾觸發 CWE-1333 O(N^2) 回溯的 ~512 KiB 對抗性輸入（無閉合標籤、無 > 屬性、重複 anchor.py read-ref 行）
+        unclosed_tags = "<USER_REQUEST>" * 36000
+        unclosed_attr = "<USER_REQUEST " * 36000
+        repeated_cg_lines = "Compaction Guard · header\n" + (f"python3 -B /opt/cg/anchor.py read-ref {synth_hex} --workspace /tmp/w\n" * 5000)
+
+        t0 = time.perf_counter()
+        self.assertFalse(rcb._is_auto_resume_seed_prompt(unclosed_tags, edge))
+        self.assertFalse(rcb._is_auto_resume_seed_prompt(unclosed_attr, edge))
+        self.assertFalse(rcb._is_auto_resume_seed_prompt(repeated_cg_lines, edge))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # 線性 O(N) / 固定三行切分應於數十毫秒內完成（實測 ~15ms；設定寬鬆 250ms CI 門檻防抖動，對比舊版 >30,000ms）
+        self.assertLess(elapsed_ms, 250.0)
+
 
 if __name__ == "__main__":
     unittest.main()

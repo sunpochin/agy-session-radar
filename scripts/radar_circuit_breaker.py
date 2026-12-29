@@ -42,12 +42,20 @@ _BINDING_FILE_KEY_RE = re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$")
 # 強制使用 re.ASCII 僅接受 ASCII 數字，避免全形／非拉丁數字繞過字元檢查
 _INT_LITERAL_RE = re.compile(r"^[+-]?[0-9]+$", re.ASCII)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_USER_REQUEST_RE = re.compile(r"<USER_REQUEST\b[^>]*>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
-# 匹配 Compaction Guard (delivery.reference_text + relay_core.render_prompt) 注入子對話首筆 USER_EXPLICIT 的固定包裝格式
-_CG_PROMPT_FRAMING_RE = re.compile(
-    r"^\s*Compaction Guard\s*·[\s\S]*?\banchor\.py['\"]?\s+read-ref\s+[0-9a-fA-F]{64}\b[\s\S]*?\n"
-    r"[ \t]*(?:继续已授权的步骤|繼續已授權的步驟)\s*[:：][ \t]*\r?\n([\s\S]+)\Z"
+# 以不含跨標籤回溯的單一開關標籤兩段式線性搜尋取代 [\s\S]*?，消除缺閉合標籤時的 O(N^2) 多項式回溯（CWE-1333）
+_USER_REQ_OPEN_RE = re.compile(r"<USER_REQUEST(?:\s[^<>]*)?>", re.IGNORECASE)
+_USER_REQ_CLOSE_RE = re.compile(r"</USER_REQUEST>", re.IGNORECASE)
+# 僅在 Compaction Guard 固定三行標頭的第二行（長度受限）檢查 anchor.py read-ref <64hex>，完全避免跨行萬用字元回溯
+_CG_ANCHOR_CMD_LINE_RE = re.compile(r"\banchor\.py['\"]?\s+read-ref\s+[0-9a-fA-F]{64}\b")
+_CG_STEP_LABELS = frozenset(
+    {
+        "继续已授权的步骤：",
+        "继续已授权的步骤:",
+        "繼續已授權的步驟：",
+        "繼續已授權的步驟:",
+    }
 )
+MAX_CG_HEADER_LINE_CHARS = 8192
 
 
 class InvalidMaxRetriesError(ValueError):
@@ -304,8 +312,14 @@ def _strip_invisible_chars(raw: str) -> str:
 
 
 def _unwrap_user_request_raw(raw: str) -> str:
-    m = _USER_REQUEST_RE.search(raw)
-    return m.group(1) if m else raw
+    """以兩段式線性掃描擷取首組 <USER_REQUEST>...</USER_REQUEST> 內文，保證在 1 MiB 惡意無閉合輸入下仍維持嚴格 O(N)。"""
+    m_open = _USER_REQ_OPEN_RE.search(raw)
+    if m_open is None:
+        return raw
+    m_close = _USER_REQ_CLOSE_RE.search(raw, m_open.end())
+    if m_close is None:
+        return raw
+    return raw[m_open.end() : m_close.start()].strip()
 
 
 def _collapse_ws(text: str) -> str:
@@ -319,10 +333,27 @@ def _extract_user_request_body(raw: str) -> str:
 
 
 def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
-    m = _CG_PROMPT_FRAMING_RE.match(unwrapped_text)
-    if not m:
+    """
+    以固定三行切分（split('\\n', 3)）解析 Compaction Guard 標頭（Compaction Guard · ... / anchor.py read-ref / 继续已授权的步骤：），
+    零跨行萬用字元回溯，在任意長度惡意輸入下皆為 O(1) 標頭檢查。
+    """
+    trimmed = unwrapped_text.lstrip()
+    if not trimmed.startswith("Compaction Guard"):
         return None
-    return m.group(1)
+    parts = trimmed.split("\n", 3)
+    if len(parts) < 4:
+        return None
+    line0 = parts[0].rstrip("\r")
+    line1 = parts[1].rstrip("\r")
+    line2 = parts[2].strip()
+    body = parts[3]
+    if len(line0) > MAX_CG_HEADER_LINE_CHARS or "·" not in line0:
+        return None
+    if len(line1) > MAX_CG_HEADER_LINE_CHARS or _CG_ANCHOR_CMD_LINE_RE.search(line1) is None:
+        return None
+    if line2 not in _CG_STEP_LABELS or not body.strip():
+        return None
+    return body
 
 
 def _matches_builtin_auto_continue_seed(norm_text: str) -> bool:
