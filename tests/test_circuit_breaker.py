@@ -61,6 +61,9 @@ class RetryCircuitBreakerTests(unittest.TestCase):
             -1,
             "-1",
             "-99",
+            "9" * 5000,
+            "٣",
+            "３",
             float("nan"),
             float("inf"),
             float("-inf"),
@@ -81,9 +84,9 @@ class RetryCircuitBreakerTests(unittest.TestCase):
             with self.assertRaises(rcb.InvalidMaxRetriesError, msg=f"should reject {invalid!r}"):
                 rcb.validate_max_retries(invalid)
 
-        # CLI 必須在發出任何 RPC 前以 exit code 2 (INVALID_ARGS) 乾淨拒絕負數與非有限值
+        # CLI 必須在發出任何 RPC 前以 exit code 2 (INVALID_ARGS) 乾淨拒絕負數、非有限值與超長整數
         with mock.patch.object(rp, "audit_sessions") as m_audit:
-            for bad_arg in ("-1", "nan", "inf", "-inf", "2.5", "bad"):
+            for bad_arg in ("-1", "nan", "inf", "-inf", "2.5", "bad", "9" * 5000, "３"):
                 out_json = io.StringIO()
                 with contextlib.redirect_stdout(out_json):
                     rc_j = rp.main(["--scan", "--json", "--max-retries", bad_arg])
@@ -720,6 +723,334 @@ class RetryCircuitBreakerTests(unittest.TestCase):
             )
             self.assertEqual(check_proc.returncode, 2)
             self.assertEqual(json.loads(check_proc.stdout)["error_code"], "INVALID_ARGS")
+
+    def test_compaction_guard_rendered_prompts_sha256_and_invisible_unicode(self) -> None:
+        now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        base = now - 3600
+        synth_digest = "0123456789abcdef" * 4
+
+        def _cg_render(instr: str, *, trad_header: bool = False, quoted_anchor: bool = False) -> str:
+            anchor_cmd = "'/opt/synth cg/anchor.py'" if quoted_anchor else "/opt/synth-cg/anchor.py"
+            step_label = "繼續已授權的步驟：" if trad_header else "继续已授权的步骤："
+            return (
+                "Compaction Guard · 如需读取历史资料，请运行：\n"
+                f"python3 -B {anchor_cmd} read-ref {synth_digest} --workspace /tmp/synth-ws\n"
+                f"{step_label}\n"
+                f"{instr}"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            cfg = os.path.join(tmp, "config")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            convs = []
+
+            # 1. Path A 預設 Compaction Guard 接力（含小寫 <user_request>、零寬字元與跨廠商複審提示詞，automatic=False）-> 累積 retry_depth=3 觸發 STALLED_LOOP
+            for idx in range(4):
+                cid = f"cg-path-a-{idx}"
+                ts = base + idx * 60
+                if idx == 0:
+                    content = "Run integration checks"
+                elif idx == 1:
+                    content = _cg_render(rp.DEFAULT_CONTINUE_PROMPT)
+                elif idx == 2:
+                    zw_seed = rp.DEFAULT_CONTINUE_PROMPT[:10] + "\u200b\ufeff" + rp.DEFAULT_CONTINUE_PROMPT[10:]
+                    content = f"<user_request>\n{_cg_render(zw_seed, quoted_anchor=True)}\n</user_request>"
+                else:
+                    cv_instr = f"{rp.DEFAULT_CONTINUE_PROMPT}\n\n{rp.build_cross_vendor_policy_text('PAUSED_INTERRUPTED')}"
+                    content = f"<USER_REQUEST>{_cg_render(cv_instr, trad_header=True)}</USER_REQUEST>"
+                _write_transcript(
+                    brain,
+                    cid,
+                    [
+                        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(ts), "content": content},
+                        {"type": "GENERIC", "status": "ERROR", "content": "sandbox denied"},
+                    ],
+                )
+                if idx > 0:
+                    prev = f"cg-path-a-{idx - 1}"
+                    _write_json(
+                        os.path.join(anc, ".relays", f"r-cga-{idx}.json"),
+                        {
+                            "source_cid": prev,
+                            "spawned_cid": cid,
+                            "created_at": ts,
+                            "automatic": False,
+                            "mode": "continue",
+                        },
+                    )
+                convs.append(
+                    {
+                        "id": cid,
+                        "metadata": {"createTime": _iso(ts)},
+                        "annotations": {"title": f"CG Path A {idx}", "archived": idx < 3},
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(ts)},
+                    }
+                )
+
+            # 2. Path A 真人顯式傳入自訂 --prompt（automatic=False）-> 視為真人新介入，retry_depth 歸零
+            _write_transcript(
+                brain,
+                "cg-human-0",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(base), "content": "Initial task"},
+                    {"type": "GENERIC", "status": "ERROR", "content": "err"},
+                ],
+            )
+            _write_transcript(
+                brain,
+                "cg-human-1",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": _iso(base + 60),
+                        "content": _cg_render("Refreshed OAuth credentials; rerun migration step 2 only."),
+                    },
+                    {"type": "GENERIC", "status": "ERROR", "content": "err"},
+                ],
+            )
+            _write_json(
+                os.path.join(anc, ".relays", "r-cg-human.json"),
+                {"source_cid": "cg-human-0", "spawned_cid": "cg-human-1", "created_at": base + 60, "automatic": False},
+            )
+            for idx in (0, 1):
+                convs.append(
+                    {
+                        "id": f"cg-human-{idx}",
+                        "metadata": {"createTime": _iso(base + idx * 60)},
+                        "annotations": {"title": f"CG Human {idx}", "archived": idx == 0},
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(base + idx * 60)},
+                    }
+                )
+
+            # 3. automatic=True 且僅存 instruction_sha256（無 continue_prompt 欄位）之連續失敗接力 -> 精準識別並觸發斷路器
+            import hashlib
+
+            auto_instr = "Continue remaining verification steps automatically."
+            auto_sha = hashlib.sha256(auto_instr.encode("utf-8")).hexdigest()
+            for idx in range(4):
+                cid = f"cg-autosha-{idx}"
+                ts = base + idx * 60
+                content = "Start job" if idx == 0 else f"<USER_REQUEST>{_cg_render(auto_instr)}</USER_REQUEST>"
+                _write_transcript(
+                    brain,
+                    cid,
+                    [
+                        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(ts), "content": content},
+                        {"type": "GENERIC", "status": "ERROR", "content": "crash"},
+                    ],
+                )
+                if idx > 0:
+                    _write_json(
+                        os.path.join(anc, ".relays", f"r-autosha-{idx}.json"),
+                        {
+                            "source_cid": f"cg-autosha-{idx - 1}",
+                            "spawned_cid": cid,
+                            "created_at": ts,
+                            "automatic": True,
+                            "instruction_sha256": auto_sha,
+                        },
+                    )
+                convs.append(
+                    {
+                        "id": cid,
+                        "metadata": {"createTime": _iso(ts)},
+                        "annotations": {"title": f"CG AutoSHA {idx}", "archived": idx < 3},
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(ts)},
+                    }
+                )
+
+            items, stats = rp.audit_sessions(
+                caller_cid="synth-caller",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            by_id = {it.cid: it for it in items}
+            self.assertEqual(stats["stalled_loops"], 2)
+            self.assertEqual(by_id["cg-path-a-3"].retry_depth, 3)
+            self.assertTrue(by_id["cg-path-a-3"].stalled_loop)
+            self.assertEqual(by_id["cg-human-1"].retry_depth, 0)
+            self.assertFalse(by_id["cg-human-1"].stalled_loop)
+            self.assertEqual(by_id["cg-autosha-3"].retry_depth, 3)
+            self.assertTrue(by_id["cg-autosha-3"].stalled_loop)
+
+    def test_cid_traversal_non_string_coercion_symlink_and_fifo_defenses(self) -> None:
+        now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        base = now - 600
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            outside = os.path.join(tmp, "outside")
+            anc = os.path.join(tmp, "anchors")
+            cfg = os.path.join(tmp, "config")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            os.makedirs(os.path.join(anc, ".bindings"), exist_ok=True)
+
+            # 在 brain 外部建立假對話紀錄，驗證 ../outside 路徑穿越絕不會被讀取
+            _write_transcript(
+                outside,
+                "secret-conv",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "outside secret"}],
+            )
+            self.assertFalse(rcb.has_new_user_explicit_message(brain, "../outside/secret-conv"))
+            self.assertFalse(rcb.has_new_user_explicit_message(brain, os.path.join(outside, "secret-conv")))
+            self.assertFalse(rcb.has_new_user_explicit_message(brain, "--bad-flag"))
+
+            # 非字串 JSON 欄位（bool/int/list/dict）與路徑穿越 parent_cid 不得覆蓋真實父節點邊
+            _write_transcript(brain, "real-p0", [{"type": "GENERIC", "status": "ERROR", "content": "e0"}])
+            _write_transcript(brain, "real-c1", [{"type": "GENERIC", "status": "ERROR", "content": "e1"}])
+            _write_json(
+                os.path.join(anc, ".relays", "r-valid.json"),
+                {"source_cid": "real-p0", "spawned_cid": "real-c1", "created_at": base},
+            )
+            _write_json(
+                os.path.join(anc, ".relays", "r-bool-src.json"),
+                {"source_cid": True, "spawned_cid": "real-c1", "created_at": base + 50},
+            )
+            _write_json(
+                os.path.join(anc, ".relays", "r-traversal.json"),
+                {"source_cid": "../../outside/secret-conv", "spawned_cid": "real-c1", "created_at": base + 60},
+            )
+            _write_json(
+                os.path.join(anc, ".bindings", "b-int-parent.json"),
+                {"parent_cid": 999, "spawned_cid": "real-c1", "created_at": base + 70},
+            )
+
+            # 超大 JSON (>256 KiB)、symlink JSON、symlink transcript 與 FIFO 皆須安全拒絕且不阻塞
+            with open(os.path.join(anc, ".relays", "r-oversized.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"source_cid":"real-p0","spawned_cid":"real-c1","pad":"' + ("x" * (300 * 1024)) + '"}')
+
+            outside_rel = os.path.join(outside, "evil-relay.json")
+            _write_json(outside_rel, {"source_cid": "evil-p", "spawned_cid": "real-c1", "created_at": base + 90})
+            os.symlink(outside_rel, os.path.join(anc, ".relays", "r-symlink.json"))
+
+            os.symlink(
+                os.path.join(outside, "secret-conv"),
+                os.path.join(brain, "symlinked-cid"),
+            )
+            self.assertFalse(rcb.has_new_user_explicit_message(brain, "symlinked-cid"))
+
+            if hasattr(os, "mkfifo"):
+                fifo_relay = os.path.join(anc, ".relays", "r-fifo.json")
+                os.mkfifo(fifo_relay)
+                fifo_cid_logs = os.path.join(brain, "fifo-cid", ".system_generated", "logs")
+                os.makedirs(fifo_cid_logs, exist_ok=True)
+                os.mkfifo(os.path.join(fifo_cid_logs, "transcript.jsonl"))
+                self.assertFalse(rcb.has_new_user_explicit_message(brain, "fifo-cid"))
+
+            convs = [
+                {"id": True, "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(base)}},
+                {"id": "../evil", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(base)}},
+                {
+                    "id": "real-c1",
+                    "metadata": {"tags": ["resumed-from:../outside/secret-conv"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(base + 10)},
+                },
+            ]
+            items, _ = rp.audit_sessions(
+                caller_cid="synth-caller",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            by_id = {it.cid: it for it in items}
+            self.assertEqual(set(by_id.keys()), {"real-c1"})
+            self.assertEqual(by_id["real-c1"].retry_depth, 1)
+
+    def test_mobile_scan_resume_stalled_loop_and_single_cid_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_a = os.path.join(tmp, "ws-a")
+            ws_b = os.path.join(tmp, "ws-b")
+            lock_dir = os.path.join(tmp, "locks")
+            os.makedirs(ws_a, exist_ok=True)
+            os.makedirs(ws_b, exist_ok=True)
+
+            stalled_a = rp.SessionAuditItem(
+                "deadbeef-stalled-a",
+                "Broken Sandbox A",
+                "p1",
+                "proj-a",
+                ws_a,
+                "RUN_STATE_IDLE",
+                "PAUSED_INTERRUPTED",
+                "mid",
+                120.0,
+                2,
+                retry_depth=3,
+                stalled_loop=True,
+            )
+            stalled_b = rp.SessionAuditItem(
+                "feedface-stalled-b",
+                "Broken Sandbox B",
+                "p2",
+                "proj-b",
+                ws_b,
+                "RUN_STATE_IDLE",
+                "PAUSED_UNSTARTED",
+                "unstarted",
+                115.0,
+                0,
+                retry_depth=4,
+                stalled_loop=True,
+            )
+            stats_stub = {"listed": 2, "superseded_skipped": 0, "stalled_loops": 2}
+
+            with mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir}):
+                # 1. --scan --mobile 僅有 STALLED_LOOP 對話時，顯示 [死迴圈↻N] 並提供單點 --allow-stalled-loop 指令，絕不誤給無效批次 --resume
+                with mock.patch.object(rp, "audit_sessions", return_value=([stalled_a, stalled_b], stats_stub)):
+                    scan_mob = io.StringIO()
+                    with contextlib.redirect_stdout(scan_mob):
+                        self.assertEqual(rp.main(["--scan", "--mobile", "--max-retries", "2"]), 0)
+                    mob_text = scan_mob.getvalue().strip()
+                    self.assertLessEqual(len(mob_text.splitlines()), 15)
+                    self.assertIn("[死迴圈↻3]", mob_text)
+                    self.assertIn("--max-retries 2", mob_text)
+                    self.assertIn("--cid=deadbeef-stalled-a --allow-stalled-loop", mob_text)
+                    self.assertNotIn("⚡ 續跑卡住：", mob_text)
+
+                # 2. --resume --mobile 遭遇斷路器攔截時，必須清楚揭露「略過 N」與 [SKIP:RETRY_BUDGET_EXCEEDED]，不得靜默印出成功 0｜失敗 0
+                with mock.patch.object(rp, "audit_sessions", return_value=([stalled_a, stalled_b], stats_stub)):
+                    res_mob = io.StringIO()
+                    with contextlib.redirect_stdout(res_mob):
+                        self.assertEqual(rp.main(["--resume", "--mobile", "--max-retries", "2"]), 0)
+                    res_mob_text = res_mob.getvalue().strip()
+                    self.assertLessEqual(len(res_mob_text.splitlines()), 15)
+                    self.assertIn("成功 0｜失敗 0｜略過 2", res_mob_text)
+                    self.assertIn("[SKIP:RETRY_BUDGET_EXCEEDED]", res_mob_text)
+                    self.assertIn("--scan --mobile --max-retries 2", res_mob_text)
+
+                # 3. 多組 --cid 同時搭配 --allow-stalled-loop 不得批量解鎖多筆死迴圈（強制單點覆寫）
+                with mock.patch.object(rp, "audit_sessions", return_value=([stalled_a, stalled_b], stats_stub)), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    multi_buf = io.StringIO()
+                    with contextlib.redirect_stdout(multi_buf):
+                        self.assertEqual(
+                            rp.main(
+                                [
+                                    "--resume",
+                                    "--dry-run",
+                                    "--json",
+                                    "--cid",
+                                    "deadbeef",
+                                    "--cid",
+                                    "feedface",
+                                    "--allow-stalled-loop",
+                                ]
+                            ),
+                            0,
+                        )
+                    multi_payload = json.loads(multi_buf.getvalue())
+                    self.assertEqual(multi_payload["resumed"], [])
+                    self.assertEqual(len(multi_payload["skipped"]), 2)
+                    self.assertTrue(all(s["skipped_reason"] == "RETRY_BUDGET_EXCEEDED" for s in multi_payload["skipped"]))
+                    m_resume.assert_not_called()
 
 
 if __name__ == "__main__":
