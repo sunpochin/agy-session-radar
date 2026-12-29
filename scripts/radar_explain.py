@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -22,45 +23,76 @@ MAX_USER_SNIPPET_CHARS = 160
 MAX_EXCERPT_CHARS = 96
 MAX_TITLE_CHARS = 72
 _REDACT_WINDOW_CHARS = 8192
+_MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024
+_MAX_TREE_INDENT_DEPTH = 32
 
-_CONTROL_OR_WS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029\s]+")
+# 一併清除 C1 控制碼（\x80-\x9f）、BiDi 覆寫字元與未配對 UTF-16 surrogate，避免終端機注入與 UTF-8 編碼崩潰
+_CONTROL_OR_WS_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff\s]+"
+)
+# 錨定第二分支於字串開頭（\A），避免缺少 END 標記時退化成 O(N^2) 回溯
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|"
-    r"[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)|"
+    r"\A[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
     re.IGNORECASE,
 )
-_URL_CRED_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?(?:bearer|basic|token)\s+)[^\s'\",;}{\\]+"
+# 負向後行與 32 字元 scheme 上限，避免含 . / - 的長字串在尋找 :// 時退化為 O(N^2) 回溯
+_URL_CRED_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)(?:[^/\s:@]+(?::[^/\s@]*)?|:[^/\s@]+)@",
+    re.IGNORECASE,
 )
-_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{12,}")
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:token|key|api[_-]?key|apikey|secret|sig|signature|code|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|"
+    r"x-amz-signature|x-amz-security-token)=)[^&\s#'\"<>]+"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(authorization(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?[A-Za-z][A-Za-z0-9_.-]*\s+)[^\s'\",;}{\\]+"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(bearer\s+)[A-Za-z0-9._~+/=-]{12,}")
 _CSRF_HEADER_RE = re.compile(
-    r"(?i)\b(x-antigravity-csrf-token(?:\\?['\"])?\s*[:=]\s*)(?:\\?['\"])?[^\s'\",;}{\\]+(?:\\?['\"])?"
+    r"(?i)(?<![A-Za-z0-9_-])(x-antigravity-csrf-token(?:\\?['\"])?\s*[:=]\s*)(?:\\?['\"])?[^\s'\",;}{\\]+(?:\\?['\"])?"
 )
 _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"\b(?:"
     r"gh[pousr]_[A-Za-z0-9_]{12,}|"
     r"github_pat_[A-Za-z0-9_]{12,}|"
+    r"glpat-[A-Za-z0-9_-]{12,}|"
     r"sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|"
+    r"rk_(?:live|test)_[A-Za-z0-9_-]{12,}|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"npm_[A-Za-z0-9]{16,}|"
+    r"hf_[A-Za-z0-9]{16,}|"
+    r"whsec_[A-Za-z0-9+/=_-]{12,}|"
     r"AIza[0-9A-Za-z_-]{20,}|"
-    r"AKIA[0-9A-Z]{16}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r")"
 )
-_SECRET_KV_QUOTED_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_.-]*(?:"
-    r"csrf[_-]?token|api[_-]?key|secret(?:[_-]?key)?|password|passwd|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|firebase[_-]?token|"
-    r"service[_-]?role[_-]?key|private[_-]?key|client[_-]?secret"
-    r"))(?:\\?['\"])?\s*([:=])\s*\\?(['\"])([^'\"\r\n]{3,160}?)\\?\3"
+_SECRET_KEY_NAMES = (
+    r"csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|"
+    r"set-cookie|cookie|token"
+)
+# 使用負向後行限定每個識別字只從開頭嘗試一次，搭配 64 字元前綴上限杜絕 '.' / '-' 引發的 O(N^2) 回溯
+_SECRET_KEY_PREFIX = r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}?(?:" + _SECRET_KEY_NAMES + r"))"
+_SECRET_KV_DQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*([:=])\s*"(?:\\.|[^"\\\r\n])*(?:"|\Z)'
+)
+_SECRET_KV_SQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*([:=])\s*'(?:\\.|[^'\\\r\n])*(?:'|\Z)"
+)
+_SECRET_KV_ESCAPED_DQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r'\\?"\s*([:=])\s*\\"(?:\\[^"]|[^\\\r\n])*(?:\\"|\Z)'
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_.-]*(?:"
-    r"csrf[_-]?token|api[_-]?key|secret(?:[_-]?key)?|password|passwd|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|firebase[_-]?token|"
-    r"service[_-]?role[_-]?key|private[_-]?key|client[_-]?secret"
-    r"))(?:\\?['\"])?\s*([:=])\s*([^\s'\",;}{\\]{4,})"
+    _SECRET_KEY_PREFIX + r"(?:\\?['\"])?\s*([:=])\s*([^\s'\",;}{\\]+)"
 )
 
 # 細分 _GATE_PATTERNS 的具名子規則，讓 --explain 能指出精確命中的安全閘門類別，同時以 rp.matches_gate_pattern 為最終判定準則
@@ -200,7 +232,11 @@ def sanitize_diagnostic_text(
     if not raw:
         return ""
 
-    # 先以有界視窗限制正規表示式掃描長度，避免超大惡意字串引發正則退化，同時在視窗內先遮罩再截斷以免劈開 [REDACTED]
+    # 必須在截斷尾端視窗前先遮罩 PEM 私鑰區塊，避免 >16KB 未閉合 PEM 的 BEGIN 標頭被切掉而外洩私鑰內容
+    if "PRIVATE KEY" in raw.upper():
+        raw = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", raw)
+
+    # 先以有界視窗限制後續正規表示式掃描長度，並在視窗內先遮罩再截斷以免劈開 [REDACTED]
     if len(raw) > _REDACT_WINDOW_CHARS * 2:
         raw = raw[-_REDACT_WINDOW_CHARS:] if from_tail else raw[:_REDACT_WINDOW_CHARS]
 
@@ -208,14 +244,24 @@ def sanitize_diagnostic_text(
     if len(live_csrf) >= 4 and live_csrf in raw:
         raw = raw.replace(live_csrf, "[REDACTED_CSRF_TOKEN]")
 
-    scrubbed = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", raw)
-    scrubbed = _URL_CRED_RE.sub(r"\1[REDACTED]@", scrubbed)
-    scrubbed = _CSRF_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    scrubbed = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = _URL_CRED_RE.sub(r"\1[REDACTED]@", raw) if "://" in raw and "@" in raw else raw
+    if "=" in scrubbed and ("?" in scrubbed or "&" in scrubbed):
+        scrubbed = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", scrubbed)
+    lower_scrub = scrubbed.lower()
+    if "csrf" in lower_scrub:
+        scrubbed = _CSRF_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "authorization" in lower_scrub:
+        scrubbed = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "bearer" in lower_scrub:
+        scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
     scrubbed = _KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", scrubbed)
-    scrubbed = _SECRET_KV_QUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
-    scrubbed = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", scrubbed)
+    if "cookie" in lower_scrub:
+        scrubbed = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "=" in scrubbed or ":" in scrubbed:
+        scrubbed = _SECRET_KV_ESCAPED_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+        scrubbed = _SECRET_KV_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+        scrubbed = _SECRET_KV_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+        scrubbed = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", scrubbed)
     scrubbed = _CONTROL_OR_WS_RE.sub(" ", scrubbed).strip()
 
     if max_len <= 0:
@@ -238,11 +284,78 @@ def sanitize_diagnostic_text(
     return sliced_head + "…"
 
 
+def _safe_cid_component(cid: str) -> bool:
+    """拒絕空值、相對目錄與含路徑分隔符或控制字元的 CID，防止 resumed-from:/relay 夾帶路徑穿越。"""
+    if not cid or cid in {".", ".."}:
+        return False
+    if "/" in cid or "\\" in cid or "\x00" in cid:
+        return False
+    if _CONTROL_OR_WS_RE.search(cid):
+        return False
+    return True
+
+
+def _is_contained_under(root_dir: str, target_path: str) -> bool:
+    try:
+        base = os.path.abspath(root_dir)
+        cand = os.path.abspath(target_path)
+        return os.path.commonpath([base, cand]) == base and cand != base
+    except ValueError:
+        return False
+
+
+def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[bytes], bool]:
+    """以 O_NOFOLLOW | O_NONBLOCK 開啟並驗證為一般檔案後進行有界讀取，阻擋 symlink 追蹤與 FIFO 阻塞。"""
+    if not path or max_bytes < 0:
+        return None, False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False
+        chunks: List[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            part = os.read(fd, min(65536, limit - total))
+            if not part:
+                break
+            chunks.append(part)
+            total += len(part)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            return data[:max_bytes], True
+        return data, False
+    except OSError:
+        return None, False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
+    """僅對通過路徑穿越檢查的 CID 呼叫 transcript 解析，其餘回傳空摘要。"""
+    if _safe_cid_component(cid):
+        cand = os.path.join(brain_dir, cid)
+        if _is_contained_under(brain_dir, cand):
+            return rp_mod.inspect_transcript(brain_dir, cid)
+    ts_cls = getattr(rp_mod, "TranscriptSummary", None)
+    if ts_cls is not None:
+        return ts_cls()
+    return rp_mod.inspect_transcript(brain_dir, "__invalid_cid__")
+
+
 def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]:
-    """統計輕量 transcript.jsonl 各類事件筆數與損毀行數，不保留任何原始長內容。"""
-    tf = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+    """統計輕量 transcript.jsonl 各類事件筆數與損毀行數，採有界 O_NOFOLLOW 讀取且不保留原始長內容。"""
     counts: Dict[str, Any] = {
         "exists": False,
+        "truncated": False,
         "total_lines": 0,
         "valid_events": 0,
         "malformed_lines": 0,
@@ -252,13 +365,20 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
         "other_event_count": 0,
         "by_type": {},
     }
-    if not os.path.isfile(tf):
+    if not _safe_cid_component(cid):
+        return counts
+    tf = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+    if not _is_contained_under(brain_dir, tf):
+        return counts
+    raw_bytes, truncated = _read_regular_file_bounded(tf, _MAX_TRANSCRIPT_BYTES)
+    if raw_bytes is None:
         return counts
     counts["exists"] = True
+    counts["truncated"] = truncated
     by_type: Dict[str, int] = {}
     try:
-        with open(tf, "r", encoding="utf-8", errors="replace") as f:
-            for raw_line in f:
+        for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            if True:
                 counts["total_lines"] += 1
                 stripped = raw_line.strip()
                 if not stripped:
@@ -282,7 +402,7 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
                         counts["user_explicit_count"] += 1
                 else:
                     counts["other_event_count"] += 1
-    except OSError:
+    except ValueError:
         return counts
     counts["by_type"] = dict(sorted(by_type.items()))
     return counts
@@ -297,11 +417,14 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
     if not os.path.isdir(bindings_dir):
         return []
     records: List[Dict[str, Any]] = []
+    max_binding_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
     for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
+        raw_bytes, truncated = _read_regular_file_bounded(fp, max_binding_bytes)
+        if raw_bytes is None or truncated:
+            continue
         try:
-            with open(fp, "r", encoding="utf-8") as f:
-                obj = json.load(f)
-        except (OSError, ValueError, RecursionError):
+            obj = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, RecursionError):
             continue
         if not isinstance(obj, dict):
             continue
@@ -320,19 +443,23 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
     return records
 
 
-def _fetch_diagnostic_conversations(rp_mod: Any, limit: int) -> List[Dict[str, Any]]:
+def _fetch_diagnostic_conversations_split(
+    rp_mod: Any, limit: int
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    先透過 list_recent_conversations 取得未封存對話（確保活躍對話不被大量歷史封存紀錄擠出 limit），
-    再於憑證可用時選配補抓已封存（archived=true）的歷史世代，避免跨次呼叫產生未封存集合 TOCTOU 漂移。
+    回傳 (active_convs, archived_convs) 兩個獨立清單：
+    active_convs 嚴格對應 list_recent_conversations（供淘汰／封存／listed 判定與 --scan 完全一致），
+    archived_convs 僅用於補齊 --tree 的歷史家譜節點與視覺邊。
     """
     if limit <= 0:
-        return []
+        return [], []
     active_convs = list(rp_mod.list_recent_conversations(limit))
     seen_ids = {
         str(c.get("id") or "").strip()
         for c in active_convs
         if isinstance(c, dict) and str(c.get("id") or "").strip()
     }
+    archived_convs: List[Dict[str, Any]] = []
     try:
         resp = rp_mod.call_conversation_rpc(
             "ListConversations",
@@ -347,11 +474,16 @@ def _fetch_diagnostic_conversations(rp_mod: Any, limit: int) -> List[Dict[str, A
                     continue
                 if rp_mod._as_dict(conv.get("annotations")).get("archived"):
                     seen_ids.add(cid)
-                    active_convs.append(conv)
+                    archived_convs.append(conv)
     except (rp_mod.LoopbackRpcError, OSError, ValueError):
         # 補抓歷史封存屬最佳努力增強；若測試僅 mock list_recent_conversations 或服務不支援則靜默略過
         pass
-    return active_convs
+    return active_convs, archived_convs
+
+
+def _fetch_diagnostic_conversations(rp_mod: Any, limit: int) -> List[Dict[str, Any]]:
+    active_convs, archived_convs = _fetch_diagnostic_conversations_split(rp_mod, limit)
+    return active_convs + archived_convs
 
 
 def _identify_gate_rule(rp_mod: Any, inspect_text: str) -> Tuple[str, str]:
@@ -390,7 +522,7 @@ def _identify_waiting_rule(rp_mod: Any, choice_block: str, cleaned_last_line: st
 
 
 def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """回傳交接筆記第五節的讀取來源（snapshot_path 優先）、超限 fail-closed 狀態與脫敏摘要。"""
+    """以單次 O_NOFOLLOW | O_NONBLOCK 有界讀取解析交接筆記第五節，防止 symlink 追蹤、FIFO 阻塞與重複開檔。"""
     meta: Dict[str, Any] = {
         "source_key": "none",
         "truncated_fail_closed": False,
@@ -400,26 +532,53 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
     }
     if not isinstance(incoming_relay, dict):
         return meta
+    max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
+    truncated_sentinel = str(getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)"))
+    sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
+    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files?|lines?|items?|steps?|tests?)"))
     for key in ("snapshot_path", "anchor_path"):
         path = str(incoming_relay.get(key) or "")
-        if path and os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    probe = f.read(rp_mod.MAX_RPC_BYTES + 1)
-                if len(probe) > rp_mod.MAX_RPC_BYTES:
-                    meta["source_key"] = key
-                    meta["truncated_fail_closed"] = True
-                    break
-                if rp_mod._strip_fenced_code(probe).strip():
-                    meta["source_key"] = key
-                    break
-            except OSError:
-                continue
-    sec5 = rp_mod.read_anchor_section5(incoming_relay)
-    if sec5:
+        if not path:
+            continue
+        raw_bytes, truncated = _read_regular_file_bounded(path, max_bytes)
+        if raw_bytes is None:
+            continue
+        meta["source_key"] = key
+        if truncated:
+            meta["truncated_fail_closed"] = True
+            meta["has_content"] = True
+            meta["_raw_section5"] = truncated_sentinel
+            meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
+            break
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        # 字元數上限與 resume_paused.read_anchor_section5 對齊
+        if len(raw_text) > max_bytes:
+            meta["truncated_fail_closed"] = True
+            meta["has_content"] = True
+            meta["_raw_section5"] = truncated_sentinel
+            meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
+            break
+        txt = rp_mod._strip_fenced_code(raw_text)
+        if not txt.strip():
+            meta["source_key"] = "none"
+            continue
+        sec5 = txt
+        if sec5_heading_re is not None:
+            headings = list(sec5_heading_re.finditer(txt))
+            if headings:
+                min_level = min(len(m.group(1)) for m in headings)
+                chosen = next(m for m in headings if len(m.group(1)) == min_level)
+                sec = txt[chosen.start() :]
+                next_sec = re.search(
+                    rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{sec5_count_words}\b)|$)",
+                    sec[1:],
+                    re.IGNORECASE,
+                )
+                sec5 = sec[: next_sec.start() + 1] if next_sec else sec
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
+        break
     return meta
 
 
@@ -531,13 +690,64 @@ def _build_diagnostic_index(
     ).strip()
     brain_dir, cfg_dir, anc_dir = _resolve_roots(brain_root, config_root, anchor_root)
 
-    convs = conversations if conversations is not None else _fetch_diagnostic_conversations(rp_mod, limit)
+    # limit <= 0 時短路回傳空索引，避免仍載入本機 .relays/.bindings 把活躍會話誤標為 ARCHIVED_OR_UNLISTED
+    if conversations is None and limit <= 0:
+        empty_anchor_cls = getattr(rp_mod, "AnchorLineageStore", None)
+        empty_store = (
+            empty_anchor_cls(
+                available=False,
+                outgoing_by_source={},
+                incoming_by_spawned={},
+                bindings_by_op={},
+                pending_ops_by_source={},
+            )
+            if empty_anchor_cls is not None
+            else rp_mod.load_anchor_store(os.path.join(anc_dir, "__nonexistent__"))
+        )
+        empty_ctx: Dict[str, Any] = {
+            "now": now,
+            "valid_now": valid_now,
+            "max_epoch": max_epoch,
+            "cutoff_epoch": cutoff_epoch,
+            "max_age_hours": max_age_hours,
+            "caller": caller,
+            "brain_dir": brain_dir,
+            "cfg_dir": cfg_dir,
+            "anc_dir": anc_dir,
+            "anchor_store": empty_store,
+            "listed_count": 0,
+            "older_lineage_siblings": set(),
+            "older_lineage_tips": {},
+            "lineage_tip_by_group": {},
+            "active_lineage_groups": {},
+            "supersession_edges": {},
+            "audit_active_cids": set(),
+            "strict_active_cids": set(),
+            "transcript_cache": {},
+        }
+        return {}, empty_ctx
+
+    if conversations is None:
+        active_convs, archived_convs = _fetch_diagnostic_conversations_split(rp_mod, limit)
+    else:
+        active_convs = []
+        archived_convs = []
+        for conv in conversations:
+            if not isinstance(conv, dict):
+                continue
+            ann_chk = rp_mod._optional_dict(conv.get("annotations"))
+            if ann_chk is not None and ann_chk.get("archived"):
+                archived_convs.append(conv)
+            else:
+                active_convs.append(conv)
+
     projects_map = rp_mod.load_projects_map(cfg_dir)
     anchor_store = rp_mod.load_anchor_store(anc_dir)
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
+    # 淘汰與封存邊僅由 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
     _, older_lineage_siblings, tag_edges, older_lineage_tips = rp_mod._collect_tag_lineage_details(
-        convs, anchor_store
+        active_convs, anchor_store
     )
     supersession_edges = rp_mod._build_supersession_edges(anchor_store, tag_edges)
 
@@ -546,14 +756,13 @@ def _build_diagnostic_index(
     strict_active_cids: Set[str] = set()
     convs_by_id: Dict[str, Dict[str, Any]] = {}
     listed_count = 0
-    for conv in convs:
+    for conv in active_convs:
         if not isinstance(conv, dict):
             continue
         cid = str(conv.get("id") or "").strip()
         if not cid:
             continue
         listed_count += 1
-        # 同 CID 重複出現時保留首筆（通常為未封存最新紀錄）
         if cid not in convs_by_id:
             convs_by_id[cid] = conv
         ann_loose = rp_mod._as_dict(conv.get("annotations"))
@@ -562,6 +771,14 @@ def _build_diagnostic_index(
         ann_strict = rp_mod._optional_dict(conv.get("annotations"))
         if ann_strict is not None and not ann_strict.get("archived"):
             strict_active_cids.add(cid)
+
+    # 已封存紀錄僅補進視覺化圖譜，不影響活躍淘汰判定與 listed 統計
+    for conv in archived_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("id") or "").strip()
+        if cid and cid not in convs_by_id:
+            convs_by_id[cid] = conv
 
     # 彙整四種來源（.relays、.bindings、resumed-from:、lineage:）的所有已知節點與有向邊
     edge_map: Dict[Tuple[str, str], _DiagnosticEdge] = {}
@@ -625,7 +842,7 @@ def _build_diagnostic_index(
             m_seq = re.search(r"·\s*(?:续|續)\s*#(\d+)\b", title_str)
             if m_seq:
                 seq = rp_mod._parse_nonneg_int(m_seq.group(1))
-        lin_id = str(inc.get("lineage_id") or "").strip()
+        lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
         parents: List[str] = []
         for tag in tags:
             if tag.startswith(rp_mod.RESUMED_FROM_PREFIX):
@@ -636,7 +853,7 @@ def _build_diagnostic_index(
                         parents.append(p_cid)
                     _record_edge(p_cid, cid, "resumed-from", created_ts or updated_ts)
             elif tag.startswith("lineage:") and not lin_id:
-                lin_id = tag.split(":", 1)[1].strip()
+                lin_id = sanitize_diagnostic_text(tag.split(":", 1)[1], 96)
         resumed_from_by_cid[cid] = parents
         if lin_id:
             lineage_by_cid[cid] = lin_id
@@ -647,10 +864,10 @@ def _build_diagnostic_index(
     for cid in all_cids:
         inc = rp_mod._as_dict(anchor_store.incoming_by_spawned.get(cid))
         if cid not in lineage_by_cid:
-            lin_id = str(inc.get("lineage_id") or "").strip()
+            lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
             if not lin_id:
                 for out_rel in anchor_store.outgoing_by_source.get(cid, ()):
-                    cand = str(out_rel.get("lineage_id") or "").strip()
+                    cand = sanitize_diagnostic_text(out_rel.get("lineage_id") or "", 96)
                     if cand:
                         lin_id = cand
                         break
@@ -714,7 +931,7 @@ def _build_diagnostic_index(
 
         ann = ann_opt if ann_opt is not None else {}
         state = state_opt if state_opt is not None else {}
-        archived = bool(ann.get("archived")) if not malformed_rpc else False
+        archived = bool(ann_opt.get("archived")) if ann_opt is not None else False
         run_state = str(state.get("runState") or "RUN_STATE_IDLE") if validated_rs is not None else repr(state.get("runState"))
         is_running = validated_rs in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}
         parent_conv_id = str(meta.get("parentConversationId") or "").strip()
@@ -738,7 +955,7 @@ def _build_diagnostic_index(
         proj_name, ws_path = projects_map.get(pid, (pid[:8] if pid else "global", ""))
         ts_info = transcript_cache.get(cid)
         if ts_info is None:
-            ts_info = rp_mod.inspect_transcript(brain_dir, cid)
+            ts_info = _safe_inspect_transcript(rp_mod, brain_dir, cid)
             transcript_cache[cid] = ts_info
 
         leaf_item = rp_mod.classify_leaf_session(conv, ts_info, anchor_store, proj_name, ws_path)
@@ -1528,13 +1745,13 @@ def explain_session(
             if edge.edge_epoch > 0
             else 0.0
         )
-        child_ts_info = transcript_cache.get(edge.target_cid) or rp.inspect_transcript(ctx["brain_dir"], edge.target_cid)
+        child_ts_info = transcript_cache.get(edge.target_cid) or _safe_inspect_transcript(rp, ctx["brain_dir"], edge.target_cid)
         transcript_cache[edge.target_cid] = child_ts_info
         outgoing_details.append(
             {
-                "target_cid": edge.target_cid,
-                "sources": list(edge.sources),
-                "operation_ids": list(edge.operation_ids),
+                "target_cid": sanitize_diagnostic_text(edge.target_cid, 160),
+                "sources": [sanitize_diagnostic_text(s, 128) for s in edge.sources],
+                "operation_ids": [sanitize_diagnostic_text(op, 128) for op in edge.operation_ids],
                 "edge_epoch": edge.edge_epoch,
                 "edge_iso": _format_iso_utc(edge.edge_epoch),
                 "child_last_user_epoch": child_ts_info.last_user_epoch,
@@ -1561,10 +1778,10 @@ def explain_session(
         "ok": True,
         "mode": "explain",
         "elapsed_ms": elapsed_ms,
-        "query": (cid_or_prefix or "").strip(),
-        "cid": target.cid,
+        "query": sanitize_diagnostic_text(cid_or_prefix or "", 160),
+        "cid": sanitize_diagnostic_text(target.cid, 160),
         "title": target.title,
-        "project_id": target.project_id,
+        "project_id": sanitize_diagnostic_text(target.project_id, 128),
         "project_name": target.project_name,
         "workspace_path": target.workspace_path,
         "model": sanitize_diagnostic_text(target.leaf_item.model, 64),
@@ -1577,7 +1794,7 @@ def explain_session(
             "archived": target.archived,
             "malformed_rpc": target.malformed_rpc,
             "is_subagent": target.is_subagent,
-            "parent_conversation_id": target.parent_conversation_id,
+            "parent_conversation_id": sanitize_diagnostic_text(target.parent_conversation_id, 160),
             "is_caller": target.is_caller,
             "update_epoch": target.update_epoch,
             "update_iso": _format_iso_utc(target.update_epoch),
@@ -1608,8 +1825,8 @@ def explain_session(
         },
         "anchor_section5": {
             "has_incoming_relay": inc_relay is not None,
-            "source_cid": str((inc_relay or {}).get("source_cid") or "").strip(),
-            "operation_id": str((inc_relay or {}).get("operation_id") or "").strip(),
+            "source_cid": sanitize_diagnostic_text((inc_relay or {}).get("source_cid") or "", 160),
+            "operation_id": sanitize_diagnostic_text((inc_relay or {}).get("operation_id") or "", 128),
             "binding_delivery_state": sanitize_diagnostic_text((inc_binding or {}).get("delivery_state") or "", 32),
             "binding_consumed_at": rp._finite_epoch((inc_binding or {}).get("consumed_at")),
             "source_key": sec5_meta["source_key"],
@@ -1621,14 +1838,14 @@ def explain_session(
         "supersession": {
             "is_superseded": target.is_superseded_in_scan,
             "archival_eligible": target.archival_eligible,
-            "superseded_by": target.superseded_by,
+            "superseded_by": sanitize_diagnostic_text(target.superseded_by, 160),
             "supersession_source": target.supersession_source,
-            "lineage_id": target.lineage_id,
+            "lineage_id": sanitize_diagnostic_text(target.lineage_id, 96),
             "seq": target.seq,
             "is_older_lineage_sibling": target.cid in ctx["older_lineage_siblings"],
-            "lineage_tip_cid": tip_cid,
+            "lineage_tip_cid": sanitize_diagnostic_text(tip_cid, 160),
             "lineage_tip_epoch": tip_ts,
-            "resumed_from_tags": list(target.resumed_from_cids),
+            "resumed_from_tags": [sanitize_diagnostic_text(c, 160) for c in target.resumed_from_cids],
             "effective_supersession_epoch": eff_sup_ts,
             "effective_supersession_iso": _format_iso_utc(eff_sup_ts),
             "parent_last_user_epoch": parent_user_ts,
@@ -1849,51 +2066,71 @@ def build_lineage_tree(
         ascii_lines: List[str] = []
         max_depth = 1
 
-        def _render_dfs(cur_cid: str, prefix: str, incoming_edge: Optional[_DiagnosticEdge], is_last: bool, depth: int, path_set: Set[str]) -> None:
+        def _render_iterative(start_cid: str) -> None:
             nonlocal max_depth
-            if depth > max_depth:
-                max_depth = depth
-            cur = nodes[cur_cid]
-            connector = "" if depth == 1 else ("└── " if is_last else "├── ")
-            via_str = f"({ '+'.join(incoming_edge.sources) }) " if incoming_edge is not None else ""
+            # 採顯式疊代堆疊搭配單一可變 path_set（enter/exit）與縮排上限，確保超長交接鏈維持嚴格 O(V+E) 且不觸發 RecursionError
+            path_set: Set[str] = set()
+            stack: List[Tuple[str, str, str, Optional[_DiagnosticEdge], bool, int]] = [
+                ("enter", start_cid, "", None, True, 1)
+            ]
+            while stack:
+                kind, cur_cid, prefix, incoming_edge, is_last, depth = stack.pop()
+                if kind == "exit":
+                    path_set.discard(cur_cid)
+                    continue
+                if depth > max_depth:
+                    max_depth = depth
+                cur = nodes[cur_cid]
+                connector = "" if depth == 1 else ("└── " if is_last else "├── ")
+                depth_tag = f"[d={depth}] " if depth > _MAX_TREE_INDENT_DEPTH else ""
+                if incoming_edge is not None:
+                    safe_srcs = "+".join(sanitize_diagnostic_text(s, 128) for s in incoming_edge.sources)
+                    via_str = f"({safe_srcs}) {depth_tag}"
+                else:
+                    via_str = depth_tag
 
-            if cur_cid in path_set:
-                ascii_lines.append(
-                    f"{prefix}{connector}{via_str}↻ {_md_inline_code(cur_cid[:8])} [CYCLE_BACK_EDGE to {_md_inline_code(cur_cid)}]"
+                if cur_cid in path_set:
+                    ascii_lines.append(
+                        f"{prefix}{connector}{via_str}↻ {_md_inline_code(cur_cid[:8])} [CYCLE_BACK_EDGE to {_md_inline_code(cur_cid)}]"
+                    )
+                    continue
+
+                if cur_cid in rendered_in_comp:
+                    ascii_lines.append(
+                        f"{prefix}{connector}{via_str}↗ {_md_inline_code(cur_cid[:8])} [SHARED_DAG_NODE — see above]"
+                    )
+                    continue
+
+                rendered_in_comp.add(cur_cid)
+                line = _format_tree_node_line(
+                    cur,
+                    prefix=prefix,
+                    connector=connector,
+                    via_str=via_str,
+                    out_count=len(children_by_cid.get(cur_cid, ())),
                 )
-                return
+                ascii_lines.append(line)
 
-            if cur_cid in rendered_in_comp:
-                ascii_lines.append(
-                    f"{prefix}{connector}{via_str}↗ {_md_inline_code(cur_cid[:8])} [SHARED_DAG_NODE — see above]"
+                kids = sorted(
+                    children_by_cid.get(cur_cid, ()),
+                    key=lambda e: (e.edge_epoch, e.target_cid),
                 )
-                return
-
-            rendered_in_comp.add(cur_cid)
-            line = _format_tree_node_line(cur, prefix=prefix, connector=connector, via_str=via_str, out_count=len(children_by_cid.get(cur_cid, ())))
-            ascii_lines.append(line)
-
-            next_prefix = prefix + ("" if depth == 1 else ("    " if is_last else "│   "))
-            kids = sorted(
-                children_by_cid.get(cur_cid, ()),
-                key=lambda e: (e.edge_epoch, e.target_cid),
-            )
-            next_path = path_set | {cur_cid}
-            for idx, edge in enumerate(kids):
-                _render_dfs(
-                    edge.target_cid,
-                    next_prefix,
-                    edge,
-                    idx == len(kids) - 1,
-                    depth + 1,
-                    next_path,
-                )
+                if kids:
+                    if depth == 1 or depth >= _MAX_TREE_INDENT_DEPTH:
+                        next_prefix = prefix
+                    else:
+                        next_prefix = prefix + ("    " if is_last else "│   ")
+                    path_set.add(cur_cid)
+                    stack.append(("exit", cur_cid, "", None, True, depth))
+                    for idx in range(len(kids) - 1, -1, -1):
+                        edge = kids[idx]
+                        stack.append(("enter", edge.target_cid, next_prefix, edge, idx == len(kids) - 1, depth + 1))
 
         root_cids: List[str] = []
         for r_node in roots:
             if r_node.cid not in rendered_in_comp:
                 root_cids.append(r_node.cid)
-                _render_dfs(r_node.cid, "", None, True, 1, set())
+                _render_iterative(r_node.cid)
 
         # 若連通元件內仍有因局部雙向環而未由主要根到達的節點，逐一補齊入口確保 100% 節點覆蓋
         while len(rendered_in_comp) < len(comp_nodes):
@@ -1902,7 +2139,7 @@ def build_lineage_tree(
                 key=lambda n: (n.create_epoch or n.update_epoch, n.cid),
             )
             root_cids.append(rem.cid)
-            _render_dfs(rem.cid, "", None, True, 1, set())
+            _render_iterative(rem.cid)
 
         lin_ids = sorted({n.lineage_id for n in comp_nodes if n.lineage_id})
         proj_names = sorted({n.project_name for n in comp_nodes if n.project_name and n.project_name != "global"})
@@ -1921,7 +2158,7 @@ def build_lineage_tree(
 
             serialized_nodes.append(
                 {
-                    "cid": n.cid,
+                    "cid": sanitize_diagnostic_text(n.cid, 160),
                     "title": n.title,
                     "project_name": n.project_name,
                     "run_state": sanitize_diagnostic_text(n.run_state, 64),
@@ -1929,19 +2166,19 @@ def build_lineage_tree(
                     "archived": n.archived,
                     "effective_status": n.effective_status,
                     "leaf_category": str(n.leaf_item.category),
-                    "lineage_id": n.lineage_id,
+                    "lineage_id": sanitize_diagnostic_text(n.lineage_id, 96),
                     "seq": n.seq,
                     "is_parent": bool(children_by_cid.get(n.cid)),
                     "retained": n.retained,
                     "retention_code": n.retention_code,
                     "retention_detail": n.retention_detail,
-                    "superseded_by": n.superseded_by,
+                    "superseded_by": sanitize_diagnostic_text(n.superseded_by, 160),
                     "effective_supersession_epoch": n.effective_supersession_epoch,
                     "last_user_epoch": n.ts_info.last_user_epoch,
                     "outgoing_edges": [
                         {
-                            "target_cid": e.target_cid,
-                            "sources": list(e.sources),
+                            "target_cid": sanitize_diagnostic_text(e.target_cid, 160),
+                            "sources": [sanitize_diagnostic_text(s, 128) for s in e.sources],
                             "edge_epoch": e.edge_epoch,
                         }
                         for e in sorted(children_by_cid.get(n.cid, ()), key=lambda x: (x.edge_epoch, x.target_cid))
@@ -2000,9 +2237,11 @@ def _format_tree_node_line(
     elif node.retention_code == "SUPERSEDED_PENDING_ARCHIVE":
         target_short = _md_inline_code(node.superseded_by[:8]) if node.superseded_by else "`tip`"
         badge_extra = f" *[SUPERSEDED_PENDING_ARCHIVE -> {target_short}]*"
+    # 將標題內的 Markdown 連結與粗體徽章符號轉義，防止偽造 [RETAINED:...] 或注入惡意超連結
+    safe_title = node.title.replace("[", "(").replace("]", ")").replace("**", "").replace("`", "'")
     return (
         f"{prefix}{connector}{via_str}{_md_inline_code(node.cid[:8])}{seq_note} "
-        f"`[{status}{cat_note}]` {node.title}{fork_note}{badge_extra}"
+        f"`[{status}{cat_note}]` {safe_title}{fork_note}{badge_extra}"
     )
 
 
@@ -2055,10 +2294,34 @@ def run_diagnostic_cli(args: Any, *, rp_mod: Any = None, t0: Optional[float] = N
     if getattr(args, "explain", None) is not None and getattr(args, "tree", False):
         return _emit_error("INVALID_ARGS", "--explain and --tree cannot be used together.", 2)
 
-    if getattr(args, "resume", False) or getattr(args, "archive_superseded", False) or getattr(args, "archive_after_stop", ""):
+    incompatible_flags = [
+        flag
+        for attr, flag in (
+            ("resume", "--resume"),
+            ("archive_superseded", "--archive-superseded"),
+            ("archive_after_stop", "--archive-after-stop"),
+            ("verify_child", "--verify-child"),
+            ("no_archive_source", "--no-archive-source"),
+            ("include_waiting", "--include-waiting"),
+            ("include_done", "--include-done"),
+            ("scan", "--scan"),
+            ("prompt", "--prompt"),
+            ("cross_vendor_review", "--cross-vendor-review"),
+            ("model", "--model"),
+            ("dry_run", "--dry-run"),
+            ("allow_worktree_collision", "--allow-worktree-collision"),
+            ("enrich", "--enrich"),
+            ("with_reviewlatch", "--with-reviewlatch"),
+            ("export_svg", "--export-svg"),
+            ("mobile", "--mobile"),
+            ("cid", "--cid"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if incompatible_flags:
         return _emit_error(
             "INVALID_ARGS",
-            "--explain and --tree are strictly read-only and cannot be combined with --resume or --archive-*.",
+            f"--explain and --tree are strictly read-only and cannot be combined with {', '.join(incompatible_flags)}.",
             2,
         )
 
@@ -2076,15 +2339,20 @@ def run_diagnostic_cli(args: Any, *, rp_mod: Any = None, t0: Optional[float] = N
         except rp.AmbiguousCidError as exc:
             return _emit_error(
                 "AMBIGUOUS_CID",
-                str(exc),
+                sanitize_diagnostic_text(str(exc), 240),
                 2,
                 extra={
-                    "prefix": exc.prefix,
-                    "matches": [it.cid for it in exc.matches],
+                    "prefix": sanitize_diagnostic_text(exc.prefix, 160),
+                    "matches": [sanitize_diagnostic_text(it.cid, 160) for it in exc.matches],
                 },
             )
         except CidNotFoundError as exc:
-            return _emit_error("CID_NOT_FOUND", str(exc), 1, extra={"query": exc.query})
+            return _emit_error(
+                "CID_NOT_FOUND",
+                sanitize_diagnostic_text(str(exc), 240),
+                1,
+                extra={"query": sanitize_diagnostic_text(exc.query, 160)},
+            )
         except rp.LoopbackRpcError as exc:
             return _emit_error(exc.code, exc.detail, 3)
 

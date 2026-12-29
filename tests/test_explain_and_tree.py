@@ -703,5 +703,241 @@ class ExplainAndLineageTreeTests(unittest.TestCase):
             self.assertEqual(json.loads(bad_flag_proc.stdout)["error_code"], "INVALID_ARGS")
 
 
+    def test_redos_safety_and_extended_credential_redaction(self) -> None:
+        import time
+
+        # 16 KB dotted / hyphenated strings and missing-END PEM input must stay linear (< 0.25s total)
+        t0 = time.perf_counter()
+        rx.sanitize_diagnostic_text("a." * 8000, 180)
+        rx.sanitize_diagnostic_text("a-" * 8000, 180)
+        rx.sanitize_diagnostic_text("x" * 16000 + "-----END RSA PRIVATE KEY-----", 180)
+        rx.sanitize_diagnostic_text("-----BEGIN RSA PRIVATE KEY-----\n" + ("M" * 16000), 180)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"sanitize_diagnostic_text took too long: {elapsed:.3f}s")
+
+        # >16 KB unclosed PEM dump must NOT leak body lines via tail-window truncation
+        big_pem = "-----BEGIN RSA PRIVATE KEY-----\n" + ("SECRETKEYBODYLINE1234567890\n" * 800)
+        scrubbed_big_pem = rx.sanitize_diagnostic_text(big_pem, 180, from_tail=True)
+        self.assertNotIn("SECRETKEYBODYLINE", scrubbed_big_pem)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", scrubbed_big_pem)
+
+        # Quoted secrets >160 chars & opposite quotes
+        long_secret = "Q" * 220
+        s1 = rx.sanitize_diagnostic_text(f'{{"refresh_token": "{long_secret}"}}', 180)
+        self.assertNotIn("QQQQQQ", s1)
+        s2 = rx.sanitize_diagnostic_text('{"password": "p@ss\'word12345"}', 180)
+        self.assertNotIn("p@ss", s2)
+        self.assertNotIn("word12345", s2)
+
+        # Generic *_TOKEN, short secrets, cookies, query params, non-HTTP URLs, arbitrary Auth scheme, new prefixes
+        cases = [
+            ("GITHUB_TOKEN=abc123def456", "abc123def456"),
+            ("SESSION_TOKEN=xyz789", "xyz789"),
+            ("api_key=ab", "=ab"),
+            ("Cookie: session=supersecretval; theme=dark", "supersecretval"),
+            ("Set-Cookie: sid=anothersecret; HttpOnly", "anothersecret"),
+            ("https://example.com/cb?token=qtok999&sig=qsig888&code=qcode777", "qtok999"),
+            ("https://example.com/cb?token=qtok999&sig=qsig888&code=qcode777", "qsig888"),
+            ("postgres://admin:dbpass99@db.local/app", "dbpass99"),
+            ("redis://:redispw42@cache.local:6379", "redispw42"),
+            ("https://ghp_rawuserpat123456789@github.com/org/repo.git", "ghp_rawuserpat123456789"),
+            ("Authorization: ApiKey mycustomkeyvalue999", "mycustomkeyvalue999"),
+            ("ASIA1234567890ABCDEF", "ASIA1234567890ABCDEF"),
+            ("glpat-1234567890abcdefgh", "glpat-1234567890abcdefgh"),
+            ("npm_1234567890abcdefghij", "npm_1234567890abcdefghij"),
+            ("hf_1234567890abcdefghij", "hf_1234567890abcdefghij"),
+            ("whsec_1234567890abcdef", "whsec_1234567890abcdef"),
+            ("rk_live_1234567890abcdef", "rk_live_1234567890abcdef"),
+        ]
+        for raw_val, secret in cases:
+            out = rx.sanitize_diagnostic_text(raw_val, 180)
+            self.assertNotIn(secret, out, f"Leaked {secret!r} from {raw_val!r} -> {out!r}")
+
+    def test_symlink_and_cid_path_traversal_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = os.path.join(tmp, "secret.txt")
+            with open(secret_file, "w", encoding="utf-8") as f:
+                f.write("TOP_SECRET_EXTERNAL_CONTENT")
+            sym_anchor = os.path.join(tmp, "sym-anchor.md")
+            os.symlink(secret_file, sym_anchor)
+
+            meta = rx._inspect_anchor_section5_meta(rp, {"snapshot_path": sym_anchor})
+            self.assertFalse(meta["has_content"])
+            self.assertNotIn("TOP_SECRET_EXTERNAL_CONTENT", meta["sanitized_snippet"])
+
+            brain = os.path.join(tmp, "brain")
+            os.makedirs(brain, exist_ok=True)
+            # Symlinked transcript.jsonl inside a valid CID dir must be ignored
+            tf_dir = os.path.join(brain, "sym-cid", ".system_generated", "logs")
+            os.makedirs(tf_dir, exist_ok=True)
+            os.symlink(secret_file, os.path.join(tf_dir, "transcript.jsonl"))
+            self.assertFalse(rx._inspect_transcript_event_counts(brain, "sym-cid")["exists"])
+
+            # Path-traversal CIDs must be rejected before touching filesystem
+            self.assertFalse(rx._safe_cid_component("../escape"))
+            self.assertFalse(rx._safe_cid_component("/etc/passwd"))
+            self.assertFalse(rx._inspect_transcript_event_counts(brain, "../escape")["exists"])
+            empty_ts = rx._safe_inspect_transcript(rp, brain, "../escape")
+            self.assertFalse(empty_ts.exists)
+
+            # Symlinked .bindings JSON must be ignored
+            anc = os.path.join(tmp, "anc")
+            bdir = os.path.join(anc, ".bindings")
+            os.makedirs(bdir, exist_ok=True)
+            real_bind = os.path.join(tmp, "real-bind.json")
+            with open(real_bind, "w", encoding="utf-8") as f:
+                json.dump({"parent_cid": "p1", "spawned_cid": "c1", "created_at": 1700000000}, f)
+            os.symlink(real_bind, os.path.join(bdir, "binding-sym.json"))
+            self.assertEqual(rx._load_direct_binding_edges(anc, rp), [])
+
+    def test_deep_chain_iterative_no_recursion_error_and_surrogate_ansi_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+
+            base_ts = 1700000000.0
+            n = 1050
+            convs = []
+            for i in range(n):
+                cid = f"deep-{i:04d}"
+                tags = [f"lineage:bad\x1b[31m\nFORGED\ud83d\x9b"]
+                if i > 0:
+                    tags.append(f"resumed-from:deep-{i - 1:04d}")
+                convs.append(
+                    {
+                        "id": cid,
+                        "metadata": {
+                            "createTime": "2023-11-14T22:13:20Z",
+                            "tags": tags,
+                        },
+                        "annotations": {
+                            "title": "Spoof **[RETAINED:FAKE]** [link](https://bad.invalid) \ud83d\x9b",
+                            "archived": False,
+                        },
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:13:20Z"},
+                    }
+                )
+            tree_rep = rx.build_lineage_tree(
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=base_ts + 3600,
+                rp_mod=rp,
+            )
+            self.assertEqual(tree_rep["stats"]["lineage_nodes"], n)
+            self.assertEqual(tree_rep["trees"][0]["max_depth"], n)
+            # Must encode cleanly as UTF-8 JSON without UnicodeEncodeError from unpaired surrogates
+            encoded = json.dumps(tree_rep, ensure_ascii=False).encode("utf-8").decode("utf-8")
+            self.assertNotIn("\x1b", encoded)
+            self.assertNotIn("\x9b", encoded)
+            md = rx.format_tree_markdown(tree_rep)
+            self.assertIn("[d=33]", md)
+            self.assertNotIn("**[RETAINED:FAKE]**", md)
+            self.assertNotIn("[link](https://bad.invalid)", md)
+            # Output size stays bounded (indentation capped at 32)
+            self.assertLess(max(len(line) for line in tree_rep["trees"][0]["rendered_lines"]), 400)
+
+    def test_archived_bridge_parity_and_malformed_archived_flag_and_limit_zero_nonempty_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(cfg, exist_ok=True)
+            rel_dir = os.path.join(anc, ".relays")
+            os.makedirs(rel_dir, exist_ok=True)
+
+            # 3-gen native tag chain: Gen1 (unarchived) -> Gen2 (archived) -> Gen3 (unarchived)
+            # Without .relays, live --scan only queries includeArchived:False so Gen1 stays active, NOT superseded!
+            convs = [
+                {
+                    "id": "gen1-unarchived",
+                    "metadata": {"createTime": "2023-11-14T22:13:20Z", "tags": []},
+                    "annotations": {"title": "Gen 1", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:13:20Z"},
+                },
+                {
+                    "id": "gen2-archived",
+                    "metadata": {"createTime": "2023-11-14T22:15:00Z", "tags": ["resumed-from:gen1-unarchived"]},
+                    "annotations": {"title": "Gen 2", "archived": True},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:15:00Z"},
+                },
+                {
+                    "id": "gen3-unarchived",
+                    "metadata": {"createTime": "2023-11-14T22:16:00Z", "tags": ["resumed-from:gen2-archived"]},
+                    "annotations": {"title": "Gen 3", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:16:00Z"},
+                },
+                {
+                    "id": "malformed-archived",
+                    "metadata": {"createTime": "2023-11-14T22:16:00Z", "tags": []},
+                    "annotations": {"title": "Old Archived", "archived": True},
+                    "state": {"runState": 12345, "updateTime": "2023-11-14T22:16:00Z"},
+                },
+            ]
+            rep_g1 = rx.explain_session(
+                "gen1-unarchived",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            self.assertFalse(rep_g1["supersession"]["is_superseded"])
+            self.assertFalse(rep_g1["supersession"]["archival_eligible"])
+
+            rep_mal = rx.explain_session(
+                "malformed-archived",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            self.assertTrue(rep_mal["rpc_state"]["archived"])
+            self.assertEqual(rep_mal["effective_status"], "ARCHIVED")
+
+            # Non-empty .relays with --limit 0 must short-circuit cleanly without loading anchors as ARCHIVED_OR_UNLISTED
+            with open(os.path.join(rel_dir, "r1.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "live-parent", "spawned_cid": "live-child", "created_at": 1700000100}, f)
+            with (
+                mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_ANCHOR_ROOT": anc}, clear=False),
+                mock.patch.object(rp, "list_recent_conversations", side_effect=AssertionError("no RPC on limit 0")),
+                mock.patch.object(rp, "call_conversation_rpc", side_effect=AssertionError("no RPC on limit 0")),
+            ):
+                buf_zero = io.StringIO()
+                with contextlib.redirect_stdout(buf_zero):
+                    rc_zero = rp.main(["--tree", "--limit", "0", "--json"])
+                self.assertEqual(rc_zero, 0)
+                zero_data = json.loads(buf_zero.getvalue())
+                self.assertEqual(zero_data["trees"], [])
+                self.assertEqual(zero_data["stats"]["archived_nodes"], 0)
+
+    def test_incompatible_cli_flags_fail_closed(self) -> None:
+        bad_invocations = [
+            ["--tree", "--export-svg", "out.svg", "--json"],
+            ["--tree", "--mobile", "--json"],
+            ["--tree", "--cid", "abc", "--json"],
+            ["--explain", "abc", "--enrich", "--json"],
+            ["--explain", "abc", "--with-reviewlatch", "--json"],
+            ["--explain", "abc", "--dry-run", "--json"],
+            ["--explain", "abc", "--scan", "--json"],
+            ["--tree", "--include-done", "--json"],
+            ["--tree", "--prompt", "hi", "--json"],
+        ]
+        for argv in bad_invocations:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rp.main(argv)
+            self.assertEqual(rc, 2, f"Expected exit 2 for {argv}, got {rc}")
+            self.assertEqual(json.loads(buf.getvalue())["error_code"], "INVALID_ARGS")
+
 if __name__ == "__main__":
     unittest.main()
