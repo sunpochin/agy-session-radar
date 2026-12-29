@@ -56,6 +56,8 @@ _CG_STEP_LABELS = frozenset(
     }
 )
 MAX_CG_HEADER_LINE_CHARS = 8192
+# 先在 C 層跳過所有可印 ASCII 與標準空白（[\t\n\r -~]），僅針對控制碼或非 ASCII 區段查詢 unicodedata，避免 ~1.5 MiB 輸入在 Python 迴圈逐字查表逾時
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\t\n\r -~]+")
 
 
 class InvalidMaxRetriesError(ValueError):
@@ -324,15 +326,9 @@ def _read_bounded_regular_json(
             pass
 
 
-def _strip_invisible_chars(raw: str) -> str:
-    """移除零寬字元、BOM、Bidi 控制符與非空白控制字元，防止隱形字元破壞自動種子提示詞比對。"""
-    if not raw:
-        return ""
+def _clean_non_printable_match(match: re.Match[str]) -> str:
     out: List[str] = []
-    for ch in raw:
-        if ch in ("\n", "\r", "\t", " "):
-            out.append(ch)
-            continue
+    for ch in match.group(0):
         cat = unicodedata.category(ch)
         if cat in {"Cf", "Cc", "Cs"}:
             continue
@@ -341,6 +337,13 @@ def _strip_invisible_chars(raw: str) -> str:
             continue
         out.append(ch)
     return "".join(out)
+
+
+def _strip_invisible_chars(raw: str) -> str:
+    """移除零寬字元、BOM、Bidi 控制符與非空白控制字元，防止隱形字元破壞自動種子提示詞比對。"""
+    if not raw:
+        return ""
+    return _NON_PRINTABLE_ASCII_RE.sub(_clean_non_printable_match, raw)
 
 
 def _unwrap_user_request_raw(raw: str) -> str:

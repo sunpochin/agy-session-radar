@@ -2069,7 +2069,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 with open(args.export_svg, "w", encoding="utf-8") as svg_f:
                     svg_f.write(re_enrich.render_fleet_svg(tick_items, tick_stats, tick_ms))
             if args.export_html:
-                # 讓 --watch --export-html 每輪同樣透過 0o600 原子替換更新，並納入執行中子代理的同目錄衝突警示
+                # 讓 --watch --export-html 每輪同樣同步 stalled_loop 狀態並透過 0o600 原子替換更新，納入執行中子代理的同目錄衝突警示
+                for it in tick_items:
+                    if isinstance(it, SessionAuditItem):
+                        it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
                 tick_conflicts = rg.annotate_worktree_conflicts(
                     tick_items + tick_running_subagents,
                     auto_resumable_states=AUTO_RESUMABLE_STATES,
@@ -2081,6 +2084,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                     conflicts_map=tick_conflicts,
                 )
                 try:
@@ -2148,6 +2152,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
             limit=args.limit,
             max_age_hours=args.max_age_hours,
+            max_retries=max_retries_val,
             conflicts_map=conflicts_fallback,
         )
         try:

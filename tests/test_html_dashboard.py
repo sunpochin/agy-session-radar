@@ -839,6 +839,62 @@ assert.strictEqual(copyBtnTampered.getAttribute("data-failed"), "");
             self.assertTrue(os.path.isfile(svg_p))
             self.assertTrue(os.path.isfile(html_p))
 
+    def test_post_merge_stalled_loop_watch_and_explain_guards(self) -> None:
+        stalled_item = _make_item("dead1234", "PAUSED_INTERRUPTED", title="Stalled Task")
+        stalled_item.retry_depth = 3
+        stalled_item.stalled_loop = True
+        doc = rh.render_fleet_html(
+            [stalled_item],
+            {"listed": 1, "superseded_skipped": 0},
+            5.0,
+            script_cmd="python3 scripts/resume_paused.py",
+            max_age_hours=1000.004,
+            max_retries=2,
+        )
+        self.assertIn("STALLED_LOOP (retry#3)", doc)
+        self.assertIn(
+            "python3 scripts/resume_paused.py --resume --max-age-hours 1000.004 --max-retries 2 --cid dead1234 --allow-stalled-loop --prompt &quot;&lt;after fixing root cause&gt;&quot;",
+            doc,
+        )
+        self.assertIn("python3 scripts/resume_paused.py --resume --max-age-hours 1000.004 --max-retries 2", doc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            watch_html = os.path.join(tmp, "watch-fleet.html")
+            stats = {"listed": 1, "superseded_skipped": 0, "age_skipped": 0, "subagent_skipped": 0, "anchor_store": 0}
+            with mock.patch.object(rp, "audit_sessions", return_value=([stalled_item], stats)):
+                buf_w = io.StringIO()
+                with redirect_stdout(buf_w):
+                    rc_w = rp.main(["--watch", "0.01", "--max-iterations", "1", "--max-retries", "2", "--export-html", watch_html, "--json"])
+                self.assertEqual(rc_w, 0)
+                self.assertTrue(os.path.isfile(watch_html))
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(os.lstat(watch_html).st_mode), 0o600)
+                with open(watch_html, "r", encoding="utf-8") as wf:
+                    w_doc = wf.read()
+                self.assertIn("STALLED_LOOP (retry#3)", w_doc)
+
+                # --watch --export-html 遇到預置 symlink 亦必須 fail-closed 回傳 exit code 2 (EXPORT_HTML_FAILED)
+                victim = os.path.join(tmp, "victim.txt")
+                with open(victim, "w", encoding="utf-8") as vf:
+                    vf.write("SAFE")
+                bad_link = os.path.join(tmp, "watch-evil.html")
+                os.symlink(victim, bad_link)
+                buf_w_err = io.StringIO()
+                with redirect_stdout(buf_w_err):
+                    rc_w_err = rp.main(["--watch", "0.01", "--max-iterations", "1", "--export-html", bad_link, "--json"])
+                self.assertEqual(rc_w_err, 2)
+                err_obj = json.loads(buf_w_err.getvalue())
+                self.assertEqual(err_obj["error_code"], "EXPORT_HTML_FAILED")
+                with open(victim, "r", encoding="utf-8") as vf:
+                    self.assertEqual(vf.read(), "SAFE")
+
+            # --explain 唯讀診斷模式即使顯式傳入空字串 --export-html "" 亦必須拒絕（INVALID_ARGS, exit 2）
+            buf_ex = io.StringIO()
+            with redirect_stdout(buf_ex):
+                rc_ex = rp.main(["--explain", "dead1234", "--export-html", "", "--json"])
+            self.assertEqual(rc_ex, 2)
+            self.assertEqual(json.loads(buf_ex.getvalue())["error_code"], "INVALID_ARGS")
+
 
 if __name__ == "__main__":
     unittest.main()

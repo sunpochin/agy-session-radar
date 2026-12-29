@@ -59,6 +59,8 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("max_retries", "--max-retries", ("3",)),
     ("stats_days", "--stats-days", ("7.0", "7")),
     ("dispatch_cooldown_sec", "--dispatch-cooldown-sec", ("30.0", "30")),
+    ("export_svg", "--export-svg", ("",)),
+    ("export_html", "--export-html", ("",)),
 )
 _MAX_TREE_INDENT_DEPTH = 32
 

@@ -21,6 +21,7 @@ import radar_guardrails as rg
 
 DEFAULT_SCAN_LIMIT = 80
 DEFAULT_MAX_AGE_HOURS = 72.0
+DEFAULT_MAX_RETRIES = 3
 
 # 嚴格白名單：必須以 ASCII 英數開頭（阻絕前導減號旗標注入），僅允許英數與 _ . : -，徹底隔絕 shell 元字元與換行
 _SAFE_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -162,27 +163,32 @@ def _format_scope_args(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> str:
-    """保留非預設的 --limit 與 --max-age-hours 掃描範圍，避免複製出的指令靜默擴大或縮小目標集。"""
+    """保留非預設的 --limit、--max-age-hours 與 --max-retries 掃描範圍，避免複製出的指令靜默改變目標集或重試門檻。"""
     parts: List[str] = []
-    try:
-        lim_val = int(limit)
-    except (TypeError, ValueError):
-        lim_val = DEFAULT_SCAN_LIMIT
+    lim_val = _safe_int(limit, DEFAULT_SCAN_LIMIT)
     if lim_val != DEFAULT_SCAN_LIMIT:
         lim_str = str(lim_val)
         parts.append(f"--limit={shlex.quote(lim_str)}" if lim_val < 0 else f"--limit {shlex.quote(lim_str)}")
 
-    try:
-        age_val = float(max_age_hours)
-    except (TypeError, ValueError):
-        age_val = DEFAULT_MAX_AGE_HOURS
-    if math.isfinite(age_val) and age_val != DEFAULT_MAX_AGE_HOURS:
-        age_str = str(int(age_val)) if age_val.is_integer() else f"{age_val:g}"
+    age_val = _safe_float(max_age_hours, DEFAULT_MAX_AGE_HOURS)
+    if age_val != DEFAULT_MAX_AGE_HOURS:
+        # 使用無損 str(age_val) 而非 :g，避免超過 6 位有效數字的浮點數（如 1000.004）被截斷縮短掃描視窗
+        age_str = str(int(age_val)) if age_val.is_integer() else str(age_val)
         parts.append(
             f"--max-age-hours={shlex.quote(age_str)}"
             if age_val < 0
             else f"--max-age-hours {shlex.quote(age_str)}"
+        )
+
+    retries_val = _safe_int(max_retries, DEFAULT_MAX_RETRIES)
+    if retries_val != DEFAULT_MAX_RETRIES:
+        retries_str = str(retries_val)
+        parts.append(
+            f"--max-retries={shlex.quote(retries_str)}"
+            if retries_val < 0
+            else f"--max-retries {shlex.quote(retries_str)}"
         )
     return (" " + " ".join(parts)) if parts else ""
 
@@ -196,12 +202,13 @@ def build_bulk_resume_command(
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> str:
     """建立安全批次續跑 PAUSED_* 的單行指令；若命令路徑含控制字元則 fail-closed 回傳空字串。"""
     resolved = resolve_default_script_cmd() if script_cmd is None else script_cmd
     if not _is_safe_script_cmd(resolved):
         return ""
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     return f"{resolved} --resume{scope_suffix}"
 
 
@@ -212,6 +219,8 @@ def build_resume_command(
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    stalled_loop: bool = False,
 ) -> str:
     """
     依對話狀態與防禦性 CID 白名單產生可一鍵複製的 shell-safe `--resume --cid <cid>` 指令。
@@ -225,7 +234,7 @@ def build_resume_command(
     if not _is_safe_script_cmd(resolved):
         return ""
 
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     quoted_cid = shlex.quote(str(cid))
     base_cmd = f"{resolved} --resume{scope_suffix} --cid {quoted_cid}"
 
@@ -233,6 +242,8 @@ def build_resume_command(
         return f'{base_cmd} --prompt "<decision>"'
     if category == "BLOCKED_GATE":
         return f'{base_cmd} --cross-vendor-review --prompt "Continue fixing"'
+    if stalled_loop is True:
+        return f'{base_cmd} --allow-stalled-loop --prompt "<after fixing root cause>"'
     return base_cmd
 
 
@@ -1267,6 +1278,7 @@ def render_fleet_html(
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     conflicts_map: Optional[Dict[str, List[str]]] = None,
 ) -> str:
     """
@@ -1364,6 +1376,18 @@ def render_fleet_html(
             lineage_lbl,
         ]
 
+        is_stalled = getattr(it, "stalled_loop", False) is True
+        retry_depth = max(0, _safe_int(getattr(it, "retry_depth", 0), 0))
+        if is_stalled:
+            stalled_lbl = f"STALLED_LOOP (retry#{retry_depth})" if retry_depth > 0 else "STALLED_LOOP"
+            search_tokens.append("STALLED_LOOP")
+            search_tokens.append(stalled_lbl)
+            badge_parts.append(
+                '<span class="badge badge-conflict" '
+                'title="Circuit breaker tripped after repeated unprogressed auto-resumes">'
+                f"{escape_html(stalled_lbl)}</span>"
+            )
+
         for peer in peers:
             peer_lbl = f"CONFLICT:{peer[:8]}"
             search_tokens.append(peer)
@@ -1411,6 +1435,8 @@ def render_fleet_html(
                 script_cmd=script_cmd,
                 limit=limit,
                 max_age_hours=max_age_hours,
+                max_retries=max_retries,
+                stalled_loop=is_stalled,
             )
             if cid_safe
             else ""
@@ -1560,7 +1586,7 @@ def render_fleet_html(
             "</button>"
         )
 
-    bulk_cmd = build_bulk_resume_command(script_cmd=script_cmd, limit=limit, max_age_hours=max_age_hours)
+    bulk_cmd = build_bulk_resume_command(script_cmd=script_cmd, limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     bulk_bar_html = ""
     if resumable_cnt > 0 and bulk_cmd:
         bulk_bar_html = (

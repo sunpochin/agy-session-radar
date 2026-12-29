@@ -971,7 +971,8 @@ def run_watch_loop(
                         )
                     else:
                         print(f"ERROR [{code}]: {detail}", file=err, flush=True)
-                    return 3
+                    # 對齊單次掃描：匯出檔案安全檢查失敗（EXPORT_HTML_FAILED）回傳 2，Loopback RPC 連線錯誤維持回傳 3
+                    return 2 if str(code) == "EXPORT_HTML_FAILED" else 3
                 raise
 
             tick_epoch = _sanitize_epoch(eff_now())
