@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_text_hygiene.py、scripts/radar_rpc.py、scripts/radar_transcript.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py、scripts/hook_adapter.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -88,6 +88,16 @@ To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cr
 - **Safe Full-CID Targeting & Fail-Closed Disambiguation**: Session-specific commands emit full CIDs via `--cid=<shlex.quote(cid)>` (preventing 8-char prefix collisions, shell metacharacter injection, and leading-dash flag injection), omit commands for CIDs/paths containing whitespace or control/line-separator characters, and raise `AmbiguousCidError` (exit code 2) in `select_targets()` when a `--cid` prefix matches more than one non-running session.
 - **Compact `--resume --mobile` Results**: `format_mobile_resume_results()` enforces the same `<= 15` line cap when `--resume --mobile` dispatches targets (including `--dry-run` and `--json` `mobile_brief`), sorting failures ahead of successes so error details are never truncated.
 - **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses control/line-separator characters and whitespace, replaces `[` / `]` / `|` with `(` / `)` / `/`, truncates first, and then escapes `\` to `\\` so truncation never splits an escape pair and titles cannot break Markdown links or exceed the 15-line cap. Conversation URIs are percent-encoded after stripping control characters, and inline code spans adapt backtick fence lengths via `_md_inline_code()`.
+
+### 2.9 Modular Core Subsystems & Full Symbol Compatibility
+
+To keep subsystem boundaries cohesive and reduce merge conflicts across contributors without breaking existing callers (`import resume_paused as rp`) or unit-test mocks, `scripts/` is partitioned into an acyclic stdlib-only module DAG:
+
+- **`scripts/radar_text_hygiene.py`** *(leaf)*: Invisible Unicode normalization (`_strip_invisible_unicode`), CommonMark fenced/indented/inline code and quoted-mention stripping, positive continue-fix intent detection (`_has_positive_continue_fix_intent`), cross-vendor review prompt builders, and safety-gate / choice / completion regex matching (`matches_gate_pattern`).
+- **`scripts/radar_rpc.py`** *(leaf)*: SSRF-hardened loopback `ConversationService` client (`LoopbackRpcError`, `_NoRedirectHandler`, `validate_loopback_url`, `call_conversation_rpc`, `MAX_RPC_BYTES`) and fail-closed JSON/timestamp validators (`_as_dict`, `_optional_dict`, `_validated_run_state`, `_as_str_list`, `_parse_nonneg_int`, `parse_iso_epoch`, `_finite_epoch`).
+- **`scripts/radar_transcript.py`** *(depends on `radar_rpc`, `radar_text_hygiene`)*: Project workspace mapping (`load_projects_map`), optional Compaction Guard store loader (`AnchorLineageStore`, `load_anchor_store`), lightweight `transcript.jsonl` scanner (`TranscriptSummary`, `inspect_transcript`, `extract_user_request_body`), and fail-closed Section-5 gate extractor (`read_anchor_section5`).
+- **`scripts/radar_guardrails.py`** & **`scripts/radar_enrich.py`**: Worktree collision / OS file-lock guardrails and opt-in git / anchor-drift / ReviewLatch / Fleet SVG telemetry.
+- **`scripts/resume_paused.py`** *(orchestrator & compatibility facade)*: Re-exports every public and `_underscore` symbol from `radar_text_hygiene`, `radar_rpc`, and `radar_transcript`, owns DAG lineage collapse, 6-state leaf classification, parallel resume/archival, mobile/Markdown formatting, and CLI dispatch (`select_targets()`, `main()`). All RPC callers inside `resume_paused.py` (`archive_conversation`, `list_recent_conversations`, `archive_after_stop_worker`, `resume_single_session`) resolve `call_conversation_rpc` dynamically at call time (and accept optional `rpc_fn=None` injection) so `unittest.mock.patch.object(rp, "call_conversation_rpc", ...)` and `mock.patch("resume_paused.call_conversation_rpc", ...)` continue intercepting every RPC call. Standalone installation (`scripts/install.sh --standalone`) copies `"$REPO_ROOT/scripts/"radar_*.py` alongside `resume_paused.py`, `auto_archive_hook.py`, and `hook_adapter.py`.
 
 ## 3. Rejected Alternatives
 
