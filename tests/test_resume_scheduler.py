@@ -458,8 +458,10 @@ class ResumeSchedulerTests(unittest.TestCase):
             link_path = os.path.join(link_dir, "resume-paused")
             os.symlink(real_main, link_path)
             env = dict(os.environ, PYTHONSAFEPATH="1")
+            # Python 3.9/3.10 尚無 -P，退回 -I 同樣會移除腳本目錄避免隱含 sys.path[0]
+            safepath_flag = "-P" if sys.version_info >= (3, 11) else "-I"
             proc = subprocess.run(
-                [sys.executable, "-P", link_path, "--resume", "--stagger-ms", "1e14", "--json"],
+                [sys.executable, safepath_flag, link_path, "--resume", "--stagger-ms", "1e14", "--json"],
                 cwd=link_dir,
                 env=env,
                 capture_output=True,
