@@ -1837,6 +1837,54 @@ class TestCodeRabbitHardeningRegressions(unittest.TestCase):
         self.assertEqual(proc_ho.returncode, 2)
         self.assertEqual(proc_ho.stdout, b"")
 
+    def test_multichar_unicode_named_escape_fails_closed_without_typeerror(self) -> None:
+        import subprocess
+        import tempfile
+
+        adapter_script = os.path.join(SCRIPT_DIR, "hook_adapter.py")
+
+        # 單字元具名跳脫應正常運作
+        single_policy = ha.HookPolicy(denied_input_patterns=(r"\N{LATIN SMALL LETTER A}",))
+        ev_pre = ha.normalize_event(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-keycap",
+                "tool_name": "Bash",
+                "tool_input": {"command": "a"},
+            },
+        )
+        self.assertEqual(ha.evaluate_policy_decision(ev_pre, single_policy).action, "deny")
+
+        # 多字元具名序列（如 KEYCAP DIGIT ONE）必須轉為 PolicyEvaluationError 而非 TypeError 逃逸
+        with self.assertRaises(ha.PolicyEvaluationError):
+            ha._validate_safe_regex(r"\N{KEYCAP DIGIT ONE}")
+
+        multi_policy = ha.HookPolicy(denied_input_patterns=(r"\N{KEYCAP DIGIT ONE}",))
+        decision_pre = ha.evaluate_policy_decision(ev_pre, multi_policy)
+        self.assertEqual(decision_pre.action, "deny")
+        self.assertTrue(decision_pre.fail_closed)
+        self.assertEqual(decision_pre.rule_id, "fail_closed_invalid_policy")
+
+        # process_hook_bytes 與無 --event 的 Antigravity Stop CLI 也必須安全降級為 {"decision":"stop"}
+        agy_stop = b'{"hookEventName":"Stop","conversationId":"cid-keycap"}'
+        rc, body, decision = ha.process_hook_bytes("antigravity", agy_stop, policy=multi_policy)
+        self.assertEqual((rc, body), (0, {"decision": "stop"}))
+        self.assertTrue(decision.fail_closed)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = os.path.join(tmpdir, "policy.json")
+            with open(policy_path, "w", encoding="utf-8") as fh:
+                json.dump({"denied_input_patterns": [r"\N{KEYCAP DIGIT ONE}"]}, fh)
+            proc = subprocess.run(
+                [sys.executable, adapter_script, "--host", "antigravity", "--policy-file", policy_path],
+                input=agy_stop,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout.decode("utf-8")), {"decision": "stop"})
+
 
 if __name__ == "__main__":
     unittest.main()

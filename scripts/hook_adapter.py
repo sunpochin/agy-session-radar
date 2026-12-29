@@ -746,6 +746,11 @@ def _parse_escape_atom(
             ch = unicodedata.lookup(char_name)
         except KeyError as exc:
             raise PolicyEvaluationError(f"Unknown Unicode character name: {char_name}") from exc
+        if len(ch) != 1:
+            # 拒絕如 KEYCAP DIGIT ONE 等多字元具名序列，避免 ord(ch) 拋出 TypeError 逃逸 fail-closed 邊界
+            raise PolicyEvaluationError(
+                f"Multi-character Unicode named sequence is unsupported: {char_name}"
+            )
         cp = ord(ch)
         b = _codepoint_bucket(cp)
         return close_brace + 1, b, (b if cp < 128 else 0), cp, False
