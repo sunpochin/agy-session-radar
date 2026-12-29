@@ -962,7 +962,7 @@ class ExplainAndLineageTreeTests(unittest.TestCase):
             self.assertFalse(rx._safe_inspect_transcript(rp, brain, "sym-tf").exists)
             self.assertFalse(rx._inspect_transcript_event_counts(brain, "sym-tf")["exists"])
 
-            # Symlinked anchor snapshot_path must be neutralized so classify_leaf_session never splits from anchor_section5
+            # Symlinked anchor snapshot_path 須 fail-closed 且拒讀目標內容，並與 audit_sessions() 的 BLOCKED_GATE 判定保持一致
             gated_secret = os.path.join(tmp, "gated.md")
             with open(gated_secret, "w", encoding="utf-8") as f:
                 f.write("## 5. Approval Required\nAwaiting owner approval to deploy.\n")
@@ -1000,8 +1000,10 @@ class ExplainAndLineageTreeTests(unittest.TestCase):
                 now_epoch=1700003600.0,
                 rp_mod=rp,
             )
-            self.assertFalse(rep["anchor_section5"]["has_content"])
-            self.assertEqual(rep["leaf_category"], "PAUSED_UNSTARTED")
+            self.assertTrue(rep["anchor_section5"]["has_content"])
+            self.assertTrue(rep["anchor_section5"]["truncated_fail_closed"])
+            self.assertNotIn("Awaiting owner approval to deploy", rep["anchor_section5"]["sanitized_snippet"])
+            self.assertEqual(rep["leaf_category"], "BLOCKED_GATE")
 
     def test_r2_escaped_multiline_window_straddling_auth_pgp_and_gate_redos(self) -> None:
         import time

@@ -11,6 +11,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.parse
@@ -169,6 +170,8 @@ def parse_iso_epoch(ts: Any) -> float:
         return 0.0
     if clean.endswith(("Z", "z")):
         clean = clean[:-1] + "+00:00"
+    # Python 3.9/3.10 的 fromisoformat 僅支援 3 或 6 位小數秒，先正規化至 6 位相容 RFC3339 奈秒時間戳
+    clean = re.sub(r"\.(\d+)(?=[+-])", lambda m: "." + (m.group(1) + "000000")[:6], clean, count=1)
     try:
         dt = datetime.fromisoformat(clean)
         # 拒絕無時區資訊之 naive ISO 時間戳，與 radar_circuit_breaker 維持 fail-closed 一致性

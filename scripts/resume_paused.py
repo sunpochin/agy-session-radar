@@ -281,6 +281,11 @@ def archive_after_stop_worker(
     brain_dir = os.path.expanduser(
         brain_root or os.getenv("ANTIGRAVITY_BRAIN_ROOT") or "~/.gemini/antigravity/brain"
     )
+    clean_brain = brain_dir.rstrip(os.sep) or brain_dir
+    if os.path.islink(clean_brain):
+        # 拒絕 symlink brain_root，避免 inspect_transcript 回傳 last_user_epoch=0 後被誤判為無真人重新介入
+        return {"ok": False, "reason": "SYMLINK_BRAIN_ROOT"}
+    brain_dir = clean_brain
 
     # 若未顯式傳入 child，改以 O_NOFOLLOW | O_NONBLOCK + S_ISREG 安全讀取 relay 紀錄，拒絕 symlink / FIFO / 超大檔
     relay_ts = 0.0
@@ -462,7 +467,7 @@ def _dedupe_conversations_deterministic(
     並排除超過 max_epoch 的偽造未來時間戳，再以最新 updateTime/createTime 取捨。
     """
     by_id: Dict[str, Dict[str, Any]] = {}
-    ranks: Dict[str, Tuple[int, int, int, int, float, float, str]] = {}
+    ranks: Dict[str, Tuple[int, int, int, int, int, float, float, str, str, str, str, str, str]] = {}
     for conv in conversations:
         if not isinstance(conv, dict):
             continue
@@ -490,9 +495,29 @@ def _dedupe_conversations_deterministic(
             sorted(_as_str_list(meta.get("tags")) + _as_str_list((ann_opt or {}).get("tags")))
         )
         parent_key = str(meta.get("parentConversationId") or "").strip()
-        # 同 rank 下優先保留頂層會話（避免順序相依地讓重複子代理紀錄掩蓋主會話），並以 parent_key 穩定打破平手
+        # 同 rank 下優先保留頂層會話，再依 runState/projectId/title 與正規化 JSON 穩定打破平手，杜絕順序相依
         is_top_level = 0 if parent_key else 1
-        rank = (is_running, malformed, not_idle, not_archived, is_top_level, u_ts, c_ts, tags_key, parent_key)
+        proj_key = str(meta.get("projectId") or "")
+        title_key = str((ann_opt or {}).get("title") or "")
+        try:
+            canon_key = json.dumps(conv, sort_keys=True, ensure_ascii=True, default=str)
+        except (TypeError, ValueError, RecursionError):
+            canon_key = ""
+        rank = (
+            is_running,
+            malformed,
+            not_idle,
+            not_archived,
+            is_top_level,
+            u_ts,
+            c_ts,
+            tags_key,
+            parent_key,
+            run_state,
+            proj_key,
+            title_key,
+            canon_key,
+        )
         prev = ranks.get(cid)
         if prev is None or rank > prev:
             ranks[cid] = rank
@@ -1074,6 +1099,11 @@ def find_superseded_conversations(
         else os.getenv("ANTIGRAVITY_CONVERSATION_ID", "")
     ).strip()
     brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    clean_brain = brain_dir.rstrip(os.sep) or brain_dir
+    if os.path.islink(clean_brain):
+        # 拒絕 symlink brain_root，防止無法確認真人是否於交棒後重新發言而誤封存活躍對話
+        return []
+    brain_dir = clean_brain
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
 
     # 先驗證 now_epoch 並計算 max_epoch 再去重，避免偽造未來時間戳覆寫合法狀態

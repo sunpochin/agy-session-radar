@@ -219,19 +219,24 @@ def _format_scope_args(
     """保留非預設且合法有界的 --limit、--max-age-hours 與 --max-retries 掃描範圍，拒絕負數、-0.0 與超界值。"""
     parts: List[str] = []
     if not isinstance(limit, bool):
-        lim_raw = _safe_float(limit, float(DEFAULT_SCAN_LIMIT))
-        if math.isfinite(lim_raw) and lim_raw.is_integer() and 1 <= int(lim_raw) <= 100000:
-            lim_val = int(lim_raw)
-            if lim_val != DEFAULT_SCAN_LIMIT:
-                parts.append(f"--limit {shlex.quote(str(lim_val))}")
+        # 直接檢查 int 邊界避免超大整數（如 10**400）轉 float 拋出 OverflowError，同時保留 CLI 合法之大於 100000 上限
+        if isinstance(limit, int):
+            if 1 <= limit <= 10**18 and limit != DEFAULT_SCAN_LIMIT:
+                parts.append(f"--limit {shlex.quote(str(limit))}")
+        else:
+            lim_raw = _safe_float(limit, float(DEFAULT_SCAN_LIMIT))
+            if math.isfinite(lim_raw) and lim_raw.is_integer() and 1.0 <= lim_raw <= 1e15:
+                lim_val = int(lim_raw)
+                if lim_val != DEFAULT_SCAN_LIMIT:
+                    parts.append(f"--limit {shlex.quote(str(lim_val))}")
 
     if not isinstance(max_age_hours, bool):
         age_val = _safe_float(max_age_hours, float(DEFAULT_MAX_AGE_HOURS))
         is_neg_zero = age_val == 0.0 and math.copysign(1.0, age_val) < 0
-        if math.isfinite(age_val) and not is_neg_zero and -1_000_000.0 <= age_val < 0.0:
+        if math.isfinite(age_val) and not is_neg_zero and age_val < 0.0:
             # CLI 將任何 <= 0 的 --max-age-hours 視為停用時間窗；正規化為 0 避免漏掉旗標後退回預設 72h
             parts.append("--max-age-hours 0")
-        elif math.isfinite(age_val) and not is_neg_zero and 0.0 <= age_val <= 1_000_000.0:
+        elif math.isfinite(age_val) and not is_neg_zero and age_val >= 0.0:
             if age_val != DEFAULT_MAX_AGE_HOURS:
                 # 使用無損 str(age_val) 而非 :g，避免超過 6 位有效數字的浮點數（如 1000.004）被截斷縮短掃描視窗
                 age_str = str(int(age_val)) if age_val.is_integer() else str(age_val)
@@ -395,7 +400,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

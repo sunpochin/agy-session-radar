@@ -225,6 +225,8 @@ def _parse_iso_epoch(ts: Any) -> float:
         return 0.0
     try:
         clean = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+        # Python 3.9/3.10 的 fromisoformat 僅接受 3 或 6 位小數秒，先正規化至 6 位相容 RFC3339 奈秒時間戳
+        clean = re.sub(r"\.(\d+)(?=[+-])", lambda m: "." + (m.group(1) + "000000")[:6], clean, count=1)
         dt = datetime.fromisoformat(clean)
         # 拒絕無時區資訊的 naive ISO 時間戳，避免不同機器時區解讀差異造成重試視窗漂移
         if dt.tzinfo is None:
@@ -418,10 +420,13 @@ def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
 
 
 _HUMAN_STOP_OVERRIDE_RE = re.compile(
-    r"(?i)(?:^|[\r\n])[\s>*_-]*(?:stop\b|wait\s+for\b|do\s+not\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
+    r"(?i)(?:^|[\r\n.!?;:])[\s>*_-]*(?:stop\b|wait\s+for\b|do\s+not\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
 )
 _EXPLICIT_OVERRIDE_MARKER_RE = re.compile(
     r"(?:\bSTOP!|\bWAIT!|\bHOLD\s+ON\b|\bHUMAN\s+OVERRIDE\b|暫停[！!]|停下[！!]|\bhuman\s+override\b|\bactually\s+stop\b)",
+)
+_NATIVE_HANDOFF_SUMMARY_RE = re.compile(
+    r"(?:\r?\n){1,2}---\r?\n### Handoff Summary \(from `[^`\r\n]{1,32}`\)\r?\n"
 )
 
 
@@ -441,27 +446,63 @@ def _extract_event_content_text(obj: Dict[str, Any]) -> str:
     return ""
 
 
-def _matches_builtin_auto_continue_seed(norm_text: str) -> bool:
+def _strip_builtin_cross_vendor_template(text: str) -> str:
+    """僅移除與系統內建範本完全相符的跨廠商複審政策段，防止攻擊者利用標籤截斷夾帶真人覆寫指令。"""
+    try:
+        from radar_text_hygiene import build_cross_vendor_policy_text  # 延遲匯入避免頂層相依擴散
+    except ImportError:
+        return text
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    for cat in ("BLOCKED_GATE", "PAUSED_UNSTARTED"):
+        tpl = build_cross_vendor_policy_text(cat)
+        if not tpl:
+            continue
+        if tpl in out:
+            out = out.replace(tpl, "")
+        elif "\n" not in out:
+            # 若呼叫端僅傳入經空白折疊之 norm_text，僅在單行輸入下比對同樣折疊後的完整範本
+            norm_tpl = _collapse_ws(tpl)
+            if norm_tpl and norm_tpl in out:
+                out = out.replace(norm_tpl, "")
+    return out
+
+
+def _matches_builtin_auto_continue_seed(norm_text: str, *, raw_text: Optional[str] = None) -> bool:
+    source_text = raw_text if raw_text is not None else norm_text
     if not norm_text:
         return True
     if norm_text == _AUTO_CONTINUE_PROMPT_PREFIX:
         return True
-    # 僅在自動交接摘要／跨廠商標記之前的指令開頭檢查明確真人暫停覆寫，避免任務描述含 stop / cancel / do not 誤重置斷路器
     if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX):
-        tail = norm_text[len(_AUTO_CONTINUE_PROMPT_PREFIX):]
-        marker_positions = [
-            tail.find(m)
-            for m in (_AUTO_HANDOFF_SUMMARY_MARKER, _AUTO_CROSS_VENDOR_TAG, "handoff_session.py", ".antigravity-anchors")
-            if tail.find(m) != -1
+        # 優先保留換行邊界檢查指令區段，僅切離結構完整的原生 ### Handoff Summary 區塊以免摘要引述觸發誤判
+        raw_trim = source_text.lstrip()
+        prefix_idx = raw_trim.find(_AUTO_CONTINUE_PROMPT_PREFIX)
+        if prefix_idx != -1:
+            raw_tail = raw_trim[prefix_idx + len(_AUTO_CONTINUE_PROMPT_PREFIX):]
+        else:
+            raw_tail = norm_text[len(_AUTO_CONTINUE_PROMPT_PREFIX):]
+        raw_tail_stripped = _strip_builtin_cross_vendor_template(raw_tail)
+        sum_m = _NATIVE_HANDOFF_SUMMARY_RE.search(raw_tail_stripped)
+        has_native_summary = sum_m is not None
+        instruction_tail = raw_tail_stripped[: sum_m.start()] if sum_m is not None else raw_tail_stripped
+        cg_markers = [
+            instruction_tail.find(m)
+            for m in ("handoff_session.py", ".antigravity-anchors")
+            if instruction_tail.find(m) != -1
         ]
-        head_before_marker = tail[: min(marker_positions)] if marker_positions else tail
-        if _HUMAN_STOP_OVERRIDE_RE.search(head_before_marker) or _EXPLICIT_OVERRIDE_MARKER_RE.search(tail):
+        # 若換行後出現明確真人停止指示，即使後方含 handoff_session.py 仍視為真人介入
+        if _HUMAN_STOP_OVERRIDE_RE.search(instruction_tail) or _EXPLICIT_OVERRIDE_MARKER_RE.search(instruction_tail):
             return False
-        if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_HANDOFF_SUMMARY_MARKER):
-            return True
+        if has_native_summary:
+            return not instruction_tail.strip()
+        if raw_tail_stripped != raw_tail.replace("\r\n", "\n").replace("\r", "\n"):
+            # 確已完整剝除系統內建跨廠商範本；僅當其餘區段無額外真人文字時才視為純自動種子
+            return not instruction_tail.strip()
         if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_CROSS_VENDOR_TAG):
+            return False
+        if cg_markers or "handoff_session.py" in norm_text or ".antigravity-anchors" in norm_text:
             return True
-        if "handoff_session.py" in norm_text or ".antigravity-anchors" in norm_text:
+        if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_HANDOFF_SUMMARY_MARKER):
             return True
     return False
 
@@ -614,11 +655,15 @@ class LineageIndex:
             if not hasattr(self, "_verified_binding_children"):
                 self._verified_binding_children: Set[str] = set()
             already_verified = spawned in self._verified_binding_children
-            # 具檔名雜湊校驗之 binding 不論檔案讀取順序為何，皆須無條件覆蓋未驗證 binding 並鎖定 verified 集合
+            # 具檔名雜湊校驗之 binding 不論檔案讀取順序為何，皆須覆蓋未驗證 binding 並移除既有競爭的未驗證 binding 邊
             if file_skey:
                 if prev_bnd is None or not already_verified or ts_opt >= (prev_ts or 0.0):
                     self._bindings_by_child[spawned] = bnd
                 self._verified_binding_children.add(spawned)
+                if spawned in self._edges_by_child:
+                    self._edges_by_child[spawned] = [
+                        e for e in self._edges_by_child[spawned] if not (e.source == "binding" and e.priority != 2)
+                    ]
             elif not already_verified and (prev_bnd is None or ts_opt > (prev_ts or 0.0)):
                 self._bindings_by_child[spawned] = bnd
             # 未通過 binding-cid-<24hex> 檔名雜湊校驗之任意檔名綁定降級 priority=1，不得蓋過正式雜湊綁定
@@ -709,8 +754,15 @@ class LineageIndex:
         cid = _as_valid_cid(child_cid)
         if not cid:
             return []
-        candidates = list(self._edges_by_child.get(cid, ()))
         skey = session_key_for_cid(cid)
+        has_verified_binding = cid in getattr(self, "_verified_binding_children", ()) or bool(
+            self._bindings_by_skey.get(skey)
+        )
+        candidates = [
+            e
+            for e in self._edges_by_child.get(cid, ())
+            if not (has_verified_binding and e.source == "binding" and e.priority < 2)
+        ]
         for ts, parent, bnd in self._bindings_by_skey.get(skey, ()):
             if parent and parent != cid:
                 candidates.append(
@@ -773,12 +825,12 @@ def _is_auto_resume_seed_prompt(raw_content: str, incoming_edge: LineageEdge) ->
     cleaned = _strip_invisible_chars(raw_content)
     unwrapped_clean = _unwrap_user_request_raw(cleaned)
     norm = _collapse_ws(unwrapped_clean)
-    if _matches_builtin_auto_continue_seed(norm):
+    if _matches_builtin_auto_continue_seed(norm, raw_text=unwrapped_clean):
         return True
 
     cg_instr_clean = _extract_compaction_guard_instruction(unwrapped_clean)
     norm_cg_instr = _collapse_ws(cg_instr_clean) if cg_instr_clean is not None else ""
-    if cg_instr_clean is not None and _matches_builtin_auto_continue_seed(norm_cg_instr):
+    if cg_instr_clean is not None and _matches_builtin_auto_continue_seed(norm_cg_instr, raw_text=cg_instr_clean):
         return True
 
     rel = incoming_edge.relay

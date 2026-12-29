@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import os
@@ -459,11 +460,18 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
     """讀取 Compaction Guard 交接筆記第五節（以 O_NOFOLLOW|O_NONBLOCK 拒讀 symlink/FIFO、超長時 fail-closed）。"""
     if not isinstance(relay, dict):
         return ""
+    if relay.get("_unsafe_snapshot_fail_closed") is True:
+        return _ANCHOR_TRUNCATED_SENTINEL
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for key in ("snapshot_path", "anchor_path"):
         raw_p = relay.get(key)
         p = raw_p if isinstance(raw_p, str) else ""
-        if not p or "\x00" in p:
+        if not p:
+            continue
+        if "\x00" in p:
+            # 含 NUL 的 snapshot_path 視為毀損或惡意路徑，必須 fail-closed 不可靜默降級讀取 anchor_path
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
             continue
         # 若路徑任一非系統父目錄為 symlink，拒絕跟隨讀取；snapshot_path 若存在卻不安全則 fail-closed 不降級至 anchor_path
         abs_p = os.path.abspath(p)
@@ -482,7 +490,14 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
             continue
         try:
             st_l = os.lstat(p)
-        except (OSError, UnicodeEncodeError, ValueError):
+        except OSError as exc:
+            # 僅在快照檔確實不存在（ENOENT）時允許降級讀取 anchor_path；其餘 I/O 或權限錯誤一律 fail-closed
+            if exc.errno == errno.ENOENT:
+                continue
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
+            continue
+        except (UnicodeEncodeError, ValueError):
             # 檔名含孤立 surrogate 等無效 Unicode 時 fail-closed，避免例外逃逸中斷掃描或降級讀取 anchor_path
             if key == "snapshot_path":
                 return _ANCHOR_TRUNCATED_SENTINEL
@@ -524,7 +539,14 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
             continue
         headings = list(_SEC5_HEADING_RE.finditer(txt))
         if headings:
-            # 單次線性掃描並跳過已被前一個 Section 5 區段覆蓋的內層標題，杜絕重複切片造成的 O(N^2) CPU 與記憶體放大 DoS
+            # 預編譯分層 Section 6 正則並以 pos 參數原地搜尋，避免 txt[search_from:] 反覆複製字串退化為 O(N^2)
+            sec6_res = {
+                lvl: re.compile(
+                    rf"(?m)^ {{0,3}}#{{1,{lvl}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
+                    re.IGNORECASE,
+                )
+                for lvl in (1, 2, 3, 4)
+            }
             sections: List[str] = []
             covered_end = 0
             emitted_len = 0
@@ -532,13 +554,8 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
                 if h.start() < covered_end:
                     continue
                 h_level = len(h.group(1))
-                search_from = h.start() + 1
-                next_sec = re.search(
-                    rf"(?m)^ {{0,3}}#{{1,{h_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
-                    txt[search_from:],
-                    re.IGNORECASE,
-                )
-                end_idx = (search_from + next_sec.start()) if next_sec else len(txt)
+                next_sec = sec6_res[h_level].search(txt, h.start() + 1)
+                end_idx = next_sec.start() if next_sec else len(txt)
                 chunk = txt[h.start():end_idx]
                 sections.append(chunk)
                 emitted_len += len(chunk)

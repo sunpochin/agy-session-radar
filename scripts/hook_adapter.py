@@ -1783,32 +1783,22 @@ def _decode_ansi_c_quotes_for_matching(text: str) -> str:
         out: List[str] = []
         idx = 0
         ln = len(raw)
+        hex_digits = "0123456789abcdefABCDEF"
         while idx < ln:
             if raw[idx] == "\\" and idx + 1 < ln:
                 nxt = raw[idx + 1]
-                if nxt == "x" and idx + 3 < ln:
-                    try:
-                        out.append(chr(int(raw[idx + 2:idx + 4], 16)))
-                        idx += 4
+                # Bash/Zsh ANSI-C 跳脫支援變長十六進位（\x 1..2、\u 1..4、\U 1..8），避免 \u72\u6d 或 \x9 繞過
+                if nxt in ("x", "u", "U"):
+                    max_hex = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                    j = idx + 2
+                    while j < ln and j < idx + 2 + max_hex and raw[j] in hex_digits:
+                        j += 1
+                    if j > idx + 2:
+                        cp = int(raw[idx + 2:j], 16)
+                        if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                            out.append(chr(cp))
+                        idx = j
                         continue
-                    except ValueError:
-                        pass
-                elif nxt == "u" and idx + 5 < ln:
-                    try:
-                        cp = int(raw[idx + 2:idx + 6], 16)
-                        out.append("" if 0xD800 <= cp <= 0xDFFF else chr(cp))
-                        idx += 6
-                        continue
-                    except ValueError:
-                        pass
-                elif nxt == "U" and idx + 9 < ln:
-                    try:
-                        cp = int(raw[idx + 2:idx + 10], 16)
-                        out.append(chr(cp) if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "")
-                        idx += 10
-                        continue
-                    except ValueError:
-                        pass
                 elif nxt in "01234567":
                     j = idx + 1
                     while j < ln and j < idx + 4 and raw[j] in "01234567":
@@ -2028,7 +2018,10 @@ def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]
         if cur_tokens:
             segments.append((prev_sep, cur_tokens.copy()))
             cur_tokens.clear()
-        prev_sep = next_sep
+            prev_sep = next_sep
+        elif not (next_sep == "\n" and prev_sep in ("|", "|&")):
+            # 多行管線（如 `base64 -d | #c\nsh`）遇空段換行不可洗掉前導管線狀態
+            prev_sep = next_sep
 
     while i < n:
         ch = cmd[i]
@@ -2051,18 +2044,40 @@ def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]
             buf.append(cmd[i + 1])
             i += 2
             continue
+        # 未加引號的 `#` 註解僅於行首或空白後生效，直接跳至換行避免遮蔽或覆寫管線狀態
+        if ch == "#" and not buf:
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if ch in ("(", ")"):
+            _flush_seg(ch)
+            i += 1
+            continue
         if ch in (";", "\n", "|"):
             if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
                 _flush_seg("||")
                 i += 2
                 continue
+            if ch == "|" and i + 1 < n and cmd[i + 1] == "&":
+                _flush_seg("|&")
+                i += 2
+                continue
             _flush_seg(ch)
             i += 1
             continue
-        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
-            _flush_seg("&&")
-            i += 2
-            continue
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                _flush_seg("&&")
+                i += 2
+                continue
+            prev_is_redir = bool(buf) and buf[-1] in (">", "<")
+            next_is_redir = i + 1 < n and cmd[i + 1] == ">"
+            if not prev_is_redir and not next_is_redir:
+                _flush_seg("&")
+                i += 1
+                continue
         if ch.isspace():
             _flush_tok()
             i += 1
@@ -2079,21 +2094,24 @@ def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
 
 
 def _enabled_destructive_families(patterns: Sequence[str]) -> frozenset[str]:
-    """依策略實際宣告的 deny 樣式精準啟用語意檢查家族，避免自訂單一 rm 規則連帶封鎖 git/vercel/supabase。"""
+    """僅比對內建 destructive-guard 精確樣式來啟用語意檢查家族，避免自訂正則（如 cache clean -f）被誤放寬為 git clean -f。"""
+    dg_pats = set(BUILTIN_POLICY_PRESETS["destructive-guard"].denied_input_patterns)
+    pat_set = set(patterns)
+    matched = pat_set & dg_pats
+    if not matched:
+        return frozenset()
     enabled: set[str] = set()
-    for pat in patterns:
-        if "rm\\s+-" in pat or "\\brm\\b" in pat:
+    for pat in matched:
+        if pat.startswith(r"\brm\s+"):
             enabled.add("rm")
-        if "reset\\s+--hard" in pat:
+        elif "reset\\s+--hard" in pat:
             enabled.add("git_reset")
-        if "clean\\s+-" in pat:
+        elif "clean\\s+-" in pat:
             enabled.add("git_clean")
-        if "supabase\\s+db" in pat:
+        elif pat == r"\bsupabase\s+db\s+(?:reset|push)\b":
             enabled.add("supabase")
-        if "vercel\\s+deploy" in pat:
+        elif pat == r"\bvercel\s+deploy\s+--prod\b":
             enabled.add("vercel")
-        if "base64" in pat or "xxd" in pat or ("\\|" in pat and "sh" in pat):
-            enabled.add("pipe_shell")
     # 內建 destructive-guard 同時含完整五大破壞性樣式時一併啟用 base64|sh 管線語意防護
     if {"rm", "git_reset", "git_clean", "supabase", "vercel"}.issubset(enabled):
         enabled.add("pipe_shell")
@@ -2101,7 +2119,7 @@ def _enabled_destructive_families(patterns: Sequence[str]) -> frozenset[str]:
 
 
 def _extract_command_substitutions(text: str) -> List[str]:
-    """有界線性擷取 $(...) 與反引號內層子命令，僅供 destructive-guard 語意檢查副本使用。"""
+    """有界線性且引號感知地擷取 $(...) 與反引號內層子命令，避免字串內的 "(" 破壞括號配對。"""
     subs: List[str] = []
     i = 0
     n = len(text)
@@ -2109,10 +2127,23 @@ def _extract_command_substitutions(text: str) -> List[str]:
         if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
             depth = 1
             j = i + 2
+            sub_q: Optional[str] = None
             while j < n and depth > 0:
-                if text[j] == "(":
+                cj = text[j]
+                if sub_q is not None:
+                    if cj == sub_q:
+                        sub_q = None
+                    elif cj == "\\" and sub_q == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                elif cj in ("'", '"'):
+                    sub_q = cj
+                elif cj == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                elif cj == "(":
                     depth += 1
-                elif text[j] == ")":
+                elif cj == ")":
                     depth -= 1
                 j += 1
             if depth == 0 and j - 1 > i + 2:
@@ -2153,16 +2184,19 @@ def _matches_destructive_shell_semantics(
         segments = _split_shell_segments_with_sep_linear(cand)
         prev_was_decoder = False
         for prev_sep, tokens in segments:
-            # 僅單一管線 `|` 會將解碼輸出導向 shell；遇 `;`、`&&`、`||` 或換行必須重置解碼狀態
-            if prev_sep != "|":
+            # 管線 `|` 與 `|&` 皆會將解碼輸出導向 shell；其餘分隔符必須重置解碼狀態
+            if prev_sep not in ("|", "|&"):
                 prev_was_decoder = False
             if not tokens:
                 prev_was_decoder = False
                 continue
-            # 略過 env VAR=val、sudo -u root、command/builtin/exec/nohup 等常見包裝與賦值
+            # 略過 `{` 群組開頭、env VAR=val、sudo -u root 與 command/builtin/exec/nohup 包裝
             idx = 0
             while idx < len(tokens):
                 tok = tokens[idx]
+                if tok == "{":
+                    idx += 1
+                    continue
                 base_tok = os.path.basename(tok)
                 if base_tok == "env":
                     idx += 1
@@ -2204,8 +2238,11 @@ def _matches_destructive_shell_semantics(
                 return True
             prev_was_decoder = cmd in ("base64", "xxd")
 
-            # 遞迴檢查 sh/bash/zsh/dash -c '<body>' 內層指令
-            if cmd in ("sh", "bash", "zsh", "dash"):
+            # 遞迴檢查 eval 與 sh/bash/zsh/dash -c '<body>' 內層指令
+            if cmd == "eval" and args:
+                if _matches_destructive_shell_semantics([" ".join(args)], families, _depth + 1):
+                    return True
+            elif cmd in ("sh", "bash", "zsh", "dash"):
                 for ai, at in enumerate(args):
                     if at == "-c" and ai + 1 < len(args):
                         if _matches_destructive_shell_semantics([args[ai + 1]], families, _depth + 1):
@@ -2842,6 +2879,19 @@ def resolve_fallback_event(host: str, event_arg: Optional[str]) -> str:
     raise UnknownEventError(f"Invalid fallback event {event_arg!r} for host {validated_host!r}")
 
 
+def _peek_is_pre_tool_use(validated_host: str, raw_bytes: bytes) -> bool:
+    """在解析或策略載入失敗時以有界方式探測 stdin 是否為 PreToolUse/BeforeTool，防止被 fallback_event 降級放行。"""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        return False
+    host_map = HOST_EVENT_TO_CANONICAL.get(validated_host, {})
+    sample = bytes(raw_bytes[:65536]).decode("utf-8", errors="ignore")
+    for m in re.finditer(r'"(?:hook_event_name|hookEventName|event)"\s*:\s*"([^"\r\n\\]{1,64})"', sample):
+        ev_name = m.group(1)
+        if ev_name == "PreToolUse" or host_map.get(ev_name) == "PreToolUse":
+            return True
+    return False
+
+
 def process_hook_bytes(
     host: str,
     raw_bytes: bytes,
@@ -2869,12 +2919,14 @@ def process_hook_bytes(
         parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
         normalized = normalize_event(validated_host, parsed)
     except HookAdapterError as exc:
+        # 解析或正規化失敗時仍探測是否為 PreToolUse，杜絕釘選 fallback_event="SessionStart" 造成 fail-open
+        err_event = "PreToolUse" if _peek_is_pre_tool_use(validated_host, raw_bytes) else safe_fallback
         decision = _fail_closed_decision(
-            safe_fallback,
+            err_event,
             f"Hook payload rejected fail-closed: {exc}",
             rule_id="fail_closed_payload_error",
         )
-        code, payload = render_host_response(validated_host, safe_fallback, decision)
+        code, payload = render_host_response(validated_host, err_event, decision)
         return (code, payload, decision)
 
     decision = evaluate_policy_decision(normalized, effective_policy)
@@ -3188,7 +3240,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_bytes=effective_max_bytes,
                 )
                 if args.event is None
-                else safe_fallback
+                else ("PreToolUse" if _peek_is_pre_tool_use(args.host, raw_bytes) else safe_fallback)
             )
             # 策略檔載入失敗屬於明確設定錯誤，Claude SessionStart 以 continue:false fail-closed（其他宿主仍安全降級）
             if error_event == "SessionStart":

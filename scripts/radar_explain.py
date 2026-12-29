@@ -135,20 +135,20 @@ _SECRET_KV_ESCAPED_SQUOTED_RE = re.compile(
     _SECRET_KEY_PREFIX + r"(?:\\*')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(\\+)'"
 )
 _SECRET_KV_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?<!\\)"?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(?<!\\)"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
+    _SECRET_KEY_PREFIX + r'(?:\\*")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(?<!\\)"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
 )
 _SECRET_KV_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?<!\\)'?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(?<!\\)'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
+    _SECRET_KEY_PREFIX + r"(?:\\*')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(?<!\\)'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
 )
 _SECRET_KV_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?['\"])?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"([^\s'\",;}{]+)"
+    _SECRET_KEY_PREFIX + r"(?:\\*['\"])?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"([^\s'\",;}{]+)"
 )
 _SECRET_TAIL_PREFIX_RE = re.compile(
     r"(?i)(?:authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
     r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
     r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|"
-    r"set-cookie|cookie|token|bearer)\s*(?:[:=]|\s)\s*$"
+    r"set-cookie|cookie|token|bearer)\s*(?:\\*['\"])?\s*(?:[:=]|%3[Dd]|\\u003[AaDd]|\s)(?:\\t|\s)*\\*$"
 )
 
 # 細分 _GATE_PATTERNS 的具名子規則，讓 --explain 能指出精確命中的安全閘門類別，同時以 rp.matches_gate_pattern 為最終判定準則
@@ -360,7 +360,8 @@ def sanitize_diagnostic_text(
                     hdr_end = tok_start - 1 if raw[tok_start - 1] in "\"'" else tok_start
                     hdr_probe = raw[prefix_start:hdr_end]
                     if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
-                        stop_pat = r'[^"\r\n]+"?' if raw[tok_start - 1] == '"' else (r"[^'\r\n]+'?" if raw[tok_start - 1] == "'" else r"[^\s'\",;}{]+")
+                        # 剝除尾端連帶的跳脫反斜線與引號，防止截斷 JSON / 跳脫引號秘密值遺留尾字
+                        stop_pat = r'[^"\r\n]*\\*"?' if raw[tok_start - 1] == '"' else (r"[^'\r\n]*\\*'?" if raw[tok_start - 1] == "'" else r"[^\s'\",;}{]+")
                         end_m = re.match(stop_pat, tail_part)
                         raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
                     else:
@@ -740,12 +741,13 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                 continue
             if rel_ts > max_relay_epoch:
                 continue
-            # 中和 symlink / FIFO / 非一般檔案路徑；若 snapshot_path 不安全則同步清空 anchor_path，嚴禁降級讀取可變 anchor_path
+            # 中和 symlink / FIFO / 非一般檔案路徑；若 snapshot_path 不安全則同步標記 fail-closed 哨兵，與 audit_sessions 保持 BLOCKED_GATE 一致
             sanitized_r = dict(r)
             snap_p = str(sanitized_r.get("snapshot_path") or "")
             if snap_p and not _is_safe_anchor_file(snap_p):
                 sanitized_r["snapshot_path"] = ""
                 sanitized_r["anchor_path"] = ""
+                sanitized_r["_unsafe_snapshot_fail_closed"] = True
             else:
                 anc_p = str(sanitized_r.get("anchor_path") or "")
                 if anc_p and not _is_safe_anchor_file(anc_p):
@@ -997,6 +999,13 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
         return meta
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
     truncated_sentinel = str(getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)"))
+    if incoming_relay.get("_unsafe_snapshot_fail_closed") is True:
+        meta["source_key"] = "snapshot_path"
+        meta["truncated_fail_closed"] = True
+        meta["has_content"] = True
+        meta["_raw_section5"] = truncated_sentinel
+        meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
+        return meta
     sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
     sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files?|lines?|items?|steps?|tests?)"))
     for key in ("snapshot_path", "anchor_path"):
@@ -1029,15 +1038,33 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
         if sec5_heading_re is not None:
             headings = list(sec5_heading_re.finditer(txt))
             if headings:
-                min_level = min(len(m.group(1)) for m in headings)
-                chosen = next(m for m in headings if len(m.group(1)) == min_level)
-                sec = txt[chosen.start() :]
-                next_sec = re.search(
-                    rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{sec5_count_words}\b)|$)",
-                    sec[1:],
-                    re.IGNORECASE,
-                )
-                sec5 = sec[: next_sec.start() + 1] if next_sec else sec
+                # 與 radar_transcript.read_anchor_section5 對齊：預編譯分層 Section 6 正則並跳過重疊內層標題，維持 O(N)
+                sec6_res = {
+                    lvl: re.compile(
+                        rf"(?m)^ {{0,3}}#{{1,{lvl}}}\s*6\.?(?:\s+(?!{sec5_count_words}\b)|$)",
+                        re.IGNORECASE,
+                    )
+                    for lvl in (1, 2, 3, 4)
+                }
+                sections: List[str] = []
+                covered_end = 0
+                emitted_len = 0
+                for h in headings:
+                    if h.start() < covered_end:
+                        continue
+                    h_level = len(h.group(1))
+                    next_sec = sec6_res[h_level].search(txt, h.start() + 1)
+                    end_idx = next_sec.start() if next_sec else len(txt)
+                    chunk = txt[h.start():end_idx]
+                    sections.append(chunk)
+                    emitted_len += len(chunk)
+                    covered_end = end_idx
+                    if emitted_len > max_bytes:
+                        meta["truncated_fail_closed"] = True
+                        sec5 = truncated_sentinel
+                        break
+                else:
+                    sec5 = "\n".join(sections)
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
@@ -1192,12 +1219,13 @@ def _build_diagnostic_index(
 
     if conversations is None:
         active_convs, archived_convs = _fetch_diagnostic_conversations_split(rp_mod, limit)
+        active_convs = rp_mod._dedupe_conversations_deterministic(active_convs, max_epoch=max_epoch)
     else:
+        # 先以共享去重器處理完整輸入（含 archived 欄位衝突的同 CID 紀錄）再分流活躍與已封存集合
+        deduped_all = rp_mod._dedupe_conversations_deterministic(conversations, max_epoch=max_epoch)
         active_convs = []
         archived_convs = []
-        for conv in conversations:
-            if not isinstance(conv, dict):
-                continue
+        for conv in deduped_all:
             ann_chk = rp_mod._optional_dict(conv.get("annotations"))
             if ann_chk is not None and ann_chk.get("archived"):
                 archived_convs.append(conv)
@@ -1207,9 +1235,6 @@ def _build_diagnostic_index(
     projects_map = rp_mod.load_projects_map(cfg_dir)
     anchor_store = _safe_load_anchor_store(anc_dir, rp_mod)
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
-
-    # 直接共用 resume_paused._dedupe_conversations_deterministic，消除重複去重邏輯與 WAITING/未來時間戳差異
-    active_convs = rp_mod._dedupe_conversations_deterministic(active_convs, max_epoch=max_epoch)
 
     # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
     _, older_lineage_siblings, tag_edges, older_lineage_tips = rp_mod._collect_tag_lineage_details(
@@ -1546,6 +1571,7 @@ def _build_diagnostic_index(
             node.is_superseded_in_scan = True
 
         # 檢查 find_superseded_conversations 的嚴格封存資格（必須 RUN_STATE_IDLE 且非畸形 payload 且在 strict_active_cids 有活躍後繼）
+        strict_archival_target = ""
         if (
             valid_now
             and node.listed_in_rpc
@@ -1569,6 +1595,7 @@ def _build_diagnostic_index(
                 # 須比照 find_superseded_conversations 要求 tip 具正時間戳證據，不可對無時戳 tip 回報可封存
                 if s_tip_eff > 0 and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0):
                     strict_sup = True
+                    strict_archival_target = s_tip_cid
             if not strict_sup:
                 s_eff, s_dst = rp_mod._best_supersession_target(
                     brain_dir,
@@ -1580,17 +1607,18 @@ def _build_diagnostic_index(
                 )
                 if s_eff > 0 and s_dst and node.ts_info.last_user_epoch <= (s_eff + 10.0):
                     strict_sup = True
+                    strict_archival_target = s_dst
             node.archival_eligible = strict_sup
 
-        # 為每一個「未封存但具出向交棒／多成員 lineage／待完成交易」的節點標註確定性保留原因
-        if node.listed_in_rpc and not node.archived and node.is_parent_or_lineage_peer:
+        # 只要節點具出向交棒／多成員 lineage／待完成交易，或已符合嚴格封存資格，皆標註確定性保留／淘汰原因
+        if node.listed_in_rpc and not node.archived and (node.is_parent_or_lineage_peer or node.archival_eligible):
             _assign_retention_reason(
                 rp_mod=rp_mod,
                 node=node,
                 supersession_edges=supersession_edges,
                 strict_active_cids=strict_active_cids,
                 is_non_tip_lineage_member=is_non_tip_lineage_member,
-                tip_cid=tip_cid,
+                tip_cid=strict_archival_target or tip_cid,
                 tip_ts=tip_ts,
                 max_epoch=max_epoch,
                 valid_now=valid_now,
@@ -1695,7 +1723,7 @@ def _assign_retention_reason(
         # 狀態機已判定淘汰（--scan 會折疊隱藏），僅因尚未執行 --archive-superseded 或背景封存而暫留於未封存清單
         node.retained = False
         node.retention_code = "SUPERSEDED_PENDING_ARCHIVE"
-        target_short = node.superseded_by[:8] if node.superseded_by else "tip"
+        target_short = (tip_cid or node.superseded_by)[:8] if (tip_cid or node.superseded_by) else "tip"
         node.retention_detail = f"superseded by {target_short}; IDLE and eligible for --archive-superseded"
         return
 
