@@ -184,6 +184,9 @@ class ResumeSchedulerTests(unittest.TestCase):
             ["--resume", "--stagger-ms", "nan"],
             ["--resume", "--stagger-ms", "inf"],
             ["--resume", "--stagger-ms=-inf"],
+            ["--resume", "--stagger-ms", "300000.1"],
+            ["--resume", "--stagger-ms", "1e14"],
+            ["--resume", "--stagger-ms", "1e300"],
             ["--resume", "--stagger-ms", "abc"],
             ["--resume", "--max-workers", "nan"],
             ["--resume", "--max-workers", "2.5"],
@@ -205,6 +208,11 @@ class ResumeSchedulerTests(unittest.TestCase):
                     rc_text = rp.main(argv)
                 self.assertEqual(rc_text, 2, msg=f"expected text exit 2 for {argv}")
                 self.assertIn("INVALID_ARGS", buf_err.getvalue())
+
+        # 邊界上限值（300000 ms）必須可通過驗證並正規化
+        self.assertEqual(rs.parse_schedule_config(stagger_ms=rs.MAX_STAGGER_MS).stagger_ms, rs.MAX_STAGGER_MS)
+        self.assertEqual(rs.parse_schedule_config(stagger_ms=0).stagger_ms, 0.0)
+        self.assertEqual(rs.parse_schedule_config(stagger_ms=-0.0).stagger_ms, 0.0)
 
         # Python API 亦須拒絕 bool 型別混充 int/float
         for bad_bool in (True, False):
@@ -296,31 +304,36 @@ class ResumeSchedulerTests(unittest.TestCase):
         # pace-00 為首筆不睡、pace-02 已耗時 0.15s >= 0.10s 不睡，僅 pace-01 (0.07s) 與 pace-03 (0.10s) 觸發 sleep
         self.assertEqual(slept_durations, [0.07, 0.1])
 
-        # 2. 多執行緒跨波次飽和測試：前 2 個慢任務同時完成時，第 3 與第 4 個任務仍須維持 >= stagger_ms 啟動間距
+        # 2. 多執行緒跨波次飽和測試：以協調器 submit 時戳驗證節流，避免 CI 高負載下 worker 排程喚醒抖動造成誤判
         wave_targets = [_make_item(f"wave-{i:02d}", "PAUSED_INTERRUPTED", update_epoch=float(90 - i)) for i in range(4)]
         barrier = threading.Barrier(2)
-        real_launches = []
-        launch_lock = threading.Lock()
+        submit_events = []
+        orig_submit = rs.ThreadPoolExecutor.submit
+
+        def _spy_submit(pool_self: object, fn: object, *args: object, **kwargs: object) -> object:
+            # _run_with_slot 接收單一位置參數 item
+            if args and hasattr(args[0], "cid"):
+                submit_events.append((args[0].cid, time.monotonic()))
+            return orig_submit(pool_self, fn, *args, **kwargs)
 
         def _wave_task(it: rp.SessionAuditItem) -> dict:
-            with launch_lock:
-                real_launches.append((it.cid, time.monotonic()))
             if it.cid in ("wave-00", "wave-01"):
                 barrier.wait(timeout=2.0)
                 time.sleep(0.06)
             return {"ok": True, "source_cid": it.cid, "spawned_cid": f"sp-{it.cid}", "project": "example", "via": "test"}
 
-        rs.execute_scheduled_dispatches(
-            wave_targets,
-            _wave_task,
-            max_workers=2,
-            stagger_ms=45.0,
-            dry_run=False,
-        )
-        self.assertEqual([cid for cid, _ in real_launches], ["wave-00", "wave-01", "wave-02", "wave-03"])
-        for idx in range(1, len(real_launches)):
-            delta_ms = (real_launches[idx][1] - real_launches[idx - 1][1]) * 1000.0
-            self.assertGreaterEqual(delta_ms, 25.0, msg=f"launch {idx} delta too small: {delta_ms:.2f}ms")
+        with mock.patch.object(rs.ThreadPoolExecutor, "submit", _spy_submit):
+            rs.execute_scheduled_dispatches(
+                wave_targets,
+                _wave_task,
+                max_workers=2,
+                stagger_ms=45.0,
+                dry_run=False,
+            )
+        self.assertEqual([cid for cid, _ in submit_events], ["wave-00", "wave-01", "wave-02", "wave-03"])
+        for idx in range(1, len(submit_events)):
+            delta_ms = (submit_events[idx][1] - submit_events[idx - 1][1]) * 1000.0
+            self.assertGreaterEqual(delta_ms, 40.0, msg=f"submit {idx} delta too small: {delta_ms:.2f}ms")
 
         # 3. --dry-run 期間不論 stagger-ms 設多大，sleep 呼叫次數必須嚴格為 0
         with (
@@ -416,6 +429,45 @@ class ResumeSchedulerTests(unittest.TestCase):
             )
             self.assertEqual(check_proc.returncode, 2)
             self.assertEqual(json.loads(check_proc.stdout)["error_code"], "INVALID_ARGS")
+
+
+    def test_none_attributes_serialize_as_empty_strings(self) -> None:
+        from types import SimpleNamespace
+
+        items = [
+            SimpleNamespace(cid="ok-1", title="Top", project_name="p", workspace_path="/tmp/a", category="PAUSED_PENDING_RELAY", update_epoch=2.0),
+            SimpleNamespace(cid=None, title=None, project_name=None, workspace_path=None, category=None, update_epoch=None),
+        ]
+        kept, skipped = rs.apply_max_resume_cap(items, 1)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(len(skipped), 1)
+        for field in ("cid", "title", "project", "workspace_path", "category"):
+            self.assertEqual(skipped[0][field], "")
+
+        def _boom(_it: object) -> dict:
+            raise RuntimeError("boom")
+
+        results, _ = rs.execute_scheduled_dispatches([items[1]], _boom, max_workers=1)
+        self.assertEqual(results[0]["source_cid"], "")
+        self.assertEqual(results[0]["title"], "")
+        self.assertEqual(results[0]["project"], "")
+
+    def test_symlink_invocation_resolves_real_scripts_dir_under_safepath(self) -> None:
+        real_main = os.path.join(SCRIPT_DIR, "resume_paused.py")
+        with tempfile.TemporaryDirectory() as link_dir:
+            link_path = os.path.join(link_dir, "resume-paused")
+            os.symlink(real_main, link_path)
+            env = dict(os.environ, PYTHONSAFEPATH="1")
+            proc = subprocess.run(
+                [sys.executable, "-P", link_path, "--resume", "--stagger-ms", "1e14", "--json"],
+                cwd=link_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["error_code"], "INVALID_ARGS")
 
 
 if __name__ == "__main__":

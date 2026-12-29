@@ -27,7 +27,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 解析 symlink 指向的真實 scripts 目錄，避免 python3 -P / PYTHONSAFEPATH=1 下找不到同層模組或遭 symlink 目錄遮蔽
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 

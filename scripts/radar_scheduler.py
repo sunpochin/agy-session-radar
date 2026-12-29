@@ -21,6 +21,8 @@ DEFAULT_MAX_WORKERS = 6
 MIN_MAX_WORKERS = 1
 MAX_MAX_WORKERS = 16
 DEFAULT_STAGGER_MS = 0.0
+# 限制單次啟動間隔上限為 5 分鐘，防止極大有限浮點數通過 isfinite 後於 time.sleep 觸發 C PyTime_t OverflowError 或長時間卡死
+MAX_STAGGER_MS = 300_000.0
 MAX_RESUME_CAP_REASON = "MAX_RESUME_CAP"
 
 # 優先序依據修復急迫度與狀態風險由高至低排列：
@@ -85,8 +87,10 @@ def _parse_stagger_ms(raw: Any) -> float:
     except (TypeError, ValueError, OverflowError) as exc:
         raise ScheduleConfigError("--stagger-ms must be a finite number >= 0.") from exc
 
-    if not math.isfinite(val) or val < 0.0:
-        raise ScheduleConfigError("--stagger-ms must be a finite number >= 0.")
+    if not math.isfinite(val) or val < 0.0 or val > MAX_STAGGER_MS:
+        raise ScheduleConfigError(
+            f"--stagger-ms must be a finite number between 0 and {int(MAX_STAGGER_MS)}."
+        )
     # 將 -0.0 正規化為 0.0，避免下游輸出或比較出現負零符號差異
     return 0.0 if val == 0.0 else val
 
@@ -132,12 +136,18 @@ def _safe_update_epoch(item: Any) -> float:
     return num if math.isfinite(num) else 0.0
 
 
+def _attr_str(obj: Any, name: str) -> str:
+    # 缺漏欄位或顯式 None 統一轉為空字串，避免於錯誤回報或略過清單輸出字面字串 'None'
+    val = getattr(obj, name, "")
+    return "" if val is None else str(val)
+
+
 def resume_priority_key(item: Any) -> Tuple[int, float, str]:
     """回傳確定性排序鍵：(狀態優先序升冪, -update_epoch 即新到舊, cid 字典序升冪)。"""
-    category = str(getattr(item, "category", "") or "")
+    category = _attr_str(item, "category")
     rank = RESUME_PRIORITY_RANK.get(category, UNKNOWN_PRIORITY_RANK)
     epoch = _safe_update_epoch(item)
-    cid = str(getattr(item, "cid", "") or "")
+    cid = _attr_str(item, "cid")
     return (rank, -epoch, cid)
 
 
@@ -168,11 +178,11 @@ def apply_max_resume_cap(
     for it in ordered[cap:]:
         skipped.append(
             {
-                "cid": str(getattr(it, "cid", "")),
-                "title": str(getattr(it, "title", "")),
-                "project": str(getattr(it, "project_name", "")),
-                "workspace_path": str(getattr(it, "workspace_path", "")),
-                "category": str(getattr(it, "category", "")),
+                "cid": _attr_str(it, "cid"),
+                "title": _attr_str(it, "title"),
+                "project": _attr_str(it, "project_name"),
+                "workspace_path": _attr_str(it, "workspace_path"),
+                "category": _attr_str(it, "category"),
                 "skipped_reason": MAX_RESUME_CAP_REASON,
                 "reason": f"已達單批續跑上限 (--max-resume {cap})，依優先序留待下一批續跑",
             }
@@ -253,9 +263,9 @@ def execute_scheduled_dispatches(
                 results.append(
                     {
                         "ok": False,
-                        "source_cid": str(getattr(it, "cid", "")),
-                        "title": str(getattr(it, "title", "")),
-                        "project": str(getattr(it, "project_name", "")),
+                        "source_cid": _attr_str(it, "cid"),
+                        "title": _attr_str(it, "title"),
+                        "project": _attr_str(it, "project_name"),
                         "error": str(exc),
                     }
                 )
