@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-檔案用途：提供工作目錄衝突防護（Worktree Collision Guard）與單來源視窗原子派發鎖（SourceDispatchLock）。
-設計邊界：僅依賴 Python 3.9+ 標準函式庫，跨平台支援 POSIX flock 與 Windows msvcrt，防止平行續跑踩踏同一工作區或重複派發。
+檔案用途：提供工作目錄衝突防護（Worktree Collision Guard）、單來源視窗原子派發鎖（SourceDispatchLock）與單父對話封存轉換序列化鎖（ParentArchiveLock）。
+設計邊界：僅依賴 Python 3.9+ 標準函式庫，跨平台支援 POSIX flock 與 Windows msvcrt，防止平行續跑踩踏同一工作區、重複派發或並發封存重複計數。
 """
 
 from __future__ import annotations
@@ -15,10 +15,12 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import urllib.parse
+import weakref
 
 try:
     import fcntl  # type: ignore[import-not-found]
@@ -608,3 +610,179 @@ class WorktreeDispatchLock:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._cleanup_fd()
+
+
+class _InProcLockSlot:
+    """以輕量參考包裝 threading.Lock，讓 WeakValueDictionary 於無競爭者時自動回收。"""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_INPROC_ARCHIVE_GUARD = threading.Lock()
+_INPROC_ARCHIVE_LOCKS: "weakref.WeakValueDictionary[str, _InProcLockSlot]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_inproc_archive_slot(lock_key: str) -> _InProcLockSlot:
+    with _INPROC_ARCHIVE_GUARD:
+        slot = _INPROC_ARCHIVE_LOCKS.get(lock_key)
+        if slot is None:
+            slot = _InProcLockSlot()
+            _INPROC_ARCHIVE_LOCKS[lock_key] = slot
+        return slot
+
+
+class ParentArchiveLock:
+    """
+    單父對話封存狀態轉換序列化鎖（Context Manager）：
+    父對話的 Stop Hook 與子對話的 SessionStart Hook 會同時啟動背景封存 worker；
+    透過同行程執行緒鎖加跨行程檔案鎖序列化「GetConversation 檢查 archived -> UpdateConversation 設為封存」臨界區，
+    確保只有真正完成未封存轉已封存的那一個 worker 回傳首次轉換，後續 worker 皆於鎖釋放後讀到伺服器最新 archived=True，
+    既防止重複計數也不與伺服器真實封存狀態產生分裂腦。鎖檔名僅用 SHA-256 雜湊鍵，零個資落地。
+    """
+
+    def __init__(
+        self,
+        source_cid: str,
+        *,
+        anchor_root: Optional[str] = None,
+        lock_dir: Optional[str] = None,
+        timeout_sec: float = 5.0,
+        dry_run: bool = False,
+    ) -> None:
+        self.source_cid = (source_cid or "").strip()
+        self.anchor_root = anchor_root
+        self.lock_dir_arg = lock_dir
+        self.timeout_sec = (
+            max(0.05, min(float(timeout_sec), 30.0))
+            if not isinstance(timeout_sec, bool)
+            and isinstance(timeout_sec, (int, float))
+            and math.isfinite(timeout_sec)
+            else 5.0
+        )
+        self.dry_run = bool(dry_run)
+        self.acquired = False
+        self.reason = ""
+        self.lock_path = ""
+        self._skey = _lock_key_for_cid(self.source_cid)
+        self._fd: Optional[int] = None
+        self._os_locked = False
+        self._slot: Optional[_InProcLockSlot] = None
+        self._thread_locked = False
+
+    def _resolve_archive_lock_dir(self) -> str:
+        if self.lock_dir_arg and self.lock_dir_arg.strip():
+            return _resolve_lock_dir(self.lock_dir_arg)
+        if os.getenv("AGY_SESSION_RADAR_LOCK_DIR", "").strip():
+            return _resolve_lock_dir(None)
+        if self.anchor_root and self.anchor_root.strip():
+            return _resolve_lock_dir(
+                os.path.join(os.path.expanduser(self.anchor_root.strip()), ".radar-locks")
+            )
+        return _resolve_lock_dir(None)
+
+    def __enter__(self) -> "ParentArchiveLock":
+        if self.dry_run:
+            self.acquired = True
+            self.reason = ""
+            return self
+        if not self.source_cid or not self._skey:
+            self.acquired = False
+            self.reason = "INVALID_SOURCE_CID"
+            return self
+
+        deadline = time.monotonic() + self.timeout_sec
+        resolved_dir = self._resolve_archive_lock_dir()
+        self.lock_path = os.path.join(resolved_dir, f"archive-{self._skey}.lock")
+
+        slot = _get_inproc_archive_slot(os.path.realpath(self.lock_path))
+        rem = max(0.0, deadline - time.monotonic())
+        if not slot.lock.acquire(timeout=rem):
+            self.acquired = False
+            self.reason = "ARCHIVE_LOCK_TIMEOUT"
+            return self
+        self._slot = slot
+        self._thread_locked = True
+
+        try:
+            try:
+                lst = os.lstat(self.lock_path)
+            except FileNotFoundError:
+                lst = None
+            if lst is not None:
+                if not stat.S_ISREG(lst.st_mode) or (
+                    hasattr(os, "getuid") and lst.st_uid != os.getuid()
+                ):
+                    self.acquired = False
+                    self.reason = "UNSAFE_ARCHIVE_LOCK"
+                    self._cleanup()
+                    return self
+
+            # 搭配 O_NOFOLLOW | O_NONBLOCK 防止符號連結覆寫與 FIFO 開檔無限阻塞，開檔後再以 fstat 驗明正身
+            flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(self.lock_path, flags, 0o600)
+            self._fd = fd
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (
+                hasattr(os, "getuid") and fst.st_uid != os.getuid()
+            ):
+                self.acquired = False
+                self.reason = "UNSAFE_ARCHIVE_LOCK"
+                self._cleanup()
+                return self
+            if (fst.st_mode & 0o777) != 0o600:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:
+                    os.chmod(self.lock_path, 0o600)
+
+            while True:
+                if _acquire_nonblocking_lock(fd):
+                    self._os_locked = True
+                    self.acquired = True
+                    self.reason = ""
+                    return self
+                if time.monotonic() >= deadline:
+                    self.acquired = False
+                    self.reason = "ARCHIVE_LOCK_TIMEOUT"
+                    self._cleanup()
+                    return self
+                time.sleep(0.01)
+        except Exception:
+            self._cleanup()
+            raise
+
+    def _cleanup(self) -> None:
+        fd = self._fd
+        was_os_locked = self._os_locked
+        self._fd = None
+        self._os_locked = False
+        try:
+            if fd is not None:
+                try:
+                    if was_os_locked:
+                        _release_lock(fd)
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        finally:
+            slot = self._slot
+            was_thread_locked = self._thread_locked
+            self._slot = None
+            self._thread_locked = False
+            if slot is not None and was_thread_locked:
+                slot.lock.release()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._cleanup()

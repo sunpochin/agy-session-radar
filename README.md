@@ -59,10 +59,14 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 
 - **SSRF-Hardened Loopback RPC**: `validate_loopback_url()` parses and verifies `ipaddress.ip_address(...).is_loopback` (`127.0.0.1` / `::1`) and blocks all HTTP redirects (`_NoRedirectHandler`), ensuring `ANTIGRAVITY_CSRF_TOKEN` can never leak to non-loopback endpoints.
 - **Worktree Collision Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree; `--resume` holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` collisions (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s).
+- **Deterministic Priority Ordering & Launch Throttling (`radar_scheduler.py`)**: `--resume` orders targets deterministically (`PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`, tie-broken by `update_epoch` descending then `cid`), supports batch capping via `--max-resume <int>` (`0` = unlimited; excess reported in `skipped` as `MAX_RESUME_CAP`), bounds worker concurrency via `--max-workers <int>` (default `6`, clamped `1..16`), and paces worker submissions monotonically via `--stagger-ms <float>` (`0..300000`, `0` sleep during `--dry-run`).
+- **Resume Retry Budget & `STALLED_LOOP` Circuit Breaker (`radar_circuit_breaker.py`)**: Walks `.relays`, `.bindings`, and `resumed-from:<cid>` ancestor edges to count consecutive unprogressed auto-resumes (`PAUSED_*` generations with zero new human `USER_EXPLICIT` messages). Surfaces `retry_depth` and `STALLED_LOOP` in `--scan` / `--json`, protects bulk `--resume` by skipping with `skipped_reason="RETRY_BUDGET_EXCEEDED"` once retries reach `--max-retries <int>` (default `3`; `0` disables), and allows explicit single-target recovery via `--cid <prefix> --allow-stalled-loop`.
 - **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **Read-Only Rule Trace & Lineage DAG Visualizer (`radar_explain.py`)**: `--explain <cid_or_prefix>` prints a redacted, step-by-step trace of the 6-state classifier and supersession/reactivation checks (failing closed on ambiguous prefixes via `AmbiguousCidError`), while `--tree` renders multi-generation handoff DAGs (`.relays`, `.bindings`, `resumed-from:`, `lineage:`) with explicit retention annotations for non-archived parents and active forks.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
+- **Zero-PII State Transition Diff & Read-Only Watch (`radar_watch.py`)**: `--since-last` diffs the live scan against an atomic `0o600` snapshot (`~/.antigravity-anchors/.radar-state.json`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`) storing only `(cid, category, run_state, step_count, project_id, update_epoch)`—zero prompts, titles, or file paths on disk—and highlights `RUNNING -> BLOCKED_GATE`, `RUNNING -> WAITING_USER`, `RUNNING -> PAUSED_INTERRUPTED`, `RUNNING -> DONE`, `NEW`, and `DISAPPEARED_OR_ARCHIVED` transitions; `--watch <seconds>` (with optional `--max-iterations <int>`) streams read-only transition deltas or heartbeats in Markdown or line-delimited JSON (`--json`).
+- **Privacy-Safe Local Operational Telemetry (`radar_telemetry.py`, `--stats`)**: Records zero-PII numeric/enum operational counters in `0o600` `~/.antigravity-anchors/.radar-telemetry.jsonl` (bounded to `2,000` events / `512 KB`; overrideable via `AGY_SESSION_RADAR_TELEMETRY_FILE`, disabled on `--dry-run` or `AGY_SESSION_RADAR_NO_TELEMETRY=1`) and summarizes scan latency `p50`/`p95`, sessions recovered, parents archived, guardrail saves, and modeled discovery tokens avoided via `--stats` (`--stats-days 7` / `30`, `--json`).
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
 
 ## Installation (Antigravity Plugin or Standalone Skill)
@@ -90,11 +94,19 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --sc
 # 1b. Mobile brief mode (<=15 lines: running / review / blocked + one-click resume command)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --mobile
 
+# 1c. Highlight state transitions since the last snapshot (or stream periodic read-only deltas / NDJSON)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --since-last
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --watch 10 --json
+
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run
 
 # 3. Resume all safe PAUSED_* leaf sessions in parallel (and auto-archive replaced IDLE sources)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume
+
+# 3b. Priority-capped & staggered resume (top 4 targets, max 2 workers, 250 ms launch spacing)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --resume --max-resume 4 --max-workers 2 --stagger-ms 250
 
 # 4. Resume a specific WAITING_USER session with an explicit decision
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
@@ -104,6 +116,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid a1b2c3d4 --cross-vendor-review --prompt "Continue fixing and re-reviewing"
 
+# 5b. Explicitly override a STALLED_LOOP session after fixing its broken environment
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --resume --cid deadbeef --allow-stalled-loop --prompt "Environment credentials restored; retry now."
+
 # 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG export
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg
@@ -111,7 +127,11 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 # 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
 
-# 8. Read-only rule trace for a single session & multi-generation lineage DAG tree (add --json for structured output)
+# 8. Summarize privacy-safe local operational metrics (default 7 days, or 30 days / JSON)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats --stats-days 30 --json
+
+# 9. Read-only rule trace for a single session & multi-generation lineage DAG tree (add --json for structured output)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --explain d302a119
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --tree
 ```

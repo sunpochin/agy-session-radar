@@ -17,13 +17,48 @@ import stat
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import unicodedata
+
+try:
+    import radar_circuit_breaker as _rcb  # type: ignore[import-not-found]
+except ImportError:
+    _rcb = None
 
 MAX_TAIL_SNIPPET_CHARS = 180
 MAX_USER_SNIPPET_CHARS = 160
 MAX_EXCERPT_CHARS = 96
 MAX_TITLE_CHARS = 72
 _REDACT_WINDOW_CHARS = 131072
-_MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024
+# 對齊 radar_transcript.inspect_transcript() 的 16 MiB 尾端視窗，避免 >4 MiB 長對話出現頭尾分類分裂
+_MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+_EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "--archive-after-stop",
+        "--verify-child",
+        "--cid",
+        "--prompt",
+        "--model",
+        "--limit",
+        "--max-age-hours",
+        "--max-resume",
+        "--max-workers",
+        "--stagger-ms",
+        "--max-retries",
+        "--dispatch-cooldown-sec",
+        "--export-svg",
+        "--watch",
+        "--max-iterations",
+        "--stats-days",
+    }
+)
+_EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("max_resume", "--max-resume", ("0",)),
+    ("max_workers", "--max-workers", ("6",)),
+    ("stagger_ms", "--stagger-ms", ("0.0", "0")),
+    ("max_retries", "--max-retries", ("3",)),
+    ("stats_days", "--stats-days", ("7.0", "7")),
+    ("dispatch_cooldown_sec", "--dispatch-cooldown-sec", ("30.0", "30")),
+)
 _MAX_TREE_INDENT_DEPTH = 32
 
 # 一併清除 C1 控制碼（\x80-\x9f）、BiDi 覆寫字元與未配對 UTF-16 surrogate，避免終端機注入與 UTF-8 編碼崩潰
@@ -290,15 +325,32 @@ def sanitize_diagnostic_text(
     return sliced_head + "…"
 
 
-def _safe_cid_component(cid: str) -> bool:
-    """拒絕空值、相對目錄與含路徑分隔符或控制字元的 CID，防止 resumed-from:/relay 夾帶路徑穿越。"""
-    if not cid or cid in {".", ".."}:
-        return False
-    if "/" in cid or "\\" in cid or "\x00" in cid:
-        return False
-    if _CONTROL_OR_WS_RE.search(cid):
-        return False
-    return True
+def _as_valid_cid(value: Any) -> str:
+    """
+    對齊 radar_circuit_breaker._as_valid_cid()（供 #36 與 #37 維持 100% 淘汰／家譜一致性）：
+    僅接受純 str 且為單一路徑區段的安全識別碼，拒絕 bool/int/list、路徑穿越（..、/、\）、
+    前導減號、>256 字元、空白與 Unicode Cc/Cf/Cs/Zl/Zp 字元。
+    """
+    if _rcb is not None:
+        return _rcb._as_valid_cid(value)
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if not s or len(s) > 256 or s in {".", ".."} or s.startswith("-"):
+        return ""
+    if "/" in s or "\\" in s or ".." in s or (os.altsep and os.altsep in s):
+        return ""
+    if os.path.isabs(s) or os.path.splitdrive(s)[0]:
+        return ""
+    for ch in s:
+        if ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
+            return ""
+    return s
+
+
+def _safe_cid_component(cid: Any) -> bool:
+    """拒絕空值、非字串、前導減號、相對目錄與含路徑分隔符或控制字元的 CID，防止 resumed-from:/relay 夾帶路徑穿越。"""
+    return bool(_as_valid_cid(cid))
 
 
 def _is_contained_under(root_dir: str, target_path: str) -> bool:
@@ -364,8 +416,57 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
             pass
 
 
+def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional[bytes], bool]:
+    """
+    以 O_NOFOLLOW | O_NONBLOCK 驗證為一般檔案後恢復阻塞模式，並從檔尾 seek 讀取最多 max_bytes。
+    原因：對齊 radar_transcript.inspect_transcript() 的 16 MiB 尾端視窗，確保超過 4 MiB 的長對話
+    仍以最新尾端事件分類，且丟棄 seek 造成的半行截斷以免誤判首筆 JSON 損毀。
+    """
+    if not path or max_bytes < 0:
+        return None, False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
+            return None, False
+        set_blocking = getattr(os, "set_blocking", None)
+        if set_blocking is not None:
+            try:
+                set_blocking(fd, True)
+            except OSError:
+                pass
+        skip_partial = False
+        if st.st_size > max_bytes:
+            os.lseek(fd, max(0, st.st_size - max_bytes), os.SEEK_SET)
+            skip_partial = True
+        chunks: List[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            part = os.read(fd, min(65536, remaining))
+            if not part:
+                break
+            remaining -= len(part)
+            chunks.append(part)
+        data = b"".join(chunks)
+        if skip_partial:
+            nl = data.find(b"\n")
+            data = data[nl + 1 :] if nl != -1 else b""
+        return data, skip_partial
+    except OSError:
+        return None, False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
-    """以 realpath 非 symlink 包含檢查搭配有界 O_NOFOLLOW 讀取解析 TranscriptSummary，避免委派至無上限 plain open()。"""
+    """以 realpath 非 symlink 包含檢查搭配有界 O_NOFOLLOW 尾端讀取解析 TranscriptSummary，對齊 --scan 16 MiB 視窗。"""
     ts_cls = getattr(rp_mod, "TranscriptSummary", None)
     summary = ts_cls() if ts_cls is not None else rp_mod.inspect_transcript(brain_dir, "__invalid_cid__")
     if not _safe_cid_component(cid):
@@ -373,7 +474,7 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     tf = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
     if not _is_contained_under(brain_dir, tf):
         return summary
-    raw_bytes, _ = _read_regular_file_bounded(tf, _MAX_TRANSCRIPT_BYTES)
+    raw_bytes, _ = _read_regular_file_tail_bounded(tf, _MAX_TRANSCRIPT_BYTES)
     if raw_bytes is None:
         return summary
     summary.exists = True
@@ -468,8 +569,8 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                 continue
             if not isinstance(r, dict):
                 continue
-            src = str(r.get("source_cid") or "").strip()
-            dst = str(r.get("spawned_cid") or "").strip()
+            src = _as_valid_cid(r.get("source_cid"))
+            dst = _as_valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(r.get("created_at"))
             if src and dst and src == dst:
@@ -503,7 +604,7 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                 continue
             if not isinstance(op, dict):
                 continue
-            src = str(op.get("source_cid") or "").strip()
+            src = _as_valid_cid(op.get("source_cid"))
             phase = str(op.get("phase") or "").strip()
             op_id = str(op.get("operation_id") or "").strip()
             if src and op_id and (src, op_id) in completed_ops:
@@ -541,7 +642,7 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
     tf = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
     if not _is_contained_under(brain_dir, tf):
         return counts
-    raw_bytes, truncated = _read_regular_file_bounded(tf, _MAX_TRANSCRIPT_BYTES)
+    raw_bytes, truncated = _read_regular_file_tail_bounded(tf, _MAX_TRANSCRIPT_BYTES)
     if raw_bytes is None:
         return counts
     counts["exists"] = True
@@ -601,8 +702,8 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
             continue
         if not isinstance(obj, dict):
             continue
-        parent = str(obj.get("parent_cid") or "").strip()
-        spawned = str(obj.get("spawned_cid") or "").strip()
+        parent = _as_valid_cid(obj.get("parent_cid"))
+        spawned = _as_valid_cid(obj.get("spawned_cid"))
         if parent and spawned and parent != spawned:
             records.append(
                 {
@@ -628,9 +729,11 @@ def _fetch_diagnostic_conversations_split(
         return [], []
     active_convs = list(rp_mod.list_recent_conversations(limit))
     seen_ids = {
-        str(c.get("id") or "").strip()
+        cid
         for c in active_convs
-        if isinstance(c, dict) and str(c.get("id") or "").strip()
+        if isinstance(c, dict)
+        for cid in (_as_valid_cid(c.get("id")),)
+        if cid
     }
     archived_convs: List[Dict[str, Any]] = []
     try:
@@ -642,7 +745,7 @@ def _fetch_diagnostic_conversations_split(
             for conv in resp["conversations"]:
                 if not isinstance(conv, dict):
                     continue
-                cid = str(conv.get("id") or "").strip()
+                cid = _as_valid_cid(conv.get("id"))
                 if not cid or cid in seen_ids:
                     continue
                 if rp_mod._as_dict(conv.get("annotations")).get("archived"):
@@ -932,7 +1035,7 @@ def _build_diagnostic_index(
     for conv in active_convs:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = _as_valid_cid(conv.get("id"))
         if not cid:
             continue
         listed_count += 1
@@ -949,7 +1052,7 @@ def _build_diagnostic_index(
     for conv in archived_convs:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = _as_valid_cid(conv.get("id"))
         if cid and cid not in convs_by_id:
             convs_by_id[cid] = conv
 
@@ -974,16 +1077,19 @@ def _build_diagnostic_index(
 
     all_cids: Set[str] = set(convs_by_id.keys())
     for src_cid, rel_list in anchor_store.outgoing_by_source.items():
-        all_cids.add(src_cid)
+        clean_src = _as_valid_cid(src_cid)
+        if not clean_src:
+            continue
+        all_cids.add(clean_src)
         for rel in rel_list:
-            dst_cid = str(rel.get("spawned_cid") or "").strip()
+            dst_cid = _as_valid_cid(rel.get("spawned_cid"))
             op_id = str(rel.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(rel.get("created_at"))
-            if dst_cid and dst_cid != src_cid:
+            if dst_cid and dst_cid != clean_src:
                 all_cids.add(dst_cid)
-                _record_edge(src_cid, dst_cid, "relay", rel_ts, op_id)
+                _record_edge(clean_src, dst_cid, "relay", rel_ts, op_id)
                 if op_id and op_id in anchor_store.bindings_by_op:
-                    _record_edge(src_cid, dst_cid, "binding", rel_ts, op_id)
+                    _record_edge(clean_src, dst_cid, "binding", rel_ts, op_id)
 
     for b_rec in direct_bindings:
         p_cid = b_rec["parent_cid"]
@@ -1019,7 +1125,7 @@ def _build_diagnostic_index(
         parents: List[str] = []
         for tag in tags:
             if tag.startswith(rp_mod.RESUMED_FROM_PREFIX):
-                p_cid = tag[len(rp_mod.RESUMED_FROM_PREFIX) :].strip()
+                p_cid = _as_valid_cid(tag[len(rp_mod.RESUMED_FROM_PREFIX) :])
                 if p_cid and p_cid != cid:
                     all_cids.add(p_cid)
                     if p_cid not in parents:
@@ -2451,7 +2557,69 @@ def format_tree_markdown(tree_report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def run_diagnostic_cli(args: Any, *, rp_mod: Any = None, t0: Optional[float] = None) -> int:
+def normalize_explain_argv(argv: Optional[Sequence[str]]) -> List[str]:
+    """
+    將 `--explain -badcid` 正規化為 `--explain=-badcid`，
+    避免 argparse 把前導減號的無效 CID 查詢誤判為未知短旗標並直接拋出 SystemExit（遺失 JSON 錯誤輸出）。
+    """
+    tokens = list(sys.argv[1:]) if argv is None else list(argv)
+    out: List[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        tok = tokens[idx]
+        if tok == "--":
+            out.extend(tokens[idx:])
+            break
+        if tok in _EXPLAIN_OTHER_VALUE_FLAGS:
+            out.append(tok)
+            if idx + 1 < total:
+                out.append(tokens[idx + 1])
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok == "--explain" and idx + 1 < total:
+            nxt = tokens[idx + 1]
+            if nxt != "-h" and nxt.startswith("-") and not nxt.startswith("--"):
+                out.append(f"--explain={nxt}")
+                idx += 2
+                continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def _collect_explicit_defaulted_flags(args: Any, raw_argv: Optional[Sequence[str]]) -> List[str]:
+    """偵測使用者在 CLI 顯式傳入（含 --flag=... 形式）或程式端改寫為非預設值的衝突旗標。"""
+    found: List[str] = []
+    if raw_argv is not None:
+        explicit: Set[str] = set()
+        for tok in raw_argv:
+            if tok == "--":
+                break
+            flag_name = tok.split("=", 1)[0]
+            explicit.add(flag_name)
+        for _attr, flag, _defaults in _EXPLAIN_DEFAULTED_FLAGS:
+            if flag in explicit:
+                found.append(flag)
+    else:
+        for attr, flag, defaults in _EXPLAIN_DEFAULTED_FLAGS:
+            if not hasattr(args, attr):
+                continue
+            val = getattr(args, attr)
+            if val is not None and str(val).strip() not in defaults:
+                found.append(flag)
+    return found
+
+
+def run_diagnostic_cli(
+    args: Any,
+    *,
+    rp_mod: Any = None,
+    t0: Optional[float] = None,
+    raw_argv: Optional[Sequence[str]] = None,
+) -> int:
     """
     處理 resume_paused.py 的唯讀 --explain 與 --tree CLI 入口，強制阻擋與任何寫入／封存旗標混用。
     """
@@ -2487,14 +2655,27 @@ def run_diagnostic_cli(args: Any, *, rp_mod: Any = None, t0: Optional[float] = N
             ("model", "--model"),
             ("dry_run", "--dry-run"),
             ("allow_worktree_collision", "--allow-worktree-collision"),
+            ("allow_stalled_loop", "--allow-stalled-loop"),
             ("enrich", "--enrich"),
             ("with_reviewlatch", "--with-reviewlatch"),
             ("export_svg", "--export-svg"),
             ("mobile", "--mobile"),
+            ("since_last", "--since-last"),
+            ("stats", "--stats"),
             ("cid", "--cid"),
         )
         if getattr(args, attr, None)
     ]
+    # 獨立檢查 default=None 之字串旗標，避免使用者傳入空字串（例如 --watch ""）時被 truthiness 誤放行
+    for attr, flag in (
+        ("watch", "--watch"),
+        ("max_iterations", "--max-iterations"),
+    ):
+        if getattr(args, attr, None) is not None:
+            incompatible_flags.append(flag)
+    for flag in _collect_explicit_defaulted_flags(args, raw_argv):
+        if flag not in incompatible_flags:
+            incompatible_flags.append(flag)
     if incompatible_flags:
         return _emit_error(
             "INVALID_ARGS",
@@ -2506,6 +2687,8 @@ def run_diagnostic_cli(args: Any, *, rp_mod: Any = None, t0: Optional[float] = N
         raw_query = str(args.explain).strip()
         if not raw_query:
             return _emit_error("INVALID_ARGS", "--explain requires a non-empty conversation ID or prefix.", 2)
+        if not _as_valid_cid(raw_query):
+            return _emit_error("INVALID_ARGS", f"--explain received an invalid conversation ID or prefix: {sanitize_diagnostic_text(raw_query, 64)!r}.", 2)
         try:
             report = explain_session(
                 raw_query,

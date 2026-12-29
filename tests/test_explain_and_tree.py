@@ -1089,5 +1089,137 @@ class ExplainAndLineageTreeTests(unittest.TestCase):
             tree_encoded = json.dumps(tree_rep, ensure_ascii=False).encode("utf-8").decode("utf-8")
             self.assertNotIn("\x1b", tree_encoded)
 
+    def test_cross_pr_cid_validation_and_16mib_tail_transcript_parity(self) -> None:
+        """驗證 #36/#37 對非法/穿越 CID 與 >4 MiB 長對話尾端視窗維持 100% 淘汰與分類一致。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "config")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"))
+            os.makedirs(os.path.join(anc, ".bindings"))
+            os.makedirs(os.path.join(brain, "parent-1", ".system_generated", "logs"))
+            os.makedirs(os.path.join(brain, "long-cid", ".system_generated", "logs"))
+
+            # 寫入含路徑穿越 spawned_cid 的 relay 與非字串 parent_cid 的 binding
+            with open(os.path.join(anc, ".relays", "bad.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "parent-1", "spawned_cid": "../evil", "created_at": 1700000100.0}, f)
+            with open(os.path.join(anc, ".bindings", "binding-bad.json"), "w", encoding="utf-8") as f:
+                json.dump({"parent_cid": 12345, "spawned_cid": "parent-1", "created_at": 1700000100.0}, f)
+
+            # 製作 > 4.2 MiB 的 transcript：開頭為 DONE，尾端為 USER_EXPLICIT + WAITING_USER
+            tf = os.path.join(brain, "long-cid", ".system_generated", "logs", "transcript.jsonl")
+            pad_line = json.dumps({"type": "GENERIC", "status": "DONE", "content": "x" * 2048}) + "\n"
+            tail_lines = [
+                json.dumps({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2023-11-14T22:20:00Z",
+                    "content": "<USER_REQUEST>Check options</USER_REQUEST>",
+                }),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Choose option A or option B?",
+                }),
+            ]
+            with open(tf, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "### Done"}) + "\n")
+                for _ in range(2150):
+                    f.write(pad_line)
+                for ln in tail_lines:
+                    f.write(ln + "\n")
+
+            convs = [
+                {
+                    "id": "parent-1",
+                    "metadata": {"createTime": "2023-11-14T22:13:20Z"},
+                    "annotations": {"title": "Parent", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:13:20Z"},
+                },
+                {
+                    "id": "long-cid",
+                    "metadata": {"createTime": "2023-11-14T22:13:20Z"},
+                    "annotations": {"title": "Long", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:20:10Z"},
+                },
+                {
+                    "id": 99999,
+                    "metadata": {"createTime": "2023-11-14T22:15:00Z"},
+                    "annotations": {"title": "BadId", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:15:00Z"},
+                },
+            ]
+
+            rep_p = rx.explain_session(
+                "parent-1",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            self.assertFalse(rep_p["supersession"]["is_superseded"])
+            self.assertEqual(rep_p["supersession"]["superseded_by"], "")
+            self.assertNotIn("../evil", json.dumps(rep_p, ensure_ascii=False))
+
+            tree_rep = rx.build_lineage_tree(
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            tree_str = json.dumps(tree_rep, ensure_ascii=False)
+            self.assertNotIn("../evil", tree_str)
+            self.assertNotIn("12345", tree_str)
+            self.assertNotIn("99999", tree_str)
+
+            # 與 radar_transcript.inspect_transcript 對齊尾端 16 MiB 視窗分類
+            scan_ts = rp.inspect_transcript(brain, "long-cid")
+            diag_ts = rx._safe_inspect_transcript(rp, brain, "long-cid")
+            self.assertEqual(diag_ts.step_count, scan_ts.step_count)
+            self.assertEqual(diag_ts.last_user_epoch, scan_ts.last_user_epoch)
+            rep_l = rx.explain_session(
+                "long-cid",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            self.assertEqual(rep_l["effective_status"], "WAITING_USER")
+
+    def test_cross_pr_defaulted_flags_and_dash_explain_json_errors(self) -> None:
+        """驗證 #32/#33/#35/#36 新增旗標（含顯式預設值）與前導減號 --explain 皆回傳 JSON INVALID_ARGS (rc=2)。"""
+        cases = [
+            ["--tree", "--max-resume", "5", "--json"],
+            ["--explain", "abc123", "--max-resume", "0", "--json"],
+            ["--tree", "--max-workers=2", "--json"],
+            ["--tree", "--stagger-ms", "100", "--json"],
+            ["--explain", "abc123", "--max-retries", "5", "--json"],
+            ["--tree", "--stats-days", "30", "--json"],
+            ["--tree", "--dispatch-cooldown-sec", "10", "--json"],
+            ["--tree", "--since-last", "--json"],
+            ["--explain", "abc123", "--watch", "5", "--json"],
+            ["--explain", "abc123", "--max-iterations", "2", "--json"],
+            ["--tree", "--stats", "--json"],
+            ["--explain", "abc123", "--allow-stalled-loop", "--json"],
+            ["--explain", "-badcid", "--json"],
+            ["--explain", "abc123", "--max-retries=5", "--json"],
+            ["--explain", "abc123", "--max-retries", "-1", "--json"],
+        ]
+        for argv in cases:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rp.main(argv)
+            self.assertEqual(rc, 2, msg=f"expected rc=2 for {argv}, got {rc}, out={buf.getvalue()}")
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error_code"], "INVALID_ARGS", msg=f"argv={argv}")
+
+
 if __name__ == "__main__":
     unittest.main()
