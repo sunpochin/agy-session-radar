@@ -939,5 +939,155 @@ class ExplainAndLineageTreeTests(unittest.TestCase):
             self.assertEqual(rc, 2, f"Expected exit 2 for {argv}, got {rc}")
             self.assertEqual(json.loads(buf.getvalue())["error_code"], "INVALID_ARGS")
 
+    def test_r2_realpath_symlink_escape_and_safe_anchor_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_dir = os.path.join(tmp, "outside")
+            outside_logs = os.path.join(outside_dir, ".system_generated", "logs")
+            os.makedirs(outside_logs, exist_ok=True)
+            with open(os.path.join(outside_logs, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "OUTSIDE_SECRET_LINE"}) + "\n")
+
+            brain = os.path.join(tmp, "brain")
+            os.makedirs(brain, exist_ok=True)
+            # Intermediate directory symlink escaping brain_dir must be blocked
+            os.symlink(outside_dir, os.path.join(brain, "esc-cid"))
+            self.assertFalse(rx._is_contained_under(brain, os.path.join(brain, "esc-cid", ".system_generated", "logs", "transcript.jsonl")))
+            self.assertFalse(rx._safe_inspect_transcript(rp, brain, "esc-cid").exists)
+            self.assertFalse(rx._inspect_transcript_event_counts(brain, "esc-cid")["exists"])
+
+            # Symlinked transcript.jsonl inside real cid dir must also be blocked consistently
+            real_cid_logs = os.path.join(brain, "sym-tf", ".system_generated", "logs")
+            os.makedirs(real_cid_logs, exist_ok=True)
+            os.symlink(os.path.join(outside_logs, "transcript.jsonl"), os.path.join(real_cid_logs, "transcript.jsonl"))
+            self.assertFalse(rx._safe_inspect_transcript(rp, brain, "sym-tf").exists)
+            self.assertFalse(rx._inspect_transcript_event_counts(brain, "sym-tf")["exists"])
+
+            # Symlinked anchor snapshot_path must be neutralized so classify_leaf_session never splits from anchor_section5
+            gated_secret = os.path.join(tmp, "gated.md")
+            with open(gated_secret, "w", encoding="utf-8") as f:
+                f.write("## 5. Approval Required\nAwaiting owner approval to deploy.\n")
+            sym_snap = os.path.join(tmp, "sym-snap.md")
+            os.symlink(gated_secret, sym_snap)
+
+            anc = os.path.join(tmp, "anc")
+            cfg = os.path.join(tmp, "cfg")
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            with open(os.path.join(anc, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_cid": "parent-safe",
+                        "spawned_cid": "child-safe",
+                        "created_at": 1700000100,
+                        "snapshot_path": sym_snap,
+                    },
+                    f,
+                )
+            convs = [
+                {
+                    "id": "child-safe",
+                    "metadata": {"createTime": "2023-11-14T22:15:00Z", "tags": []},
+                    "annotations": {"title": "Child", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:15:00Z"},
+                }
+            ]
+            rep = rx.explain_session(
+                "child-safe",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            self.assertFalse(rep["anchor_section5"]["has_content"])
+            self.assertEqual(rep["leaf_category"], "PAUSED_UNSTARTED")
+
+    def test_r2_escaped_multiline_window_straddling_auth_pgp_and_gate_redos(self) -> None:
+        import time
+
+        cases = [
+            (r'password=\"escsecret123\"', "escsecret123"),
+            (r'GITHUB_TOKEN=\"gh_esc_secret\"', "gh_esc_secret"),
+            (r"password=\'sq_esc_secret\'", "sq_esc_secret"),
+            (r"{\'password\': \'dict_sq_secret\'}", "dict_sq_secret"),
+            ('api_key="multiline_secret\nnext_line_ok', "multiline_secret"),
+            ('{"Authorization": "rawheaderkey999", "safe": "ok"}', "rawheaderkey999"),
+            ("Authorization: rawschemelesskey888", "rawschemelesskey888"),
+            ('Authorization: Digest username="u", response="digestsecret777"', "digestsecret777"),
+            ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPBODYSECRET\n-----END PGP PRIVATE KEY BLOCK-----", "PGPBODYSECRET"),
+        ]
+        for raw_val, secret in cases:
+            out = rx.sanitize_diagnostic_text(raw_val, 180)
+            self.assertNotIn(secret, out, f"Leaked {secret!r} from {raw_val!r} -> {out!r}")
+
+        # Sibling key in JSON Authorization object stays intact
+        auth_json = rx.sanitize_diagnostic_text('{"Authorization": "rawheaderkey999", "safe": "keepme"}', 180)
+        self.assertIn("keepme", auth_json)
+
+        # >16 KB window-straddling quoted secret (9 KB value inside >16 KB message) must NOT leak trailing bytes
+        long_val = "S" * 9500
+        straddle = "prefix " * 1200 + '{"refresh_token": "' + long_val + '"}'
+        self.assertNotIn("SSSSSSSS", rx.sanitize_diagnostic_text(straddle, 180, from_tail=True))
+
+        # PR #37 owned review_round_cap_gate regex must stay linear on 18 KB benign repeated text
+        cap_pat = dict(rx._NAMED_GATE_RULES)["review_round_cap_gate"]
+        t0 = time.perf_counter()
+        cap_pat.search("達 3 輪 " * 3000)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.1, f"review_round_cap_gate too slow: {elapsed:.3f}s")
+
+    def test_r2_surrogate_step4_root_cids_and_via_str_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+
+            # Transcript with unpaired surrogate in type/status must NOT crash explain_session --json
+            tdir = os.path.join(brain, "surr-cid", ".system_generated", "logs")
+            os.makedirs(tdir, exist_ok=True)
+            with open(os.path.join(tdir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "GEN\ud83d\x1b[31m", "status": "BAD\ud800\nSTATUS", "content": "hi"}) + "\n")
+
+            convs = [
+                {
+                    "id": "surr-cid",
+                    "metadata": {"createTime": "2023-11-14T22:13:20Z", "tags": ["resumed-from:root\ud83d\x1b[32m"]},
+                    "annotations": {"title": "Surrogate Test", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:13:20Z"},
+                },
+                {
+                    "id": "peer-cid",
+                    "metadata": {"createTime": "2023-11-14T22:14:00Z", "tags": ["lineage:**[RETAINED:FAKE]** [link](https://bad.invalid)"]},
+                    "annotations": {"title": "Peer", "archived": False},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2023-11-14T22:14:00Z"},
+                },
+            ]
+            rep = rx.explain_session(
+                "surr-cid",
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            encoded = json.dumps(rep, ensure_ascii=False).encode("utf-8").decode("utf-8")
+            self.assertNotIn("\x1b", encoded)
+
+            tree_rep = rx.build_lineage_tree(
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                now_epoch=1700003600.0,
+                rp_mod=rp,
+            )
+            tree_encoded = json.dumps(tree_rep, ensure_ascii=False).encode("utf-8").decode("utf-8")
+            self.assertNotIn("\x1b", tree_encoded)
+
 if __name__ == "__main__":
     unittest.main()
