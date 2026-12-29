@@ -224,6 +224,8 @@ class TranscriptSummary:
     last_status: str = ""
     last_content: str = ""
     last_model: str = ""
+    # 順手記錄既有 fstat 的 mtime（零額外 syscall），供 RUNNING 閒置卡死告警使用
+    mtime_epoch: float = 0.0
 
 
 def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
@@ -277,6 +279,9 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
             return summary
+        mtime_val = _finite_epoch(st.st_mtime)
+        if mtime_val > 0:
+            summary.mtime_epoch = mtime_val
         chunks: List[bytes] = []
         remaining = max_scan_bytes
         if st.st_size > remaining:

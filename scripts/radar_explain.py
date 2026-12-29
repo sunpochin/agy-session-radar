@@ -61,6 +61,7 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("dispatch_cooldown_sec", "--dispatch-cooldown-sec", ("30.0", "30")),
     ("export_svg", "--export-svg", ("",)),
     ("export_html", "--export-html", ("",)),
+    ("older_than_hours", "--older-than-hours", ("24.0", "24")),
 )
 _MAX_TREE_INDENT_DEPTH = 32
 
@@ -2700,6 +2701,7 @@ def run_diagnostic_cli(
         for attr, flag in (
             ("resume", "--resume"),
             ("archive_superseded", "--archive-superseded"),
+            ("archive_done", "--archive-done"),
             ("archive_after_stop", "--archive-after-stop"),
             ("verify_child", "--verify-child"),
             ("no_archive_source", "--no-archive-source"),

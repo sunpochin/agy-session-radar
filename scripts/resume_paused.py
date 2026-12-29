@@ -109,6 +109,10 @@ AUTO_RESUMABLE_STATES = {
 MOBILE_BRIEF_MAX_LINES = 15
 DEFAULT_SCAN_LIMIT = 80
 DEFAULT_MAX_AGE_HOURS = 72.0
+# RUNNING 狀態下 transcript 超過此秒數無任何寫入時，僅於唯讀掃描標示疑似卡死（絕不自動終止或續跑）
+DEFAULT_STALE_RUNNING_SECONDS = 1800.0
+# --archive-done 預設只歸檔超過 24 小時的已完成 DONE 葉節點，避免誤收剛結束的對話
+DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS = 24.0
 _MOBILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 _MOBILE_SPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f\x85\u2028\u2029]")
 _MOBILE_STATUS_TAGS = {
@@ -443,6 +447,8 @@ class SessionAuditItem:
     retry_depth: int = 0
     stalled_loop: bool = False
     state_source: str = ""
+    stale_running: bool = False
+    running_idle_mins: int = 0
 
 
 def _collect_tag_lineage_details(
@@ -658,6 +664,9 @@ def classify_leaf_session(
     anchor_store: AnchorLineageStore,
     project_name: str,
     workspace_path: str,
+    *,
+    now_epoch: Optional[float] = None,
+    stale_running_sec: float = DEFAULT_STALE_RUNNING_SECONDS,
 ) -> SessionAuditItem:
     cid = str(conv.get("id") or "")
     meta = _as_dict(conv.get("metadata"))
@@ -685,6 +694,22 @@ def classify_leaf_session(
     tail_snippet = re.sub(r"\s+", " ", ts_info.last_content.strip())[-180:]
 
     if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
+        stale_running = False
+        running_idle_mins = 0
+        running_reason = "正在執行中"
+        if (
+            ts_info.exists
+            and ts_info.mtime_epoch > 0
+            and math.isfinite(ts_info.mtime_epoch)
+            and math.isfinite(stale_running_sec)
+            and stale_running_sec > 0
+        ):
+            ref_now = time.time() if now_epoch is None else now_epoch
+            idle_sec = ref_now - ts_info.mtime_epoch
+            if math.isfinite(idle_sec) and idle_sec >= stale_running_sec:
+                stale_running = True
+                running_idle_mins = int(idle_sec // 60)
+                running_reason = f"正在執行中 ⚠️疑似卡死 (transcript 閒置 {running_idle_mins}m)"
         return SessionAuditItem(
             cid=cid,
             title=title,
@@ -693,7 +718,7 @@ def classify_leaf_session(
             workspace_path=workspace_path,
             run_state=run_state,
             category="RUNNING",
-            reason="正在執行中",
+            reason=running_reason,
             update_epoch=update_epoch,
             step_count=ts_info.step_count,
             model=model,
@@ -702,6 +727,8 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="structural",
+            stale_running=stale_running,
+            running_idle_mins=running_idle_mins,
         )
 
     # 1. Compaction Guard 交接寫到一半中斷的交易
@@ -1133,6 +1160,30 @@ def find_superseded_conversations(
     return candidates
 
 
+def _archive_targets_parallel(
+    targets: List[Dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    """共用平行封存派發器，供 --archive-superseded 與 --archive-done 單一來源複用。"""
+    if not targets:
+        return []
+    results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        fut_map = {
+            pool.submit(archive_conversation, item["cid"], dry_run=dry_run): item
+            for item in targets
+        }
+        for fut in as_completed(fut_map):
+            item = fut_map[fut]
+            try:
+                res = fut.result()
+                results.append({**item, **res})
+            except Exception as exc:
+                results.append({**item, "ok": False, "error": str(exc)})
+    return results
+
+
 def archive_superseded_sessions(
     *,
     limit: int = 200,
@@ -1151,22 +1202,100 @@ def archive_superseded_sessions(
         conversations=conversations,
         now_epoch=now_epoch,
     )
-    if not targets:
+    return _archive_targets_parallel(targets, dry_run=dry_run)
+
+
+def parse_older_than_hours(raw: Any) -> float:
+    """嚴格驗證 --older-than-hours（必須為有限非負數，拒絕布林值與 NaN/Inf）。"""
+    if isinstance(raw, bool):
+        raise ValueError("--older-than-hours must be a finite number >= 0.")
+    raw_str = str(raw).strip()
+    if not raw_str:
+        raise ValueError("--older-than-hours must be a finite number >= 0.")
+    try:
+        val = float(raw_str)
+    except ValueError as exc:
+        raise ValueError(f"--older-than-hours must be a valid number (got {raw!r}).") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"--older-than-hours must be finite and >= 0 (got {raw!r}).")
+    return val
+
+
+def find_archivable_done_sessions(
+    *,
+    older_than_hours: float = DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS,
+    limit: int = 200,
+    caller_cid: Optional[str] = None,
+    brain_root: Optional[str] = None,
+    config_root: Optional[str] = None,
+    anchor_root: Optional[str] = None,
+    conversations: Optional[List[Dict[str, Any]]] = None,
+    now_epoch: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    找出可安全封存的歷史 DONE 葉節點，防止大量已完成對話擠爆 --limit 80 視窗造成雷達失明。
+    嚴格 Fail-Closed：僅挑 RUN_STATE_IDLE 且分類為 DONE、具合法時間戳且早於 cutoff 的葉節點。
+    """
+    eff_hours = parse_older_than_hours(older_than_hours)
+    now = time.time() if now_epoch is None else now_epoch
+    if not math.isfinite(now):
         return []
-    results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-        fut_map = {
-            pool.submit(archive_conversation, item["cid"], dry_run=dry_run): item
-            for item in targets
-        }
-        for fut in as_completed(fut_map):
-            item = fut_map[fut]
-            try:
-                res = fut.result()
-                results.append({**item, **res})
-            except Exception as exc:
-                results.append({**item, "ok": False, "error": str(exc)})
-    return results
+    cutoff_epoch = now - (eff_hours * 3600.0)
+    # 停用 max_age_hours 過濾以掃描完整 limit 視窗內的舊 DONE 葉節點
+    items, _ = audit_sessions(
+        limit=limit,
+        max_age_hours=0.0,
+        caller_cid=caller_cid,
+        brain_root=brain_root,
+        config_root=config_root,
+        anchor_root=anchor_root,
+        conversations=conversations,
+        now_epoch=now,
+    )
+    targets: List[Dict[str, Any]] = []
+    for it in items:
+        if it.category != "DONE" or it.run_state != "RUN_STATE_IDLE":
+            continue
+        if not math.isfinite(it.update_epoch) or it.update_epoch <= 0.0:
+            continue
+        if it.update_epoch > cutoff_epoch:
+            continue
+        age_hours = max(0.0, (now - it.update_epoch) / 3600.0)
+        targets.append(
+            {
+                "cid": it.cid,
+                "title": it.title,
+                "project_name": it.project_name,
+                "age_hours": round(age_hours, 1),
+                "reason": f"已完成 DONE 葉節點 (閒置 {age_hours:.1f}h >= {eff_hours:g}h)",
+            }
+        )
+    return targets
+
+
+def archive_done_sessions(
+    *,
+    older_than_hours: float = DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS,
+    limit: int = 200,
+    dry_run: bool = False,
+    caller_cid: Optional[str] = None,
+    brain_root: Optional[str] = None,
+    config_root: Optional[str] = None,
+    anchor_root: Optional[str] = None,
+    conversations: Optional[List[Dict[str, Any]]] = None,
+    now_epoch: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    targets = find_archivable_done_sessions(
+        older_than_hours=older_than_hours,
+        limit=limit,
+        caller_cid=caller_cid,
+        brain_root=brain_root,
+        config_root=config_root,
+        anchor_root=anchor_root,
+        conversations=conversations,
+        now_epoch=now_epoch,
+    )
+    return _archive_targets_parallel(targets, dry_run=dry_run)
 
 
 def list_recent_conversations(
@@ -1353,7 +1482,7 @@ def audit_sessions(
 
         pid = str(meta.get("projectId") or "")
         proj_name, ws_path = projects_map.get(pid, (pid[:8] if pid else "global", ""))
-        item = classify_leaf_session(conv, ts_info, anchor_store, proj_name, ws_path)
+        item = classify_leaf_session(conv, ts_info, anchor_store, proj_name, ws_path, now_epoch=now)
         items.append(item)
 
     conflicts_map = rg.annotate_worktree_conflicts(
@@ -1570,6 +1699,8 @@ def format_markdown_report(
 
     stalled_cnt = sum(1 for it in items if getattr(it, "stalled_loop", False) is True)
     stalled_summary = f" | **Stalled Loop (`STALLED_LOOP`)**: {stalled_cnt}" if stalled_cnt > 0 else ""
+    stale_running_cnt = sum(1 for it in items if getattr(it, "stale_running", False) is True)
+    stale_running_summary = f" | **Stale Running**: {stale_running_cnt}" if stale_running_cnt > 0 else ""
     lines = [
         f"### Session Radar ({elapsed_ms:.0f} ms | listed={stats['listed']}, superseded={stats['superseded_skipped']}, leaves={len(items)})",
         (
@@ -1579,6 +1710,7 @@ def format_markdown_report(
             f"**Running**: {counts.get('RUNNING', 0)} | "
             f"**Done**: {counts.get('DONE', 0)}"
             f"{stalled_summary}"
+            f"{stale_running_summary}"
         ),
         "",
     ]
@@ -2000,6 +2132,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--scan", action="store_true", help="Scan and classify active leaf sessions (default).")
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
     parser.add_argument("--archive-superseded", action="store_true", help="Archive all IDLE conversations already superseded by a successor.")
+    parser.add_argument("--archive-done", action="store_true", help="Archive completed IDLE DONE leaf conversations older than --older-than-hours.")
+    parser.add_argument("--older-than-hours", default=str(DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS), metavar="HOURS", help="Minimum age in hours for --archive-done (default: 24.0).")
     parser.add_argument("--no-archive-source", action="store_true", help="Do not auto-archive the paused source conversation after --resume.")
     parser.add_argument("--archive-after-stop", default="", help="Internal background worker: archive source CID once IDLE and child exists.")
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
@@ -2050,6 +2184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         stats_days = rt.parse_stats_days(args.stats_days)
+        older_than_hours_val = parse_older_than_hours(args.older_than_hours)
         schedule_cfg = rs.parse_schedule_config(
             max_resume=args.max_resume,
             max_workers=args.max_workers,
@@ -2064,10 +2199,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
         return 2
 
+    if args.archive_done and (args.resume or args.archive_superseded or args.archive_after_stop):
+        err_detail = "--archive-done cannot be combined with --resume, --archive-superseded, or --archive-after-stop."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
     if args.stats:
         if (
             args.resume
             or args.archive_superseded
+            or args.archive_done
             or args.archive_after_stop
             or args.watch is not None
             or args.since_last
@@ -2076,7 +2220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ):
             err_detail = (
                 "--stats cannot be combined with --resume, --archive-superseded, "
-                "--archive-after-stop, --watch, --since-last, --explain, or --tree."
+                "--archive-done, --archive-after-stop, --watch, --since-last, --explain, or --tree."
             )
             if args.json:
                 print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
@@ -2090,7 +2234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         raw_watch=args.watch,
         raw_max_iterations=args.max_iterations,
         resume=args.resume,
-        archive_superseded=args.archive_superseded,
+        archive_superseded=args.archive_superseded or args.archive_done,
         archive_after_stop=bool(args.archive_after_stop),
     )
     if watch_err:
@@ -2114,6 +2258,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
+
+    if args.archive_done:
+        try:
+            archived = archive_done_sessions(
+                older_than_hours=older_than_hours_val,
+                limit=max(args.limit, 200),
+                dry_run=args.dry_run,
+            )
+        except LoopbackRpcError as exc:
+            print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
+            return 3
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "elapsed_ms": round(elapsed_ms, 1),
+                        "older_than_hours": older_than_hours_val,
+                        "count": len(archived),
+                        "archived": archived,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            tag = "DRY-RUN " if args.dry_run else ""
+            ok_cnt = sum(1 for r in archived if r.get("ok"))
+            print(
+                f"### {tag}Archived {ok_cnt}/{len(archived)} Completed DONE Leaf Session(s) "
+                f"(older than {older_than_hours_val:g}h | {elapsed_ms:.0f} ms)"
+            )
+            for r in archived:
+                status = "OK" if r.get("ok") else f"ERR:{r.get('error')}"
+                print(f"- `{r['cid'][:8]}` [{status}] {r['title'][:52]} ({r['reason']})")
+        return 0
 
     if args.archive_superseded:
         try:

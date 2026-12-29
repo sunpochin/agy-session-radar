@@ -114,6 +114,11 @@ The scanner automatically:
   *(Note: `--resume` and the `Stop` / `SessionStart` hook in `hooks.json`
   automatically archive replaced `IDLE` parent sessions once the successor
   conversation exists.)*
+- **Archive old completed `DONE` leaf conversations** (prevents `--limit 80` radar blindness; fail-closed to `RUN_STATE_IDLE` `DONE` leaves older than `--older-than-hours`, default `24.0`):
+  ```bash
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24 --dry-run
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24
+  ```
 - **Inspect privacy-safe local operational metrics (`--stats`)**:
   ```bash
   python3 "$RADAR_PY" --stats
