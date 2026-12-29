@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import glob
 import hashlib
 import json
@@ -314,6 +315,26 @@ def _redact_escaped_quoted_kv(text: str, pattern: re.Pattern[str], quote_char: s
     return "".join(out)
 
 
+def _find_matching_quote_end(text: str, quote_char: str, open_bs_len: int) -> int:
+    """從已截斷尾段起線性尋找與開頭跳脫反斜線數量相等的閉合引號（或換行），避免內層 \\\" 提早截斷洩密。"""
+    scan = 0
+    n = len(text)
+    while scan < n:
+        ch = text[scan]
+        if ch == "\r" or ch == "\n":
+            return scan
+        if ch == quote_char:
+            bs = 0
+            k = scan - 1
+            while k >= 0 and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs == open_bs_len:
+                return scan + 1
+        scan += 1
+    return n
+
+
 def sanitize_diagnostic_text(
     text: Any,
     max_len: int = MAX_TAIL_SNIPPET_CHARS,
@@ -346,44 +367,52 @@ def sanitize_diagnostic_text(
             if key_split_m and cut_idx > 0 and raw[cut_idx - 1] not in "\r\n,;}{\"'=":
                 cut_idx = max(0, cut_idx - 96)
                 raw = raw[cut_idx:]
-            elif cut_idx > 0 and raw[cut_idx - 1] not in "\r\n,;}{":
-                tok_start = cut_idx
+            elif cut_idx > 0:
+                redacted_tail: Optional[str] = None
                 scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
-                while tok_start > scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'=":
-                    tok_start -= 1
-                prefix_start = max(0, tok_start - 64)
-                hit_limit = tok_start == scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'="
-                if hit_limit:
-                    end_m = re.match(r"[^\r\n,;}{\"']+", tail_part)
-                    raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
-                elif tok_start > 0 and raw[tok_start - 1] in ":=\"' ":
-                    hdr_end = tok_start - 1 if raw[tok_start - 1] in "\"'" else tok_start
-                    hdr_probe = raw[prefix_start:hdr_end]
-                    if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
-                        # 剝除尾端連帶的跳脫反斜線與引號，防止截斷 JSON / 跳脫引號秘密值遺留尾字
-                        stop_pat = r'[^"\r\n]*\\*"?' if raw[tok_start - 1] == '"' else (r"[^'\r\n]*\\*'?" if raw[tok_start - 1] == "'" else r"[^\s'\",;}{]+")
-                        end_m = re.match(stop_pat, tail_part)
-                        raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
-                    else:
-                        raw = tail_part
-                else:
-                    raw = tail_part
-            elif cut_idx > 0 and raw[cut_idx - 1] in ",;}{":
-                # 引號內的秘密值可能含有逗號、分號或大括號，額外跨過這些分隔符往回探測未閉合引號
-                q_scan = cut_idx
-                scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
-                while q_scan > scan_floor and raw[q_scan - 1] not in "\r\n\"'":
-                    q_scan -= 1
-                if q_scan > 0 and raw[q_scan - 1] in "\"'":
-                    hdr_probe = raw[max(0, q_scan - 65) : q_scan - 1]
-                    if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
-                        stop_pat = r'[^"\r\n]+"?' if raw[q_scan - 1] == '"' else r"[^'\r\n]+'?"
-                        end_m = re.match(stop_pat, tail_part)
-                        raw = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
-                    else:
-                        raw = tail_part
-                else:
-                    raw = tail_part
+                if raw[cut_idx - 1] not in "\r\n,;}{":
+                    tok_start = cut_idx
+                    while tok_start > scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'=":
+                        tok_start -= 1
+                    prefix_start = max(0, tok_start - 64)
+                    hit_limit = tok_start == scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'="
+                    if hit_limit:
+                        end_m = re.match(r"[^\r\n,;}{\"']+", tail_part)
+                        redacted_tail = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                    elif tok_start > 0 and raw[tok_start - 1] in ":=\"' ":
+                        hdr_end = tok_start - 1 if raw[tok_start - 1] in "\"'" else tok_start
+                        hdr_probe = raw[prefix_start:hdr_end]
+                        if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                            if raw[tok_start - 1] in "\"'":
+                                q_ch = raw[tok_start - 1]
+                                open_bs = 0
+                                bk = tok_start - 2
+                                while bk >= 0 and raw[bk] == "\\":
+                                    open_bs += 1
+                                    bk -= 1
+                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs)
+                                redacted_tail = "[REDACTED]" + tail_part[end_pos:]
+                            else:
+                                end_m = re.match(r"[^\s'\",;}{]+", tail_part)
+                                redacted_tail = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                if redacted_tail is None:
+                    # 秘密值內部可能含 = / , / ; / { / } 或內層跳脫引號，一律回溯同列候選引號並比對開頭反斜線數量
+                    q_scan = cut_idx
+                    while q_scan > scan_floor and raw[q_scan - 1] not in "\r\n":
+                        if raw[q_scan - 1] in "\"'":
+                            q_ch = raw[q_scan - 1]
+                            hdr_probe = raw[max(0, q_scan - 97) : q_scan - 1]
+                            if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                                open_bs = 0
+                                bk = q_scan - 2
+                                while bk >= 0 and raw[bk] == "\\":
+                                    open_bs += 1
+                                    bk -= 1
+                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs)
+                                redacted_tail = "[REDACTED]" + tail_part[end_pos:]
+                                break
+                        q_scan -= 1
+                raw = redacted_tail if redacted_tail is not None else tail_part
             else:
                 raw = tail_part
         else:
@@ -641,27 +670,40 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
     binding_file_key_re = re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$")
 
-    def _is_safe_anchor_file(path_str: str) -> bool:
-        # 允許合法的 anchor_root 外部快照（與 radar_transcript.read_anchor_section5 對齊），但拒讀 symlink、非系統父目錄 symlink、NUL 與非一般檔
-        if not path_str or "\x00" in path_str:
-            return False
+    def _classify_anchor_file(path_str: str) -> str:
+        # 區分 ok / missing (純 ENOENT) / unsafe，確保與 radar_transcript.read_anchor_section5 的降級語意 100% 一致
+        if not path_str:
+            return "missing"
+        if "\x00" in path_str:
+            return "unsafe"
         abs_p = os.path.abspath(path_str)
         cur_p = os.path.dirname(abs_p)
         while cur_p and cur_p != os.path.dirname(cur_p):
             if os.path.islink(cur_p):
                 real_cur = os.path.realpath(cur_p)
                 if not (cur_p in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur_p}"):
-                    return False
+                    return "unsafe"
             cur_p = os.path.dirname(cur_p)
+        try:
+            st_l = os.lstat(path_str)
+        except OSError as exc:
+            return "missing" if exc.errno == errno.ENOENT else "unsafe"
+        except (UnicodeEncodeError, ValueError):
+            return "unsafe"
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+            return "unsafe"
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path_str, flags)
-        except (OSError, UnicodeEncodeError, ValueError):
-            return False
+        except OSError as exc:
+            return "missing" if exc.errno == errno.ENOENT else "unsafe"
+        except (UnicodeEncodeError, ValueError):
+            return "unsafe"
         try:
-            return stat.S_ISREG(os.fstat(fd).st_mode)
+            st = os.fstat(fd)
+            return "ok" if (stat.S_ISREG(st.st_mode) and st.st_size >= 0) else "unsafe"
         except OSError:
-            return False
+            return "unsafe"
         finally:
             try:
                 os.close(fd)
@@ -741,16 +783,25 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                 continue
             if rel_ts > max_relay_epoch:
                 continue
-            # 中和 symlink / FIFO / 非一般檔案路徑；若 snapshot_path 不安全則同步標記 fail-closed 哨兵，與 audit_sessions 保持 BLOCKED_GATE 一致
+            # 與 radar_transcript.read_anchor_section5 對齊：僅忽略非字串或純 ENOENT snapshot_path 並允許回退 anchor_path；unsafe 一律 fail-closed
             sanitized_r = dict(r)
-            snap_p = str(sanitized_r.get("snapshot_path") or "")
-            if snap_p and not _is_safe_anchor_file(snap_p):
+            raw_snap = sanitized_r.get("snapshot_path")
+            snap_p = raw_snap if isinstance(raw_snap, str) else ""
+            raw_anc = sanitized_r.get("anchor_path")
+            anc_p = raw_anc if isinstance(raw_anc, str) else ""
+            if raw_snap is not None and not isinstance(raw_snap, str):
+                sanitized_r["snapshot_path"] = ""
+            if raw_anc is not None and not isinstance(raw_anc, str):
+                sanitized_r["anchor_path"] = ""
+            snap_state = _classify_anchor_file(snap_p) if snap_p else "missing"
+            if snap_state == "unsafe":
                 sanitized_r["snapshot_path"] = ""
                 sanitized_r["anchor_path"] = ""
                 sanitized_r["_unsafe_snapshot_fail_closed"] = True
             else:
-                anc_p = str(sanitized_r.get("anchor_path") or "")
-                if anc_p and not _is_safe_anchor_file(anc_p):
+                if snap_p and snap_state == "missing":
+                    sanitized_r["snapshot_path"] = ""
+                if anc_p and _classify_anchor_file(anc_p) != "ok":
                     sanitized_r["anchor_path"] = ""
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
@@ -1570,14 +1621,17 @@ def _build_diagnostic_index(
         ):
             node.is_superseded_in_scan = True
 
-        # 檢查 find_superseded_conversations 的嚴格封存資格（必須 RUN_STATE_IDLE 且非畸形 payload 且在 strict_active_cids 有活躍後繼）
+        # 檢查 find_superseded_conversations 的嚴格封存資格（必須 RUN_STATE_IDLE、非 subagent、非 symlink brain_root 且非畸形 payload）
         strict_archival_target = ""
+        brain_is_symlink = os.path.islink(brain_dir.rstrip(os.sep) or brain_dir)
         if (
             valid_now
+            and not brain_is_symlink
             and node.listed_in_rpc
             and not node.archived
             and not node.malformed_rpc
             and not node.is_caller
+            and not node.is_subagent
             and node.run_state == "RUN_STATE_IDLE"
         ):
             strict_sup = False

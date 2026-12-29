@@ -162,7 +162,11 @@ class UnsupportedHostError(HookAdapterError):
 
 
 class PayloadTooLargeError(HookAdapterError):
-    """輸入位元組超過 MAX_PAYLOAD_BYTES 上限時拋出。"""
+    """輸入位元組超過 MAX_PAYLOAD_BYTES 上限時拋出；保留有界前綴樣本供 PreToolUse fail-closed 判定。"""
+
+    def __init__(self, message: str, *, sample: bytes = b"") -> None:
+        super().__init__(message)
+        self.sample = sample
 
 
 class MalformedPayloadError(HookAdapterError):
@@ -365,7 +369,10 @@ def read_bounded_bytes(stream: BinaryIO, max_bytes: int = MAX_PAYLOAD_BYTES) -> 
         chunks.append(chunk)
         total += len(chunk)
         if total > max_bytes:
-            raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
+            raise PayloadTooLargeError(
+                f"Hook payload exceeds {max_bytes} bytes limit",
+                sample=b"".join(chunks)[:max_bytes],
+            )
     return b"".join(chunks)
 
 
@@ -1871,16 +1878,49 @@ def _unwrap_mysql_conditional_comments(text: str) -> str:
     return "".join(out)
 
 
+def _strip_posix_line_continuations(text: str) -> str:
+    """僅在單引號外移除 POSIX 反斜線接行（\\\r?\\n），避免 r\\\nm 或 \"r\\\nm\" 繞過命令語意檢查。"""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+        elif ch in ("'", '"'):
+            quote = None if quote == ch else ch
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_shell_quotes_for_matching(text: str) -> str:
-    """僅展開 ${IFS} 並移除 shell 引號／反斜線跳脫，保留 CLI 長旗標 `--hard` 等字樣以免被 SQL 註解規則誤刪。"""
-    expanded = _IFS_VAR_RE.sub(" ", text)
+    """僅展開 ${IFS}、移除單引號外接行與 shell 引號／反斜線跳脫，保留 CLI 長旗標 `--hard` 等字樣以免被 SQL 註解規則誤刪。"""
+    expanded = _IFS_VAR_RE.sub(" ", _strip_posix_line_continuations(text))
     parts = [ch for ch in expanded if ch not in ("'", '"', "\\")]
     return " ".join("".join(parts).split())
 
 
 def _normalize_shell_and_sql_for_matching(text: str) -> str:
-    """以線性掃描將 SQL 註解與 ${IFS} 轉空白、移除 shell 引號／反斜線跳脫並壓平連續空白，僅供 matcher 副本使用。"""
-    expanded = _IFS_VAR_RE.sub(" ", text)
+    """以線性掃描將 SQL 註解與 ${IFS} 轉空白、移除單引號外接行與 shell 引號／反斜線跳脫並壓平連續空白，僅供 matcher 副本使用。"""
+    expanded = _IFS_VAR_RE.sub(" ", _strip_posix_line_continuations(text))
     expanded = _SQL_LINE_COMMENT_RE.sub(" ", expanded)
     parts: List[str] = []
     i = 0
@@ -2029,6 +2069,12 @@ def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]
             if ch == quote:
                 quote = None
             elif ch == "\\" and quote == '"' and i + 1 < n:
+                if cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
                 buf.append(cmd[i + 1])
                 i += 2
                 continue
@@ -2041,6 +2087,12 @@ def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                i += 3
+                continue
             buf.append(cmd[i + 1])
             i += 2
             continue
@@ -2119,12 +2171,35 @@ def _enabled_destructive_families(patterns: Sequence[str]) -> frozenset[str]:
 
 
 def _extract_command_substitutions(text: str) -> List[str]:
-    """有界線性且引號感知地擷取 $(...) 與反引號內層子命令，避免字串內的 "(" 破壞括號配對。"""
+    """有界線性且外層與內層皆引號感知地擷取 $(...) 與反引號子命令，避免單引號內字面 '$(' 吞沒後續命令。"""
     subs: List[str] = []
     i = 0
     n = len(text)
+    outer_q: Optional[str] = None
     while i < n:
-        if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+        ch = text[i]
+        if outer_q == "'":
+            if ch == "'":
+                outer_q = None
+            i += 1
+            continue
+        if outer_q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                outer_q = None
+                i += 1
+                continue
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                outer_q = ch
+                i += 1
+                continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
             depth = 1
             j = i + 2
             sub_q: Optional[str] = None
@@ -2150,7 +2225,7 @@ def _extract_command_substitutions(text: str) -> List[str]:
                 subs.append(text[i + 2:j - 1])
             i = j
             continue
-        if text[i] == "`":
+        if ch == "`":
             end = text.find("`", i + 1)
             if end != -1 and end > i + 1:
                 subs.append(text[i + 1:end])
@@ -2238,9 +2313,10 @@ def _matches_destructive_shell_semantics(
                 return True
             prev_was_decoder = cmd in ("base64", "xxd")
 
-            # 遞迴檢查 eval 與 sh/bash/zsh/dash -c '<body>' 內層指令
+            # 遞迴檢查 eval（含 eval --）與 sh/bash/zsh/dash -c '<body>' 內層指令
             if cmd == "eval" and args:
-                if _matches_destructive_shell_semantics([" ".join(args)], families, _depth + 1):
+                eval_args = args[1:] if args[0] == "--" else args
+                if eval_args and _matches_destructive_shell_semantics([" ".join(eval_args)], families, _depth + 1):
                     return True
             elif cmd in ("sh", "bash", "zsh", "dash"):
                 for ai, at in enumerate(args):
@@ -2879,14 +2955,43 @@ def resolve_fallback_event(host: str, event_arg: Optional[str]) -> str:
     raise UnknownEventError(f"Invalid fallback event {event_arg!r} for host {validated_host!r}")
 
 
-def _peek_is_pre_tool_use(validated_host: str, raw_bytes: bytes) -> bool:
-    """在解析或策略載入失敗時以有界方式探測 stdin 是否為 PreToolUse/BeforeTool，防止被 fallback_event 降級放行。"""
-    if not isinstance(raw_bytes, (bytes, bytearray)):
+_PEEK_EVENT_PAIR_RE = re.compile(
+    r'"((?:\\u[0-9a-fA-F]{4}|[^"\r\n\\]){1,128})"\s*:\s*"((?:\\u[0-9a-fA-F]{4}|[^"\r\n\\]){1,128})"'
+)
+
+
+def _peek_is_pre_tool_use(
+    validated_host: str,
+    raw_data: Union[bytes, bytearray, str],
+    *,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> bool:
+    """在解析或策略載入失敗時探測（支援 RFC 8259 \\uXXXX 跳脫與完整上限視窗）是否為 PreToolUse/BeforeTool，防止被 fallback_event 降級放行。"""
+    if isinstance(raw_data, (bytes, bytearray)):
+        scan_limit = max(max_bytes, MAX_PAYLOAD_BYTES)
+        if len(raw_data) > scan_limit:
+            sample = (
+                bytes(raw_data[:scan_limit]).decode("utf-8", errors="ignore")
+                + "\n"
+                + bytes(raw_data[-65536:]).decode("utf-8", errors="ignore")
+            )
+        else:
+            sample = bytes(raw_data).decode("utf-8", errors="ignore")
+    elif isinstance(raw_data, str):
+        scan_limit = max(max_bytes, MAX_PAYLOAD_BYTES)
+        sample = (raw_data[:scan_limit] + "\n" + raw_data[-65536:]) if len(raw_data) > scan_limit else raw_data
+    else:
         return False
     host_map = HOST_EVENT_TO_CANONICAL.get(validated_host, {})
-    sample = bytes(raw_bytes[:65536]).decode("utf-8", errors="ignore")
-    for m in re.finditer(r'"(?:hook_event_name|hookEventName|event)"\s*:\s*"([^"\r\n\\]{1,64})"', sample):
-        ev_name = m.group(1)
+    for m in _PEEK_EVENT_PAIR_RE.finditer(sample):
+        raw_k, raw_v = m.group(1), m.group(2)
+        try:
+            key = json.loads(f'"{raw_k}"') if "\\u" in raw_k else raw_k
+            if key not in ("hook_event_name", "hookEventName", "event"):
+                continue
+            ev_name = json.loads(f'"{raw_v}"') if "\\u" in raw_v else raw_v
+        except ValueError:
+            continue
         if ev_name == "PreToolUse" or host_map.get(ev_name) == "PreToolUse":
             return True
     return False
@@ -2915,12 +3020,23 @@ def process_hook_bytes(
 
     effective_policy: Union[HookPolicy, Mapping[str, Any]] = HookPolicy() if policy is None else policy
 
+    parsed: Optional[Dict[str, Any]] = None
     try:
         parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
         normalized = normalize_event(validated_host, parsed)
     except HookAdapterError as exc:
-        # 解析或正規化失敗時仍探測是否為 PreToolUse，杜絕釘選 fallback_event="SessionStart" 造成 fail-open
-        err_event = "PreToolUse" if _peek_is_pre_tool_use(validated_host, raw_bytes) else safe_fallback
+        # 解析已成功時優先直接讀解碼後的 event 欄位，避免 \uXXXX 或位移超過 64 KiB 遭 fallback_event 降級放行
+        is_pre = False
+        if isinstance(parsed, dict):
+            host_map = HOST_EVENT_TO_CANONICAL[validated_host]
+            for ev_key in ("hook_event_name", "hookEventName", "event"):
+                ev_val = parsed.get(ev_key)
+                if isinstance(ev_val, str) and (ev_val == "PreToolUse" or host_map.get(ev_val) == "PreToolUse"):
+                    is_pre = True
+                    break
+        if not is_pre:
+            is_pre = _peek_is_pre_tool_use(validated_host, raw_bytes, max_bytes=max_bytes)
+        err_event = "PreToolUse" if is_pre else safe_fallback
         decision = _fail_closed_decision(
             err_event,
             f"Hook payload rejected fail-closed: {exc}",
@@ -3203,12 +3319,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=effective_max_bytes)
         except HookAdapterError as exc:
+            sample = exc.sample if isinstance(exc, PayloadTooLargeError) else b""
+            err_event = (
+                "PreToolUse"
+                if _peek_is_pre_tool_use(args.host, sample, max_bytes=effective_max_bytes)
+                else safe_fallback
+            )
             decision = _fail_closed_decision(
-                safe_fallback,
+                err_event,
                 f"Hook stdin rejected fail-closed: {exc}",
                 rule_id="fail_closed_bounded_read",
             )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
+            code, payload = render_host_response(args.host, err_event, decision)
             _emit_wire_json(payload)
             if code != 0 or decision.fail_closed:
                 sys.stderr.write(_format_decision_message(decision) + "\n")

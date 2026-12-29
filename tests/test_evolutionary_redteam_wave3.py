@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -874,6 +875,110 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
                 rp.find_superseded_conversations(brain_root=sym_brain, anchor_root=tmp, conversations=[], now_epoch=NOW_BASE),
                 [],
             )
+
+        # Round 3 Carbon 迴歸：P1-A (ENOENT vs EACCES)、P1-B (\uXXXX/70KiB/CLI oversize)、P1-C、P2-A、P2-B、P2-C
+        with tempfile.TemporaryDirectory() as tmp:
+            anc_safe = os.path.join(tmp, "anchor_safe.md")
+            Path(anc_safe).write_text("## 5. Next steps\nRun unit tests.\n", encoding="utf-8")
+            missing_snap = os.path.join(tmp, "missing_snap.md")
+            anc_dir = os.path.join(tmp, "anc_enoent")
+            os.makedirs(os.path.join(anc_dir, ".relays"))
+            Path(os.path.join(anc_dir, ".relays", "r1.json")).write_text(
+                json.dumps({"source_cid": "p-en", "spawned_cid": "c-en", "created_at": NOW_BASE - 30, "snapshot_path": missing_snap, "anchor_path": anc_safe}),
+                encoding="utf-8",
+            )
+            nodes_en, _ = rx._build_diagnostic_index(
+                rp_mod=rp, limit=80, max_age_hours=72.0, caller_cid=None,
+                brain_root=tmp, config_root=tmp, anchor_root=anc_dir,
+                conversations=[_mk_conv("c-en", create_ts=NOW_BASE - 20)], now_epoch=NOW_BASE,
+            )
+            self.assertEqual(nodes_en["c-en"].leaf_item.category, "PAUSED_UNSTARTED")
+            # os.open 遭遇 EACCES 時必須 fail-closed，不可靜默降級讀取可變 anchor_path（僅非 root 使用者生效）
+            locked_snap = os.path.join(tmp, "locked_snap.md")
+            Path(locked_snap).write_text("## 5. Gate\nAwaiting owner approval\n", encoding="utf-8")
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                os.chmod(locked_snap, 0)
+                try:
+                    self.assertEqual(
+                        rt.read_anchor_section5({"snapshot_path": locked_snap, "anchor_path": anc_safe}),
+                        rt._ANCHOR_TRUNCATED_SENTINEL,
+                    )
+                finally:
+                    os.chmod(locked_snap, 0o600)
+
+            # P2-C: symlinked brain_root 下 radar_explain 不可回報 archival_eligible=True
+            real_b = os.path.join(tmp, "real_b")
+            os.makedirs(real_b)
+            sym_b = os.path.join(tmp, "sym_b")
+            os.symlink(real_b, sym_b)
+            c_old = _mk_conv("arch-old", create_ts=NOW_BASE - 200)
+            c_new = _mk_conv("arch-new", create_ts=NOW_BASE - 50)
+            c_new["metadata"]["tags"] = ["resumed-from:arch-old"]
+            nodes_sb, _ = rx._build_diagnostic_index(
+                rp_mod=rp, limit=80, max_age_hours=72.0, caller_cid=None,
+                brain_root=sym_b, config_root=tmp, anchor_root=tmp,
+                conversations=[c_old, c_new], now_epoch=NOW_BASE,
+            )
+            self.assertFalse(nodes_sb["arch-old"].archival_eligible)
+
+        # P1-B: \uXXXX 跳脫、>64 KiB 位移、CLI stdin 超限皆不得遭 fallback_event="SessionStart" 降級放行
+        p_esc = b'{"hook_event_name":"Pre\\u0054oolUse","session_id":"s1","tool_name":"shell\\u200b","tool_input":{"command":"id"}}'
+        self.assertEqual(ha.process_hook_bytes("codex", p_esc, fallback_event="SessionStart")[0], 2)
+        p_pad = b'{"tool_input":{"pad":"' + (b"x" * 70000) + b'"},"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"shell\\u200b"}'
+        self.assertEqual(ha.process_hook_bytes("codex", p_pad, fallback_event="SessionStart")[0], 2)
+        err_cli = ha.PayloadTooLargeError("too large", sample=b'{"hook_event_name":"PreToolUse","pad":"' + b"x" * 100)
+        self.assertTrue(ha._peek_is_pre_tool_use("codex", err_cli.sample, max_bytes=128))
+        # CLI 實際執行超限 stdin 亦須 exit 2 拒絕
+        proc_ov = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "hook_adapter.py"), "--host", "codex", "--event", "SessionStart", "--max-bytes", "128"],
+            input=b'{"hook_event_name":"PreToolUse","pad":"' + b"x" * 200 + b'"}',
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_ov.returncode, 2)
+
+        # P1-C: 含 = / , 及內層 \\\" 之跨視窗引號秘密不得外洩尾字
+        for sample in (
+            "a" * 100 + '"password":"part1=' + "x" * 300000 + 'S3cr3tEqTail"',
+            "a" * 100 + '"password":"part1,' + "x" * 300000 + 'S3cr3tCommaTail"',
+            "a" * 100 + r'\"password\":\"p1 ' + "x" * 300000 + r'\\\"S3cr3tInnerEscTail\"',
+        ):
+            self.assertNotIn("S3cr3t", rx.sanitize_diagnostic_text(sample, 180, from_tail=True))
+
+        # P2-A: POSIX 反斜線接行、外層單引號 '$(' 後命令替換、eval --
+        dg = ha.get_builtin_policy_preset("destructive-guard")
+        for ev_cmd in (
+            "r\\\nm -R -f /tmp/dummy",
+            '"r\\\nm" -R -f /tmp/dummy',
+            'echo \'$(\' "$(sh -c \'rm -R -f /tmp/dummy\')"',
+            'eval -- "rm -R -f /tmp/dummy"',
+        ):
+            payload = json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": ev_cmd}}).encode("utf-8")
+            code, resp, dec = ha.process_hook_bytes("claude", payload, policy=dg)
+            self.assertEqual(dec.action, "deny", f"bypassed: {ev_cmd!r} -> code={code}, resp={resp}")
+            self.assertEqual(resp["hookSpecificOutput"]["permissionDecision"], "deny", f"bypassed: {ev_cmd!r}")
+
+        # P2-B: 套件模式匯入仍可剝除內建跨廠商範本，且 Don't / Wait 須攔截為真人介入
+        self.assertFalse(
+            rcb._matches_builtin_auto_continue_seed(
+                rcb._collapse_ws(rcb._AUTO_CONTINUE_PROMPT_PREFIX + "\nDon't continue. See handoff_session.py"),
+                raw_text=rcb._AUTO_CONTINUE_PROMPT_PREFIX + "\nDon't continue. See handoff_session.py",
+            )
+        )
+        proc_pkg = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from scripts import radar_circuit_breaker as rcb, radar_text_hygiene as rth; "
+                "p = rth.DEFAULT_CONTINUE_PROMPT + '\\n\\n' + rth.CROSS_VENDOR_REVIEW_POLICY_PROMPT; "
+                "assert rcb._matches_builtin_auto_continue_seed(rcb._collapse_ws(p), raw_text=p)",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_pkg.returncode, 0, proc_pkg.stderr)
 
 
 if __name__ == "__main__":

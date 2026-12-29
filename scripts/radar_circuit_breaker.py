@@ -420,7 +420,7 @@ def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
 
 
 _HUMAN_STOP_OVERRIDE_RE = re.compile(
-    r"(?i)(?:^|[\r\n.!?;:])[\s>*_-]*(?:stop\b|wait\s+for\b|do\s+not\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
+    r"(?i)(?:^|[\r\n.!?;:])[\s>*_-]*(?:stop\b|wait\b|do\s+not\b|don'?t\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
 )
 _EXPLICIT_OVERRIDE_MARKER_RE = re.compile(
     r"(?:\bSTOP!|\bWAIT!|\bHOLD\s+ON\b|\bHUMAN\s+OVERRIDE\b|暫停[！!]|停下[！!]|\bhuman\s+override\b|\bactually\s+stop\b)",
@@ -448,11 +448,15 @@ def _extract_event_content_text(obj: Dict[str, Any]) -> str:
 
 def _strip_builtin_cross_vendor_template(text: str) -> str:
     """僅移除與系統內建範本完全相符的跨廠商複審政策段，防止攻擊者利用標籤截斷夾帶真人覆寫指令。"""
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         from radar_text_hygiene import build_cross_vendor_policy_text  # 延遲匯入避免頂層相依擴散
     except ImportError:
-        return text
-    out = text.replace("\r\n", "\n").replace("\r", "\n")
+        try:
+            # 支援從 repo 根目錄以 `from scripts import radar_circuit_breaker` 套件模式匯入
+            from .radar_text_hygiene import build_cross_vendor_policy_text
+        except ImportError:
+            return out
     for cat in ("BLOCKED_GATE", "PAUSED_UNSTARTED"):
         tpl = build_cross_vendor_policy_text(cat)
         if not tpl:

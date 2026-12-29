@@ -508,11 +508,20 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
             continue
         try:
             fd = os.open(p, flags)
-        except OSError:
+        except OSError as exc:
+            # 僅 ENOENT 允許降級讀取 anchor_path；EACCES/ELOOP 等錯誤須 fail-closed 避免繞過受保護快照
+            if exc.errno != errno.ENOENT and key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
+            continue
+        except (UnicodeEncodeError, ValueError):
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
             continue
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
+                if key == "snapshot_path":
+                    return _ANCHOR_TRUNCATED_SENTINEL
                 continue
             chunks: List[bytes] = []
             total = 0
@@ -525,6 +534,8 @@ def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
                 chunks.append(chunk)
             raw = b"".join(chunks).decode("utf-8", errors="replace")
         except OSError:
+            if key == "snapshot_path":
+                return _ANCHOR_TRUNCATED_SENTINEL
             continue
         finally:
             try:
