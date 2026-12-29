@@ -1,0 +1,46 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host claude --event SessionStart"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host claude --event PreToolUse --deny-pattern 'rm\\s+-rf'"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host claude --event PostToolUse"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host claude --event Stop"
+          }
+        ]
+      }
+    ]
+  }
+}
