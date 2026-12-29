@@ -60,6 +60,10 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--max-resume",
+        "--max-workers",
+        "--stagger-ms",
+        "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
     }

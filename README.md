@@ -59,6 +59,8 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 
 - **SSRF-Hardened Loopback RPC**: `validate_loopback_url()` parses and verifies `ipaddress.ip_address(...).is_loopback` (`127.0.0.1` / `::1`) and blocks all HTTP redirects (`_NoRedirectHandler`), ensuring `ANTIGRAVITY_CSRF_TOKEN` can never leak to non-loopback endpoints.
 - **Worktree Collision Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree; `--resume` holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` collisions (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s).
+- **Deterministic Priority Ordering & Launch Throttling (`radar_scheduler.py`)**: `--resume` orders targets deterministically (`PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`, tie-broken by `update_epoch` descending then `cid`), supports batch capping via `--max-resume <int>` (`0` = unlimited; excess reported in `skipped` as `MAX_RESUME_CAP`), bounds worker concurrency via `--max-workers <int>` (default `6`, clamped `1..16`), and paces worker submissions monotonically via `--stagger-ms <float>` (`0..300000`, `0` sleep during `--dry-run`).
+- **Resume Retry Budget & `STALLED_LOOP` Circuit Breaker (`radar_circuit_breaker.py`)**: Walks `.relays`, `.bindings`, and `resumed-from:<cid>` ancestor edges to count consecutive unprogressed auto-resumes (`PAUSED_*` generations with zero new human `USER_EXPLICIT` messages). Surfaces `retry_depth` and `STALLED_LOOP` in `--scan` / `--json`, protects bulk `--resume` by skipping with `skipped_reason="RETRY_BUDGET_EXCEEDED"` once retries reach `--max-retries <int>` (default `3`; `0` disables), and allows explicit single-target recovery via `--cid <prefix> --allow-stalled-loop`.
 - **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
@@ -100,6 +102,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --re
 # 3. Resume all safe PAUSED_* leaf sessions in parallel (and auto-archive replaced IDLE sources)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume
 
+# 3b. Priority-capped & staggered resume (top 4 targets, max 2 workers, 250 ms launch spacing)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --resume --max-resume 4 --max-workers 2 --stagger-ms 250
+
 # 4. Resume a specific WAITING_USER session with an explicit decision
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid 9c15d883 --prompt "Proceed with Option A (SQLite WAL) and run unit tests."
@@ -107,6 +113,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 # 5. Resume a specific BLOCKED_GATE session with explicit human authorization (PR review & fallback rules live in sunpochin/reviewlatch)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid a1b2c3d4 --cross-vendor-review --prompt "Continue fixing and re-reviewing"
+
+# 5b. Explicitly override a STALLED_LOOP session after fixing its broken environment
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --resume --cid deadbeef --allow-stalled-loop --prompt "Environment credentials restored; retry now."
 
 # 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG export
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
