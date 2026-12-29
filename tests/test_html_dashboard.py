@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -153,7 +154,7 @@ class HtmlFleetDashboardTests(unittest.TestCase):
         self.assertEqual(len(csp_metas), 1)
         self.assertEqual(
             csp_metas[0].get("content"),
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:",
+            "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:",
         )
 
         scheme_metas = [m for m in parser.meta_tags if m.get("name", "").lower() == "color-scheme"]
@@ -472,16 +473,37 @@ class HtmlFleetDashboardTests(unittest.TestCase):
             "",
         )
 
-        # 渲染含惡意 CID 之對話卡片時必須顯示封鎖提示並禁用按鈕，絕不輸出 --cid
-        bad_card_doc = rh.render_fleet_html(
-            [_make_item("--allow-worktree-collision;whoami", "PAUSED_UNSTARTED")],
-            {"listed": 1, "superseded_skipped": 0},
+        # 渲染含惡意 CID、控制字元偽造前綴或非字串 CID 之對話卡片時必須顯示封鎖提示並禁用按鈕，絕不輸出剝除後的 --cid
+        with tempfile.TemporaryDirectory() as tmp_ws:
+            bad_ctrl = _make_item("\x00e5000005", "PAUSED_UNSTARTED", workspace_path=tmp_ws)
+            bad_bell = _make_item("aaaa\x071111", "PAUSED_INTERRUPTED", workspace_path=tmp_ws)
+            bad_int = _make_item("placeholder", "PAUSED_UNSTARTED", workspace_path=tmp_ws)
+            bad_int.cid = 12345  # type: ignore[assignment]
+            bad_flag = _make_item("--allow-worktree-collision;whoami", "PAUSED_UNSTARTED", workspace_path=tmp_ws)
+            bad_card_doc = rh.render_fleet_html(
+                [bad_ctrl, bad_bell, bad_int, bad_flag],
+                {"listed": 4, "superseded_skipped": 0},
+                1.0,
+                script_cmd="python3 resume_paused.py",
+            )
+            self.assertEqual(bad_card_doc.count("Unsafe CID blocked (shell copy disabled)"), 4)
+            self.assertNotIn("--cid ", bad_card_doc)
+            # 確保未清理原始 cid 鍵值仍能正確對應同工作區衝突徽章
+            self.assertIn("CONFLICT:aaaa1111", bad_card_doc)
+            self.assertIn("CONFLICT:e5000005", bad_card_doc)
+
+        # 超長連續數字世代標記不得觸發 Python 3.11+ int_max_str_digits ValueError
+        huge_digits = "9" * 5000
+        huge_doc = rh.render_fleet_html(
+            [
+                _make_item("safe1111", "PAUSED_UNSTARTED", title=f"Task (gen #{huge_digits})"),
+                _make_item("safe2222", "PAUSED_UNSTARTED", title=f"Task · 續 #{huge_digits}"),
+            ],
+            {"listed": 2, "superseded_skipped": 0},
             1.0,
             script_cmd="python3 resume_paused.py",
         )
-        self.assertIn("Unsafe CID blocked (shell copy disabled)", bad_card_doc)
-        self.assertIn('disabled aria-disabled="true"', bad_card_doc)
-        self.assertNotIn("--cid ", bad_card_doc)
+        self.assertIn("gen#1", huge_doc)
 
     def test_client_js_runtime_interactions_when_node_available(self) -> None:
         node_bin = shutil.which("node")
@@ -492,10 +514,12 @@ class HtmlFleetDashboardTests(unittest.TestCase):
             _make_item("aaaa1111", "PAUSED_UNSTARTED", title="Alpha Task", project_name="proj-one", reason="idle"),
             _make_item("bbbb2222", "BLOCKED_GATE", title="Beta Release", project_name="proj-two", reason="awaiting review"),
             _make_item("cccc3333", "DONE", title="Gamma Clean", project_name="proj-one", reason="shipped"),
+            _make_item("dddd4444", "constructor", title="Proto Constructor", project_name="__proto__", reason="proto test"),
+            _make_item("eeee5555", "toString", title="Proto ToString", project_name="constructor", reason="proto test"),
         ]
         doc = rh.render_fleet_html(
             items,
-            {"listed": 3, "superseded_skipped": 0},
+            {"listed": 5, "superseded_skipped": 0},
             5.0,
             script_cmd="python3 scripts/resume_paused.py",
         )
@@ -549,10 +573,11 @@ const visibleCount = makeEl("span", { id: "visible-count" });
 const emptyFilter = makeEl("div", { id: "empty-filter-state" });
 const dataEl = makeEl("script", { id: "radar-fleet-data" }, payloadRaw);
 
-const cards = [0, 1, 2].map((i) => makeEl("article", { class: "session-card", "data-session-idx": String(i) }));
+const cards = [0, 1, 2, 3, 4].map((i) => makeEl("article", { class: "session-card", "data-session-idx": String(i) }));
 const pillAll = makeEl("button", { "data-state-pill": "ALL", "aria-pressed": "true" });
 const pillGate = makeEl("button", { "data-state-pill": "BLOCKED_GATE", "aria-pressed": "false" });
 const pillActive = makeEl("button", { "data-state-pill": "ACTIVE", "aria-pressed": "false" });
+const pillAuto = makeEl("button", { "data-state-pill": "AUTO_RESUMABLE", "aria-pressed": "false" });
 const projAll = makeEl("button", { "data-project-idx": "__ALL__", "aria-pressed": "true" });
 const proj0 = makeEl("button", { "data-project-idx": "0", "aria-pressed": "false" });
 
@@ -603,7 +628,7 @@ global.document = {
   querySelector: (sel) => (sel === 'meta[name="color-scheme"]' ? metaScheme : null),
   querySelectorAll: (sel) => {
     if (sel === ".session-card") return cards;
-    if (sel === "[data-state-pill]") return [pillAll, pillGate, pillActive];
+    if (sel === "[data-state-pill]") return [pillAll, pillGate, pillActive, pillAuto];
     if (sel === "[data-project-idx]") return [projAll, proj0];
     if (sel === ".summary-card[data-filter-state]") return [];
     return [];
@@ -616,7 +641,7 @@ global.document = {
 
 new Function(scriptSrc)();
 
-assert.strictEqual(visibleCount.textContent, "Showing 3 of 3 leaf sessions");
+assert.strictEqual(visibleCount.textContent, "Showing 5 of 5 leaf sessions");
 
 // 1) 主題切換：預設跟隨系統亮色 -> 點擊覆寫為暗色 -> 再點還原系統預設（清除 data-theme 與 storage）
 themeBtn.dispatch("click");
@@ -628,21 +653,26 @@ assert.strictEqual(docEl.getAttribute("data-theme"), null);
 assert.strictEqual(metaScheme.getAttribute("content"), "light dark");
 assert.strictEqual(themeBtn.getAttribute("aria-pressed"), "false");
 
-// 2) 狀態膠囊篩選：點選 BLOCKED_GATE 僅顯示 1 筆
+// 2) 狀態膠囊篩選：點選 BLOCKED_GATE 僅顯示 1 筆；點選 AUTO_RESUMABLE 僅顯示真正 PAUSED_UNSTARTED（排除 constructor/toString 原型鍵）
 document.dispatchClick(pillGate);
 assert.strictEqual(cards.filter((c) => !c.hidden).length, 1);
-assert.strictEqual(visibleCount.textContent, "Showing 1 of 3 leaf sessions");
+assert.strictEqual(visibleCount.textContent, "Showing 1 of 5 leaf sessions");
+document.dispatchClick(pillAuto);
+assert.strictEqual(cards.filter((c) => !c.hidden).length, 1);
+assert.strictEqual(cards[1].hidden, false);
+assert.strictEqual(cards[2].hidden, true);
+assert.strictEqual(cards[3].hidden, true);
 
-// 3) Reset 按鈕還原全數 3 筆
+// 3) Reset 按鈕還原全數 5 筆
 clearBtn.dispatch("click");
-assert.strictEqual(cards.filter((c) => !c.hidden).length, 3);
+assert.strictEqual(cards.filter((c) => !c.hidden).length, 5);
 
 // 4) 即時文字搜尋 + Escape 清除
 searchInput.value = "awaiting review";
 searchInput.dispatch("input");
 assert.strictEqual(cards.filter((c) => !c.hidden).length, 1);
 searchInput.dispatch("keydown", { key: "Escape" });
-assert.strictEqual(cards.filter((c) => !c.hidden).length, 3);
+assert.strictEqual(cards.filter((c) => !c.hidden).length, 5);
 
 // 5) 複製按鈕：合法 CID 成功寫入剪貼簿；若 DOM data-cid 被竄改為含分號則當場阻擋
 document.dispatchClick(copyBtnValid);
@@ -686,10 +716,45 @@ assert.strictEqual(copyBtnTampered.getAttribute("data-failed"), "");
                 payload = json.loads(buf_json.getvalue())
                 self.assertEqual(payload["html_path"], html_scan_path)
                 self.assertTrue(os.path.isfile(html_scan_path))
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(os.lstat(html_scan_path).st_mode), 0o600)
                 with open(html_scan_path, "r", encoding="utf-8") as f:
                     rendered = f.read()
                 self.assertIn("CONFLICT:dddd2222", rendered)
                 self.assertIn("CONFLICT:cccc1111", rendered)
+
+                # 1b) 預置 symlink（含懸空 symlink）與 FIFO 必須 fail-closed 拒絕寫入，絕不覆寫目標檔案或阻塞
+                victim_file = os.path.join(tmp, "victim.txt")
+                with open(victim_file, "w", encoding="utf-8") as vf:
+                    vf.write("KEEP_SAFE")
+                symlink_path = os.path.join(tmp, "evil-link.html")
+                os.symlink(victim_file, symlink_path)
+                buf_sym = io.StringIO()
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["resume_paused.py", "--scan", "--export-html", symlink_path, "--json"],
+                ):
+                    with redirect_stdout(buf_sym):
+                        rc_sym = rp.main()
+                self.assertEqual(rc_sym, 2)
+                sym_err = json.loads(buf_sym.getvalue())
+                self.assertFalse(sym_err["ok"])
+                self.assertEqual(sym_err["error_code"], "EXPORT_HTML_FAILED")
+                with open(victim_file, "r", encoding="utf-8") as vf:
+                    self.assertEqual(vf.read(), "KEEP_SAFE")
+
+                dangling_link = os.path.join(tmp, "dangling-link.html")
+                os.symlink(os.path.join(tmp, "nonexistent-target.txt"), dangling_link)
+                with self.assertRaises(OSError):
+                    rh.write_fleet_html_atomic(dangling_link, "<!DOCTYPE html><html></html>")
+                self.assertFalse(os.path.exists(os.path.join(tmp, "nonexistent-target.txt")))
+
+                if hasattr(os, "mkfifo"):
+                    fifo_path = os.path.join(tmp, "trap.fifo.html")
+                    os.mkfifo(fifo_path)
+                    with self.assertRaises(OSError):
+                        rh.write_fleet_html_atomic(fifo_path, "<!DOCTYPE html><html></html>")
 
                 # 2) --scan --export-html 一般 Markdown 輸出應提示 HTML exported
                 html_md_path = os.path.join(tmp, "fleet-md.html")

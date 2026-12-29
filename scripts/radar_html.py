@@ -12,7 +12,9 @@ import math
 import os
 import re
 import shlex
+import stat
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import radar_guardrails as rg
@@ -27,8 +29,12 @@ _CONTROL_OR_LINE_SEP_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 _ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
+# 補齊 CSP3 不會自動繼承 default-src 的 base-uri 與 form-action，阻絕基底網址劫持與表單外送
 CSP_POLICY = (
     "default-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "object-src 'none'; "
     "style-src 'unsafe-inline'; "
     "script-src 'unsafe-inline'; "
     "img-src data:"
@@ -238,10 +244,11 @@ def _lineage_depth(item: Any) -> int:
         if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
             return raw_seq
     title = clean_untrusted_text(getattr(item, "title", ""))
-    m = re.search(r"·\s*(?:续|續)\s*#(\d+)\b", title)
+    # 限制世代數字擷取長度上限（最多 6 位數），避免超長連續數字在 Python 3.11+ 觸發 int_max_str_digits ValueError
+    m = re.search(r"·\s*(?:续|續)\s*#(\d{1,6})\b", title)
     if m:
         return max(1, int(m.group(1)))
-    m_gen = re.search(r"\(\s*gen\s*#?(\d+)\s*\)", title, re.IGNORECASE)
+    m_gen = re.search(r"\(\s*gen\s*#?(\d{1,6})\s*\)", title, re.IGNORECASE)
     if m_gen:
         return max(1, int(m_gen.group(1)))
     if isinstance(relay, dict) and relay.get("source_cid"):
@@ -863,11 +870,11 @@ _DASHBOARD_JS = r"""
   "use strict";
 
   var SAFE_CID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
-  var AUTO_RESUMABLE = {
-    PAUSED_UNSTARTED: true,
-    PAUSED_INTERRUPTED: true,
-    PAUSED_PENDING_RELAY: true
-  };
+  // 使用無原型物件儲存可自動續跑狀態集合，避免 category 為 constructor / toString / __proto__ 時誤命中 Object.prototype
+  var AUTO_RESUMABLE = Object.create(null);
+  AUTO_RESUMABLE.PAUSED_UNSTARTED = true;
+  AUTO_RESUMABLE.PAUSED_INTERRUPTED = true;
+  AUTO_RESUMABLE.PAUSED_PENDING_RELAY = true;
 
   var dataEl = document.getElementById("radar-fleet-data");
   var fleet = { sessions: [], projects: [] };
@@ -979,7 +986,7 @@ _DASHBOARD_JS = r"""
     var cat = session.category || "";
     if (filterKey === "ALL") return true;
     if (filterKey === "ACTIVE") return cat !== "DONE";
-    if (filterKey === "AUTO_RESUMABLE") return Boolean(AUTO_RESUMABLE[cat]);
+    if (filterKey === "AUTO_RESUMABLE") return AUTO_RESUMABLE[cat] === true;
     if (filterKey === "CONFLICTS") return Boolean(session.has_conflicts);
     if (filterKey === "RUNNING_DONE") return cat === "RUNNING" || cat === "DONE";
     return cat === filterKey;
@@ -1167,12 +1174,78 @@ _DASHBOARD_JS = r"""
 
 
 class _SanitizedWorktreeItem:
-    """提供清理過 surrogate 與 NUL 字元的輕量代理物件，防止 os.path.realpath 於極端髒資料拋出例外。"""
+    """提供清理過 workspace_path 與 category 的輕量代理物件，保留原始 cid 鍵值並防止 os.path.realpath 於極端髒路徑拋出例外。"""
 
     def __init__(self, item: Any) -> None:
-        self.cid = clean_untrusted_text(getattr(item, "cid", ""))
+        orig_cid = getattr(item, "cid", "")
+        self.cid = orig_cid if isinstance(orig_cid, str) else ("" if orig_cid is None else str(orig_cid))
         self.workspace_path = clean_untrusted_text(getattr(item, "workspace_path", ""))
         self.category = clean_untrusted_text(getattr(item, "category", "DONE")) or "DONE"
+
+
+def _assert_safe_export_target(abs_target: str) -> None:
+    """檢查輸出目標若已存在，必須為本使用者擁有之一般檔案，拒絕覆寫 symlink、FIFO、裝置檔或目錄以防範本機踩踏與阻塞。"""
+    try:
+        st = os.lstat(abs_target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"Refusing to overwrite symlink for --export-html: {abs_target}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"Refusing to overwrite non-regular file for --export-html: {abs_target}")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise OSError(f"Refusing to overwrite file owned by another user for --export-html: {abs_target}")
+
+
+def write_fleet_html_atomic(target_path: str, html_doc: str) -> str:
+    """
+    以 0o600 權限在目標目錄建立獨占暫存檔並透過 os.replace 原子替換：
+    1. 防止在 /tmp 等共用目錄被預置 symlink 覆寫任意個人檔案或被 FIFO 無限阻塞。
+    2. 限制權限為 0o600，避免工作目錄路徑、會話標題、分支與 PR 資訊外洩給同機其他帳號。
+    3. 確保渲染失敗或寫入中斷時絕不截斷既有目標檔案。
+    """
+    if not isinstance(target_path, str) or not target_path.strip() or "\x00" in target_path:
+        raise ValueError("Invalid --export-html target path")
+    if target_path.endswith(os.sep) or (os.altsep and target_path.endswith(os.altsep)):
+        raise IsADirectoryError(f"Refusing to export HTML to directory path: {target_path}")
+
+    abs_target = os.path.abspath(target_path)
+    html_dir = os.path.dirname(abs_target) or "."
+    os.makedirs(html_dir, exist_ok=True)
+    if not os.path.isdir(html_dir):
+        raise NotADirectoryError(f"Parent path is not a directory: {html_dir}")
+
+    _assert_safe_export_target(abs_target)
+
+    payload_text = html_doc if isinstance(html_doc, str) else clean_untrusted_text(html_doc)
+    payload_bytes = _LONE_SURROGATE_RE.sub("\ufffd", payload_text).encode("utf-8")
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".radar-fleet-", suffix=".html.tmp", dir=html_dir)
+    closed = False
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(payload_bytes)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        closed = True
+        _assert_safe_export_target(abs_target)
+        os.replace(tmp_path, abs_target)
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return abs_target
 
 
 def _safe_annotate_conflicts(items: Sequence[Any]) -> Dict[str, List[str]]:
@@ -1240,8 +1313,11 @@ def render_fleet_html(
     card_html_parts: List[str] = []
 
     for idx, it in enumerate(ordered_items):
-        raw_cid = clean_untrusted_text(getattr(it, "cid", ""))
-        cid_safe = is_safe_cid(raw_cid)
+        orig_cid = getattr(it, "cid", "")
+        # 先對未經清理與轉型的原始 cid 執行白名單驗證，阻絕控制字元被剝除或非字串轉型後偽造其他會話前綴
+        cid_safe = is_safe_cid(orig_cid)
+        conflict_key = orig_cid if isinstance(orig_cid, str) else ("" if orig_cid is None else str(orig_cid))
+        raw_cid = clean_untrusted_text(orig_cid)
         cid_short = raw_cid[:8] if raw_cid else "unknown"
         title = clean_untrusted_text(getattr(it, "title", "")) or "(Untitled Session)"
         proj = clean_untrusted_text(getattr(it, "project_name", "")) or "global"
@@ -1253,7 +1329,12 @@ def render_fleet_html(
         depth = _lineage_depth(it)
 
         raw_conflicts = getattr(it, "worktree_conflicts", None)
-        peer_list_src = raw_conflicts if isinstance(raw_conflicts, list) and raw_conflicts else computed_conflicts.get(raw_cid, [])
+        if isinstance(raw_conflicts, list) and raw_conflicts:
+            peer_list_src = raw_conflicts
+        elif conflict_key in computed_conflicts:
+            peer_list_src = computed_conflicts[conflict_key]
+        else:
+            peer_list_src = computed_conflicts.get(raw_cid, [])
         peers = [clean_untrusted_text(p) for p in (peer_list_src or []) if clean_untrusted_text(p)]
         if peers:
             conflict_cnt += 1
@@ -1323,12 +1404,16 @@ def render_fleet_html(
             search_tokens.append(pr_lbl)
             badge_parts.append(f'<span class="{pr_cls}">{escape_html(pr_lbl)}</span>')
 
-        resume_cmd = build_resume_command(
-            raw_cid,
-            cat,
-            script_cmd=script_cmd,
-            limit=limit,
-            max_age_hours=max_age_hours,
+        resume_cmd = (
+            build_resume_command(
+                orig_cid,
+                cat,
+                script_cmd=script_cmd,
+                limit=limit,
+                max_age_hours=max_age_hours,
+            )
+            if cid_safe
+            else ""
         )
 
         if cat in {"RUNNING", "DONE"}:

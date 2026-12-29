@@ -2654,21 +2654,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if args.export_html:
-        html_dir = os.path.dirname(os.path.abspath(args.export_html))
-        if html_dir:
-            os.makedirs(html_dir, exist_ok=True)
-        with open(args.export_html, "w", encoding="utf-8") as html_f:
-            html_f.write(
-                rh.render_fleet_html(
-                    items,
-                    stats,
-                    elapsed_ms,
-                    script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
-                    limit=args.limit,
-                    max_age_hours=args.max_age_hours,
-                    conflicts_map=conflicts_fallback,
-                )
-            )
+        # 先於記憶體完成渲染再透過 0o600 原子暫存檔替換寫入，避免 /tmp 預置 symlink 覆寫任意檔案、FIFO 阻塞或預設 0o644 外洩路徑
+        html_doc = rh.render_fleet_html(
+            items,
+            stats,
+            elapsed_ms,
+            script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+            limit=args.limit,
+            max_age_hours=args.max_age_hours,
+            conflicts_map=conflicts_fallback,
+        )
+        try:
+            rh.write_fleet_html_atomic(args.export_html, html_doc)
+        except (OSError, ValueError) as exc:
+            err_payload = {"ok": False, "error_code": "EXPORT_HTML_FAILED", "detail": str(exc)}
+            if args.json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [EXPORT_HTML_FAILED]: {exc}", file=sys.stderr)
+            return 2
 
     if not args.resume:
         if args.json:
@@ -2759,6 +2763,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "message": "No matching paused sessions to resume.",
         }
         if args.json:
+            if args.export_svg:
+                msg["svg_path"] = args.export_svg
+            if args.export_html:
+                msg["html_path"] = args.export_html
             if args.mobile:
                 msg["mobile_brief"] = format_mobile_brief(
                     items,
