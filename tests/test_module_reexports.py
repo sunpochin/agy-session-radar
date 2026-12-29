@@ -75,6 +75,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "radar_guardrails",
             "radar_enrich",
             "auto_archive_hook",
+            "hook_adapter",
         }
         # 葉節點模組不得反向匯入任何內部模組，杜絕循環依賴風險
         self.assertEqual(hygiene_imports & internal, set())
@@ -498,6 +499,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             expected_files = {
                 "resume_paused.py",
                 "auto_archive_hook.py",
+                "hook_adapter.py",
                 "radar_guardrails.py",
                 "radar_enrich.py",
                 "radar_text_hygiene.py",
@@ -510,10 +512,16 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
                 mode = os.stat(os.path.join(dest_scripts, fname)).st_mode
                 self.assertTrue(bool(mode & stat.S_IXUSR), f"{fname} should be executable")
 
-            # 在完全隔離的工作目錄執行已安裝的 standalone resume_paused.py --help，確認無漏裝任何子模組
+            # 在完全隔離的工作目錄執行已安裝的 standalone resume_paused.py 與 auto_archive_hook.py，確認無漏裝 radar_* 或 hook_adapter
+            isolated_env = dict(
+                env,
+                COMPACTION_GUARD_ANCHOR_ROOT=os.path.join(spaced_home, "no-anchors"),
+                ANTIGRAVITY_CONVERSATION_ID="",
+            )
             help_proc = subprocess.run(
                 [sys.executable, os.path.join(dest_scripts, "resume_paused.py"), "--help"],
                 cwd=spaced_home,
+                env=isolated_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -521,6 +529,19 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             )
             self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
             self.assertIn("--scan", help_proc.stdout)
+
+            hook_proc = subprocess.run(
+                [sys.executable, os.path.join(dest_scripts, "auto_archive_hook.py")],
+                cwd=spaced_home,
+                env=isolated_env,
+                input='{"hookEventName":"Stop"}',
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(hook_proc.returncode, 0, msg=hook_proc.stderr)
+            self.assertEqual(json.loads(hook_proc.stdout), {"decision": "stop"})
 
 
 if __name__ == "__main__":

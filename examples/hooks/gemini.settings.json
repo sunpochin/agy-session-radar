@@ -1,0 +1,49 @@
+{
+  "tools": {
+    "enableHooks": true
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event SessionStart"
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event BeforeTool --deny-pattern 'rm\\s+-rf'"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event AfterTool"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/ABS/PATH/TO/antigravity-session-radar/scripts/hook_adapter.py\" --host gemini --event AfterAgent"
+          }
+        ]
+      }
+    ]
+  }
+}
