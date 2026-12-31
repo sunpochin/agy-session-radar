@@ -1238,23 +1238,40 @@ def find_archivable_done_sessions(
     """
     eff_hours = parse_older_than_hours(older_than_hours)
     now = time.time() if now_epoch is None else now_epoch
-    if not math.isfinite(now):
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         return []
     cutoff_epoch = now - (eff_hours * 3600.0)
-    # 停用 max_age_hours 過濾以掃描完整 limit 視窗內的舊 DONE 葉節點
+    caller = (caller_cid if caller_cid is not None else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    convs = conversations if conversations is not None else list_recent_conversations(limit)
+    # 必須先驗證原始 annotations/state/runState，避免 audit_sessions 將畸形 falsy runState 正規化為 IDLE 而誤封存
+    confirmed_idle_cids: Set[str] = set()
+    for conv in convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("id") or "").strip()
+        if not cid or cid == caller:
+            continue
+        ann = _optional_dict(conv.get("annotations"))
+        if ann is None or ann.get("archived"):
+            continue
+        state = _optional_dict(conv.get("state"))
+        if state is None or _validated_run_state(state) != "RUN_STATE_IDLE":
+            continue
+        confirmed_idle_cids.add(cid)
+    # 停用 max_age_hours 過濾並重用同一份 conversations，以掃描完整 limit 視窗且維持 active_cids 一致
     items, _ = audit_sessions(
         limit=limit,
         max_age_hours=0.0,
-        caller_cid=caller_cid,
+        caller_cid=caller,
         brain_root=brain_root,
         config_root=config_root,
         anchor_root=anchor_root,
-        conversations=conversations,
+        conversations=convs,
         now_epoch=now,
     )
     targets: List[Dict[str, Any]] = []
     for it in items:
-        if it.category != "DONE" or it.run_state != "RUN_STATE_IDLE":
+        if it.cid not in confirmed_idle_cids or it.category != "DONE" or it.run_state != "RUN_STATE_IDLE":
             continue
         if not math.isfinite(it.update_epoch) or it.update_epoch <= 0.0:
             continue
@@ -2126,8 +2143,10 @@ def select_targets(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # 停用 argparse 旗標縮寫，避免 --older-than 等縮寫繞過 radar_explain 互斥診斷檢查而被靜默忽略
     parser = argparse.ArgumentParser(
-        description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions."
+        allow_abbrev=False,
+        description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions.",
     )
     parser.add_argument("--scan", action="store_true", help="Scan and classify active leaf sessions (default).")
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
@@ -2267,14 +2286,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dry_run=args.dry_run,
             )
         except LoopbackRpcError as exc:
-            print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
+            err_payload = {"ok": False, "error_code": exc.code, "detail": exc.detail}
+            if args.json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
             return 3
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # 任一目標封存失敗即須回報 ok=False 與非零結束碼，避免自動化誤判全部成功
+        all_ok = all(r.get("ok") for r in archived)
         if args.json:
             print(
                 json.dumps(
                     {
-                        "ok": True,
+                        "ok": all_ok,
                         "elapsed_ms": round(elapsed_ms, 1),
                         "older_than_hours": older_than_hours_val,
                         "count": len(archived),
@@ -2294,7 +2319,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             for r in archived:
                 status = "OK" if r.get("ok") else f"ERR:{r.get('error')}"
                 print(f"- `{r['cid'][:8]}` [{status}] {r['title'][:52]} ({r['reason']})")
-        return 0
+        return 0 if all_ok else 1
 
     if args.archive_superseded:
         try:

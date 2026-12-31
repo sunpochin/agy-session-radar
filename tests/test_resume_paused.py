@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import unittest
 from unittest import mock
 
@@ -1263,7 +1264,8 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
         cid: str,
         events: list,
         *,
-        mtime_epoch: float | None = None,
+        # 維持 Optional 寫法以相容 Python 3.9，避免模組匯入時觸發 PEP 604 TypeError
+        mtime_epoch: Optional[float] = None,
     ) -> str:
         log_dir = os.path.join(brain_root, cid, ".system_generated", "logs")
         os.makedirs(log_dir, exist_ok=True)
@@ -1388,6 +1390,16 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
             self._write_transcript(brain, "gate-old-006", gate_ev)
             self._write_transcript(brain, "paused-old-007", interrupted_ev)
             self._write_transcript(brain, "running-old-008", done_ev)
+            self._write_transcript(brain, "bad-runstate-009", done_ev)
+            self._write_transcript(brain, "bad-ann-010", done_ev)
+            self._write_transcript(brain, "bad-state-011", done_ev)
+
+            bad_runstate_conv = self._make_conv("bad-runstate-009", "RUN_STATE_IDLE", old_iso, "Malformed runState")
+            bad_runstate_conv["state"]["runState"] = False
+            bad_ann_conv = self._make_conv("bad-ann-010", "RUN_STATE_IDLE", old_iso, "Malformed annotations")
+            bad_ann_conv["annotations"] = "not-a-dict"
+            bad_state_conv = self._make_conv("bad-state-011", "RUN_STATE_IDLE", old_iso, "Malformed state")
+            bad_state_conv["state"] = "not-a-dict"
 
             convs = [
                 self._make_conv("done-old-001", "RUN_STATE_IDLE", old_iso, "Old done"),
@@ -1398,6 +1410,9 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
                 self._make_conv("gate-old-006", "RUN_STATE_IDLE", old_iso, "Old gate"),
                 self._make_conv("paused-old-007", "RUN_STATE_IDLE", old_iso, "Old paused"),
                 self._make_conv("running-old-008", "RUN_STATE_RUNNING", old_iso, "Old running"),
+                bad_runstate_conv,
+                bad_ann_conv,
+                bad_state_conv,
             ]
             targets = rp.find_archivable_done_sessions(
                 older_than_hours=24.0,
@@ -1457,6 +1472,56 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["older_than_hours"], 48.0)
             self.assertEqual(payload["count"], 1)
+
+        # 縮寫旗標不得繞過互斥診斷檢查而被靜默忽略
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                rp.main(["--tree", "--older-than=12"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--older-than=12", err_buf.getvalue())
+
+        # LoopbackRpcError 在 --json 模式下須輸出結構化 JSON 錯誤並保留 exit code 3
+        with mock.patch.object(
+            rp,
+            "archive_done_sessions",
+            side_effect=rp.LoopbackRpcError("RPC_FAILED", "loopback unavailable"),
+        ):
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc, 3)
+            err_payload = json.loads(buf_json.getvalue())
+            self.assertFalse(err_payload["ok"])
+            self.assertEqual(err_payload["error_code"], "RPC_FAILED")
+            self.assertEqual(err_payload["detail"], "loopback unavailable")
+
+            buf_txt = io.StringIO()
+            with contextlib.redirect_stderr(buf_txt):
+                rc_txt = rp.main(["--archive-done"])
+            self.assertEqual(rc_txt, 3)
+            self.assertIn("ERROR [RPC_FAILED]: loopback unavailable", buf_txt.getvalue())
+
+        # 任一目標封存失敗須回傳 ok=False 與 exit code 1；空清單維持 ok=True 與 exit code 0
+        partial_fail = [
+            {"cid": "done-old-001", "title": "Old done", "ok": True, "reason": "done"},
+            {"cid": "done-old-002", "title": "Fail done", "ok": False, "error": "boom", "reason": "done"},
+        ]
+        with mock.patch.object(rp, "archive_done_sessions", return_value=partial_fail):
+            buf_fail = io.StringIO()
+            with contextlib.redirect_stdout(buf_fail):
+                rc_fail = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc_fail, 1)
+            fail_payload = json.loads(buf_fail.getvalue())
+            self.assertFalse(fail_payload["ok"])
+            self.assertEqual(fail_payload["count"], 2)
+
+        with mock.patch.object(rp, "archive_done_sessions", return_value=[]):
+            buf_empty = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty):
+                rc_empty = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc_empty, 0)
+            self.assertTrue(json.loads(buf_empty.getvalue())["ok"])
 
 
 if __name__ == "__main__":
