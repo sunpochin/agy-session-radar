@@ -1388,9 +1388,10 @@ def find_archivable_done_sessions(
             continue
         if it.update_epoch > cutoff_epoch:
             continue
-        # 若 transcript 顯示使用者在 cutoff 之後仍有新發言，即使 RPC updateTime 滯後亦不得封存
+        # 若 transcript 顯示使用者在 cutoff 之後仍有新發言，或檔案最近剛有寫入（含 assistant／tool 回覆），
+        # 即使 RPC updateTime 滯後亦必須 fail-closed 不得封存。
         ts_info = inspect_transcript(brain_dir, it.cid)
-        if ts_info.last_user_epoch > cutoff_epoch:
+        if ts_info.last_user_epoch > cutoff_epoch or ts_info.mtime_epoch > cutoff_epoch:
             continue
         age_hours = max(0.0, (now - it.update_epoch) / 3600.0)
         targets.append(
