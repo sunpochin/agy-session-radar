@@ -1348,7 +1348,7 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
     def test_parse_older_than_hours_rejects_invalid_values(self) -> None:
         self.assertEqual(rp.parse_older_than_hours("0"), 0.0)
         self.assertEqual(rp.parse_older_than_hours("24.5"), 24.5)
-        for bad in (True, False, "", "   ", "-1", "nan", "inf", "-inf", "abc"):
+        for bad in (True, False, "", "   ", "-1", "nan", "inf", "-inf", "1e308", "abc"):
             with self.assertRaises(ValueError):
                 rp.parse_older_than_hours(bad)
 
@@ -1452,6 +1452,10 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
             ["--archive-done", "--tree", "--json"],
             ["--explain", "abcd1234", "--older-than-hours", "12", "--json"],
             ["--archive-done", "--older-than-hours=-5", "--json"],
+            ["--archive-done", "--older-than-hours", "-inf", "--json"],
+            ["--archive-done", "--cid", "done-old-001", "--json"],
+            ["--archive-superseded", "--older-than-hours", "48", "--json"],
+            ["--resume", "--older-than-hours", "48", "--json"],
         ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -1522,6 +1526,91 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
                 rc_empty = rp.main(["--archive-done", "--json"])
             self.assertEqual(rc_empty, 0)
             self.assertTrue(json.loads(buf_empty.getvalue())["ok"])
+
+    def test_archive_done_protects_predecessors_lineages_subagents_and_timestamps(self) -> None:
+        now = 1_800_000_000.0
+        old_iso = "2027-01-12T08:00:00Z"     # 72h ago
+        recent_iso = "2027-01-15T06:00:00Z"  # 2h ago
+        done_ev = [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"}]
+        interrupted_ev = [{"type": "TOOL_RESULT", "status": "DONE", "content": "ok"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            for d in (brain, cfg, anc):
+                os.makedirs(d, exist_ok=True)
+
+            # 1) 未封存前驅 A -> DONE tip B；若封存 B 會讓 A 復活為幽靈 PAUSED_INTERRUPTED
+            for cid in ("pred-a", "tip-b", "pred-arch", "tip-ok", "lin-1", "lin-2"):
+                self._write_transcript(brain, cid, interrupted_ev if cid in {"pred-a", "lin-1"} else done_ev)
+            # 2) 父節點 P 及其子代理（活躍中、近期、呼叫端、多跳活躍、已閒置完成）
+            for cid in ("p-run", "s-run", "p-rec", "s-rec", "p-call", "s-call", "p-deep", "s1-mid", "s2-run", "p-ok", "s-ok"):
+                self._write_transcript(brain, cid, done_ev)
+            # 3) 畸形 metadata、缺 state.updateTime、以及 transcript 有近期使用者訊息
+            self._write_transcript(brain, "bad-meta", done_ev)
+            self._write_transcript(brain, "no-upd", done_ev)
+            self._write_transcript(
+                brain,
+                "new-user",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": recent_iso, "content": "follow up"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"},
+                ],
+            )
+
+            tip_b = self._make_conv("tip-b", "RUN_STATE_IDLE", old_iso, "Tip B")
+            tip_b["metadata"]["tags"] = ["resumed-from:pred-a"]
+            pred_arch = self._make_conv("pred-arch", "RUN_STATE_IDLE", old_iso, "Archived Pred")
+            pred_arch["annotations"]["archived"] = True
+            tip_ok = self._make_conv("tip-ok", "RUN_STATE_IDLE", old_iso, "Tip OK")
+            tip_ok["metadata"]["tags"] = ["resumed-from:pred-arch"]
+            lin_1 = self._make_conv("lin-1", "RUN_STATE_IDLE", old_iso, "Lineage 1")
+            lin_1["metadata"]["tags"] = ["lineage:demo-lin"]
+            lin_2 = self._make_conv("lin-2", "RUN_STATE_IDLE", old_iso, "Lineage 2")
+            lin_2["metadata"]["tags"] = ["lineage:demo-lin"]
+
+            def _sub(cid: str, parent: str, state: str, upd: str) -> dict:
+                c = self._make_conv(cid, state, upd, cid)
+                c["metadata"]["parentConversationId"] = parent
+                return c
+
+            bad_meta = self._make_conv("bad-meta", "RUN_STATE_IDLE", old_iso, "Bad Meta")
+            bad_meta["metadata"] = "not-a-dict"
+            no_upd = self._make_conv("no-upd", "RUN_STATE_IDLE", old_iso, "No UpdateTime")
+            no_upd["state"].pop("updateTime", None)
+
+            convs = [
+                self._make_conv("pred-a", "RUN_STATE_IDLE", old_iso, "Pred A"),
+                tip_b,
+                pred_arch,
+                tip_ok,
+                lin_1,
+                lin_2,
+                self._make_conv("p-run", "RUN_STATE_IDLE", old_iso, "Parent running sub"),
+                _sub("s-run", "p-run", "RUN_STATE_RUNNING", old_iso),
+                self._make_conv("p-rec", "RUN_STATE_IDLE", old_iso, "Parent recent sub"),
+                _sub("s-rec", "p-rec", "RUN_STATE_IDLE", recent_iso),
+                self._make_conv("p-call", "RUN_STATE_IDLE", old_iso, "Parent caller sub"),
+                _sub("s-call", "p-call", "RUN_STATE_IDLE", old_iso),
+                self._make_conv("p-deep", "RUN_STATE_IDLE", old_iso, "Parent deep sub"),
+                _sub("s1-mid", "p-deep", "RUN_STATE_IDLE", old_iso),
+                _sub("s2-run", "s1-mid", "RUN_STATE_RUNNING", old_iso),
+                self._make_conv("p-ok", "RUN_STATE_IDLE", old_iso, "Parent idle old sub"),
+                _sub("s-ok", "p-ok", "RUN_STATE_IDLE", old_iso),
+                bad_meta,
+                no_upd,
+                self._make_conv("new-user", "RUN_STATE_IDLE", old_iso, "Lagging updateTime"),
+            ]
+            targets = rp.find_archivable_done_sessions(
+                older_than_hours=24.0,
+                caller_cid="s-call",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual(sorted(t["cid"] for t in targets), ["p-ok", "tip-ok"])
 
 
 if __name__ == "__main__":

@@ -1216,9 +1216,37 @@ def parse_older_than_hours(raw: Any) -> float:
         val = float(raw_str)
     except ValueError as exc:
         raise ValueError(f"--older-than-hours must be a valid number (got {raw!r}).") from exc
-    if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"--older-than-hours must be finite and >= 0 (got {raw!r}).")
+    if not math.isfinite(val) or val < 0.0 or not math.isfinite(val * 3600.0):
+        raise ValueError(f"--older-than-hours must be finite, >= 0, and not overflow seconds (got {raw!r}).")
     return val
+
+
+def _normalize_older_than_hours_argv(argv: Sequence[str], other_value_flags: Set[str]) -> List[str]:
+    """將 `--older-than-hours -inf/-nan` 預先綁定為 `--older-than-hours=<val>`，避免 argparse 誤判為短旗標遺失 JSON 錯誤。"""
+    out: List[str] = []
+    idx = 0
+    total = len(argv)
+    while idx < total:
+        tok = argv[idx]
+        if tok == "--":
+            out.extend(argv[idx:])
+            break
+        if tok in other_value_flags and (idx + 1) < total:
+            out.append(tok)
+            out.append(argv[idx + 1])
+            idx += 2
+            continue
+        if (
+            tok == "--older-than-hours"
+            and (idx + 1) < total
+            and argv[idx + 1].strip().lower() in {"-inf", "-infinity", "-nan"}
+        ):
+            out.append(f"--older-than-hours={argv[idx + 1]}")
+            idx += 2
+            continue
+        out.append(tok)
+        idx += 1
+    return out
 
 
 def find_archivable_done_sessions(
@@ -1234,7 +1262,8 @@ def find_archivable_done_sessions(
 ) -> List[Dict[str, Any]]:
     """
     找出可安全封存的歷史 DONE 葉節點，防止大量已完成對話擠爆 --limit 80 視窗造成雷達失明。
-    嚴格 Fail-Closed：僅挑 RUN_STATE_IDLE 且分類為 DONE、具合法時間戳且早於 cutoff 的葉節點。
+    嚴格 Fail-Closed：僅挑 RUN_STATE_IDLE 且分類為 DONE、具明確 updateTime 且早於 cutoff、
+    無未封存交棒前驅／同 lineage 兄弟／活躍子代理後代的葉節點。
     """
     eff_hours = parse_older_than_hours(older_than_hours)
     now = time.time() if now_epoch is None else now_epoch
@@ -1242,22 +1271,104 @@ def find_archivable_done_sessions(
         return []
     cutoff_epoch = now - (eff_hours * 3600.0)
     caller = (caller_cid if caller_cid is not None else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     convs = conversations if conversations is not None else list_recent_conversations(limit)
-    # 必須先驗證原始 annotations/state/runState，避免 audit_sessions 將畸形 falsy runState 正規化為 IDLE 而誤封存
+
+    anchor_store = load_anchor_store(anc_dir)
+    _, _, tag_edges, _ = _collect_tag_lineage_details(convs, anchor_store)
+    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+
+    # 將畸形 annotations 視為未封存，避免誤判前驅或子代理已安全離場
+    unarchived_cids: Set[str] = set()
+    parent_of: Dict[str, str] = {}
+    lineage_members: Dict[str, Set[str]] = {}
+    blocking_subagents: List[str] = []
     confirmed_idle_cids: Set[str] = set()
     for conv in convs:
         if not isinstance(conv, dict):
             continue
         cid = str(conv.get("id") or "").strip()
-        if not cid or cid == caller:
+        if not cid:
             continue
         ann = _optional_dict(conv.get("annotations"))
-        if ann is None or ann.get("archived"):
+        if ann is not None and ann.get("archived"):
             continue
+        unarchived_cids.add(cid)
+        meta = _optional_dict(conv.get("metadata"))
         state = _optional_dict(conv.get("state"))
-        if state is None or _validated_run_state(state) != "RUN_STATE_IDLE":
-            continue
-        confirmed_idle_cids.add(cid)
+        raw_parent = meta.get("parentConversationId") if meta is not None else None
+        parent_cid = raw_parent.strip() if isinstance(raw_parent, str) else ""
+        if parent_cid and parent_cid != cid:
+            parent_of[cid] = parent_cid
+
+        # 收集同 lineage 的未封存成員（含 anchor 與 tags），防止封存 tip 讓舊兄弟復活成幽靈 PAUSED_*
+        inc = _as_dict(anchor_store.incoming_by_spawned.get(cid)) if anchor_store else {}
+        lineage_id = str(inc.get("lineage_id") or "").strip()
+        if not lineage_id:
+            tags = (
+                (_as_str_list(meta.get("tags")) if meta is not None else [])
+                + (_as_str_list(ann.get("tags")) if ann is not None else [])
+            )
+            for tag in tags:
+                if tag.startswith("lineage:"):
+                    lineage_id = tag.split(":", 1)[1].strip()
+                    if lineage_id:
+                        break
+        if lineage_id:
+            lineage_members.setdefault(lineage_id, set()).add(cid)
+
+        explicit_upd = _finite_epoch(parse_iso_epoch(state.get("updateTime"))) if state is not None else 0.0
+        run_state = _validated_run_state(state) if state is not None else None
+        is_confirmed_idle_old = (
+            meta is not None
+            and ann is not None
+            and state is not None
+            and run_state == "RUN_STATE_IDLE"
+            and explicit_upd > 0.0
+            and explicit_upd <= cutoff_epoch
+        )
+        # 子代理若仍執行中、剛更新、是呼叫端自身或欄位畸形，須保護其所有父層免於被封存
+        if parent_cid and (cid == caller or not is_confirmed_idle_old):
+            blocking_subagents.append(cid)
+        # 必須先驗證原始 metadata/annotations/state/runState 與明確 updateTime（不退回 createTime），避免 audit_sessions 正規化後誤封存
+        if cid != caller and is_confirmed_idle_old:
+            confirmed_idle_cids.add(cid)
+
+    # 沿 parentConversationId 鏈向上剔除具活躍／近期／畸形子代理後代之父層（含環狀防護）
+    for sub_cid in blocking_subagents:
+        seen_parents: Set[str] = set()
+        cur_parent = parent_of.get(sub_cid, "")
+        while cur_parent and cur_parent not in seen_parents:
+            seen_parents.add(cur_parent)
+            confirmed_idle_cids.discard(cur_parent)
+            cur_parent = parent_of.get(cur_parent, "")
+
+    # 若存在未封存的交棒前驅（含多跳接力）或同 lineage 兄弟，先禁止封存終端 DONE 以免舊節點復活重複續跑
+    protected_by_lineage: Set[str] = set()
+    for members in lineage_members.values():
+        if len(members) >= 2:
+            protected_by_lineage.update(members)
+    confirmed_idle_cids.difference_update(protected_by_lineage)
+
+    has_unarchived_predecessor: Set[str] = set()
+    for src in unarchived_cids:
+        seen_dst: Set[str] = {src}
+        stack = [dst for _, dst in supersession_edges.get(src, ())]
+        while stack:
+            dst = stack.pop()
+            if not dst or dst in seen_dst:
+                continue
+            seen_dst.add(dst)
+            has_unarchived_predecessor.add(dst)
+            for _, nxt in supersession_edges.get(dst, ()):
+                if nxt not in seen_dst:
+                    stack.append(nxt)
+    confirmed_idle_cids.difference_update(has_unarchived_predecessor)
+
+    if not confirmed_idle_cids:
+        return []
+
     # 停用 max_age_hours 過濾並重用同一份 conversations，以掃描完整 limit 視窗且維持 active_cids 一致
     items, _ = audit_sessions(
         limit=limit,
@@ -1276,6 +1387,10 @@ def find_archivable_done_sessions(
         if not math.isfinite(it.update_epoch) or it.update_epoch <= 0.0:
             continue
         if it.update_epoch > cutoff_epoch:
+            continue
+        # 若 transcript 顯示使用者在 cutoff 之後仍有新發言，即使 RPC updateTime 滯後亦不得封存
+        ts_info = inspect_transcript(brain_dir, it.cid)
+        if ts_info.last_user_epoch > cutoff_epoch:
             continue
         age_hours = max(0.0, (now - it.update_epoch) / 3600.0)
         targets.append(
@@ -2152,7 +2267,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
     parser.add_argument("--archive-superseded", action="store_true", help="Archive all IDLE conversations already superseded by a successor.")
     parser.add_argument("--archive-done", action="store_true", help="Archive completed IDLE DONE leaf conversations older than --older-than-hours.")
-    parser.add_argument("--older-than-hours", default=str(DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS), metavar="HOURS", help="Minimum age in hours for --archive-done (default: 24.0).")
+    parser.add_argument("--older-than-hours", default=None, metavar="HOURS", help="Minimum age in hours for --archive-done (default: 24.0).")
     parser.add_argument("--no-archive-source", action="store_true", help="Do not auto-archive the paused source conversation after --resume.")
     parser.add_argument("--archive-after-stop", default="", help="Internal background worker: archive source CID once IDLE and child exists.")
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
@@ -2187,10 +2302,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--explain", default=None, metavar="CID", help="Read-only deterministic rule trace for a conversation ID or prefix.")
     parser.add_argument("--tree", action="store_true", help="Read-only ASCII/Markdown DAG lineage forest visualizer.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    # 依序串聯 --stats-days、--max-retries、--watch/--max-iterations 與 --explain 負號參數正規化，確保 -inf/-1/-badcid 不被 argparse 誤攔為短旗標
+    # 依序串聯 --stats-days、--max-retries、--watch/--max-iterations、--explain 與 --older-than-hours 負號參數正規化
     norm_argv = rt.normalize_cli_argv(argv)
     norm_argv = rw.normalize_watch_argv(rcb.normalize_max_retries_argv(norm_argv, norm_argv))
     norm_argv = rx.normalize_explain_argv(norm_argv)
+    norm_argv = _normalize_older_than_hours_argv(
+        norm_argv,
+        (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours"},
+    )
     args = parser.parse_args(norm_argv)
 
     if not math.isfinite(args.max_age_hours):
@@ -2203,7 +2322,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         stats_days = rt.parse_stats_days(args.stats_days)
-        older_than_hours_val = parse_older_than_hours(args.older_than_hours)
+        older_than_hours_val = (
+            DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS
+            if args.older_than_hours is None
+            else parse_older_than_hours(args.older_than_hours)
+        )
         schedule_cfg = rs.parse_schedule_config(
             max_resume=args.max_resume,
             max_workers=args.max_workers,
@@ -2218,8 +2341,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
         return 2
 
-    if args.archive_done and (args.resume or args.archive_superseded or args.archive_after_stop):
-        err_detail = "--archive-done cannot be combined with --resume, --archive-superseded, or --archive-after-stop."
+    if args.older_than_hours is not None and not args.archive_done:
+        err_detail = "--older-than-hours can only be used with --archive-done."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    if args.archive_done and (args.resume or args.archive_superseded or args.archive_after_stop or args.cid):
+        err_detail = "--archive-done cannot be combined with --resume, --archive-superseded, --archive-after-stop, or --cid."
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
         else:

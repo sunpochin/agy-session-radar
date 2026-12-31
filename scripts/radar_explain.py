@@ -50,6 +50,7 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
         "--watch",
         "--max-iterations",
         "--stats-days",
+        "--older-than-hours",
     }
 )
 _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
