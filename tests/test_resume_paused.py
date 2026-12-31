@@ -1185,6 +1185,32 @@ class ResumePausedTests(unittest.TestCase):
             self.assertEqual(payload["error_code"], "AMBIGUOUS_CID")
             self.assertEqual(set(payload["matches"]), {"d302a119-gate-full", "d302a119-done-full"})
 
+    def test_bulk_resume_cooldown(self) -> None:
+        items = [
+            self._make_item(str(epoch), "PAUSED_INTERRUPTED", update_epoch=epoch)
+            for epoch in (0, -1, 939, 940, 941, 1001)
+        ]
+        self.assertEqual(rp.select_targets(items, [], False), sorted(items, key=lambda it: -it.update_epoch))
+        self.assertEqual(rp.select_targets(items, [], False, 1, 1000), [items[3], items[2]])
+        self.assertEqual(rp.select_targets(items, ["941"], False, 1, 1000), [items[4]])
+        self.assertEqual(rp.select_targets(items, [], False, 1, 0), [])
+
+    def test_bulk_cooldown_respects_waiting_contract(self) -> None:
+        explicit = self._make_item("explicit", "WAITING_USER", update_epoch=940)
+        explicit.state_source = "eof_contract"
+        guessed = self._make_item("guessed", "WAITING_USER", update_epoch=900)
+        guessed.state_source = "heuristic_fallback"
+        recent = self._make_item("recent", "WAITING_USER", update_epoch=941)
+        recent.state_source = "eof_contract"
+        self.assertEqual(rp.select_targets([guessed, recent, explicit], [], True, 1, 1000), [explicit])
+
+    def test_invalid_min_age_minutes(self) -> None:
+        for value in ("-1", "nan", "inf"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    rp.main(["--resume", "--min-age-minutes", value])
+                self.assertEqual(caught.exception.code, 2)
+
     def test_cid_shell_quoting_injection_and_newline_defense(self) -> None:
         # 1. $(id)、x";id;# 與 --dry-run 必須被 --cid=shlex.quote 安全包覆且不會被 shell 展開或誤判旗標
         for evil_cid in ("$(id)", 'x";id;#', "--dry-run"):
