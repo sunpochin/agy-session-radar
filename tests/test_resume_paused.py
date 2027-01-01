@@ -1382,17 +1382,14 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
             ]
             interrupted_ev = [{"type": "TOOL_RESULT", "status": "DONE", "content": "ok"}]
 
-            self._write_transcript(brain, "done-old-001", done_ev)
-            self._write_transcript(brain, "done-recent-002", done_ev)
-            self._write_transcript(brain, "done-caller-003", done_ev)
-            self._write_transcript(brain, "done-notime-004", done_ev)
-            self._write_transcript(brain, "wait-old-005", wait_ev)
-            self._write_transcript(brain, "gate-old-006", gate_ev)
-            self._write_transcript(brain, "paused-old-007", interrupted_ev)
-            self._write_transcript(brain, "running-old-008", done_ev)
-            self._write_transcript(brain, "bad-runstate-009", done_ev)
-            self._write_transcript(brain, "bad-ann-010", done_ev)
-            self._write_transcript(brain, "bad-state-011", done_ev)
+            old_mtime = now - (72 * 3600.0)
+            for cid in (
+                "done-old-001", "done-recent-002", "done-caller-003", "done-notime-004",
+                "wait-old-005", "gate-old-006", "paused-old-007", "running-old-008",
+                "bad-runstate-009", "bad-ann-010", "bad-state-011",
+            ):
+                ev = wait_ev if cid == "wait-old-005" else gate_ev if cid == "gate-old-006" else interrupted_ev if cid == "paused-old-007" else done_ev
+                self._write_transcript(brain, cid, ev, mtime_epoch=old_mtime)
 
             bad_runstate_conv = self._make_conv("bad-runstate-009", "RUN_STATE_IDLE", old_iso, "Malformed runState")
             bad_runstate_conv["state"]["runState"] = False
@@ -1540,15 +1537,16 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
             for d in (brain, cfg, anc):
                 os.makedirs(d, exist_ok=True)
 
+            old_mtime = now - (72 * 3600.0)
             # 1) 未封存前驅 A -> DONE tip B；若封存 B 會讓 A 復活為幽靈 PAUSED_INTERRUPTED
             for cid in ("pred-a", "tip-b", "pred-arch", "tip-ok", "lin-1", "lin-2"):
-                self._write_transcript(brain, cid, interrupted_ev if cid in {"pred-a", "lin-1"} else done_ev)
+                self._write_transcript(brain, cid, interrupted_ev if cid in {"pred-a", "lin-1"} else done_ev, mtime_epoch=old_mtime)
             # 2) 父節點 P 及其子代理（活躍中、近期、呼叫端、多跳活躍、已閒置完成）
             for cid in ("p-run", "s-run", "p-rec", "s-rec", "p-call", "s-call", "p-deep", "s1-mid", "s2-run", "p-ok", "s-ok"):
-                self._write_transcript(brain, cid, done_ev)
+                self._write_transcript(brain, cid, done_ev, mtime_epoch=old_mtime)
             # 3) 畸形 metadata、缺 state.updateTime、以及 transcript 有近期使用者訊息
-            self._write_transcript(brain, "bad-meta", done_ev)
-            self._write_transcript(brain, "no-upd", done_ev)
+            self._write_transcript(brain, "bad-meta", done_ev, mtime_epoch=old_mtime)
+            self._write_transcript(brain, "no-upd", done_ev, mtime_epoch=old_mtime)
             self._write_transcript(
                 brain,
                 "new-user",
@@ -1556,6 +1554,7 @@ class StaleRunningAndArchiveDoneTests(unittest.TestCase):
                     {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": recent_iso, "content": "follow up"},
                     {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"},
                 ],
+                mtime_epoch=old_mtime,
             )
 
             tip_b = self._make_conv("tip-b", "RUN_STATE_IDLE", old_iso, "Tip B")
