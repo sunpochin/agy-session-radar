@@ -621,6 +621,7 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--export-html",
         "--watch",
         "--max-iterations",
+        "--older-than-hours",
         "--explain",
     }
 )

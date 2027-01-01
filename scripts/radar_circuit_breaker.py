@@ -88,6 +88,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--watch",
         "--max-iterations",
         "--stats-days",
+        "--older-than-hours",
         "--explain",
     }
 )

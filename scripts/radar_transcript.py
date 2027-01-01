@@ -350,6 +350,8 @@ class TranscriptSummary:
     restart_active: bool = False
     size_bytes: int = 0
     mtime: float = 0.0
+    # 保留 mtime_epoch 別名供 resume_paused 閒置 RUNNING 告警與 --archive-done 防護共用（零額外 syscall）
+    mtime_epoch: float = 0.0
 
 
 def inspect_transcript(
@@ -495,6 +497,9 @@ def inspect_transcript(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
             return summary
+        mtime_val = _finite_epoch(st.st_mtime)
+        if mtime_val > 0:
+            summary.mtime_epoch = mtime_val
         set_blocking = getattr(os, "set_blocking", None)
         if set_blocking is not None:
             try:
