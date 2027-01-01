@@ -1050,7 +1050,7 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
             ckey = rp.session_key_for_cid("src-tz")
             relay_path = os.path.join(anc, ".relays", f"relay-{ckey}.json")
             Path(relay_path).write_text(
-                json.dumps({"parent_cid": "src-tz", "spawned_cid": "dst-tz", "created_at": 1767229200.0}),
+                json.dumps({"source_cid": "src-tz", "spawned_cid": "dst-tz", "operation_id": "op-tz", "created_at": 1767229200.0}),
                 encoding="utf-8",
             )
             ts_info = rt.inspect_transcript(brain, "src-tz")

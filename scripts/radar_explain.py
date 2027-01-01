@@ -701,7 +701,13 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     return summary
 
 
-def _safe_load_anchor_store(anc_dir: str, rp_mod: Any, *, now_epoch: Optional[float] = None) -> Any:
+def _safe_load_anchor_store(
+    anc_dir: str,
+    rp_mod: Any,
+    *,
+    now_epoch: Optional[float] = None,
+    future_rejected_by_source: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Any:
     """以有界 O_NOFOLLOW | O_NONBLOCK 讀取 .bindings/.relays/.operations，並清除拒絕存取之 snapshot_path/anchor_path 以防 classify_leaf_session 分裂。"""
     store_cls = getattr(rp_mod, "AnchorLineageStore", None)
     if store_cls is None:
@@ -832,7 +838,8 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any, *, now_epoch: Optional[fl
             dst = _as_valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(r.get("created_at"))
-            # 排除自指 relay；超過未來容許窗口的 relay 僅保留於 outgoing_by_source 供診斷 FUTURE_TIMESTAMP_REJECTED，絕不污染 incoming_by_spawned 或 completed_ops
+            # 排除自指 relay；超過未來容許窗口的 relay 絕不進入 outgoing_by_source / incoming_by_spawned / completed_ops，
+            # 僅寫入診斷專用 future_rejected_by_source 供 DAG 繪製與 FUTURE_TIMESTAMP_REJECTED 標註，維持與 resume_paused 完全一致
             if src and dst and src == dst:
                 continue
             is_future_relay = rel_ts > max_relay_epoch
@@ -856,10 +863,12 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any, *, now_epoch: Optional[fl
                     sanitized_r["snapshot_path"] = ""
                 if anc_p and _classify_anchor_file(anc_p) != "ok":
                     sanitized_r["anchor_path"] = ""
+            if is_future_relay:
+                if src and future_rejected_by_source is not None:
+                    future_rejected_by_source.setdefault(src, []).append(sanitized_r)
+                continue
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
-            if is_future_relay:
-                continue
             if src and dst and op_id:
                 completed_ops.add((src, op_id))
             if dst and rel_ts > 0:
@@ -1327,7 +1336,13 @@ def _build_diagnostic_index(
                 active_convs.append(conv)
 
     projects_map = rp_mod.load_projects_map(cfg_dir)
-    anchor_store = _safe_load_anchor_store(anc_dir, rp_mod, now_epoch=now if valid_now else None)
+    future_rejected_relays: Dict[str, List[Dict[str, Any]]] = {}
+    anchor_store = _safe_load_anchor_store(
+        anc_dir,
+        rp_mod,
+        now_epoch=now if valid_now else None,
+        future_rejected_by_source=future_rejected_relays,
+    )
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
     # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
@@ -1402,6 +1417,20 @@ def _build_diagnostic_index(
                 _record_edge(clean_src, dst_cid, "relay", rel_ts, op_id)
                 if op_id and op_id in anchor_store.bindings_by_op:
                     _record_edge(clean_src, dst_cid, "binding", rel_ts, op_id)
+
+    # 僅供 DAG 視覺化與 FUTURE_TIMESTAMP_REJECTED 診斷使用，絕不參與 supersession_edges 或 lineage_id 回填
+    for src_cid, rel_list in future_rejected_relays.items():
+        clean_src = _as_valid_cid(src_cid)
+        if not clean_src:
+            continue
+        all_cids.add(clean_src)
+        for rel in rel_list:
+            dst_cid = _as_valid_cid(rel.get("spawned_cid"))
+            op_id = str(rel.get("operation_id") or "").strip()
+            rel_ts = rp_mod._finite_epoch(rel.get("created_at"))
+            if dst_cid and dst_cid != clean_src:
+                all_cids.add(dst_cid)
+                _record_edge(clean_src, dst_cid, "relay", rel_ts, op_id)
 
     for b_rec in direct_bindings:
         p_cid = b_rec["parent_cid"]
@@ -1729,6 +1758,7 @@ def _build_diagnostic_index(
                 max_epoch=max_epoch,
                 valid_now=valid_now,
                 pending_op=anchor_store.pending_ops_by_source.get(cid),
+                future_edges=future_rejected_relays.get(cid, ()),
             )
             node.retention_detail = sanitize_diagnostic_text(node.retention_detail, 140)
 
@@ -1768,6 +1798,7 @@ def _assign_retention_reason(
     max_epoch: Optional[float],
     valid_now: bool,
     pending_op: Optional[Dict[str, Any]],
+    future_edges: Sequence[Dict[str, Any]] = (),
 ) -> None:
     """依實際封存與淘汰防護條件的嚴格優先序，標註未封存父節點或分岔節點為何被保留。"""
     cid = node.cid
@@ -1849,18 +1880,19 @@ def _assign_retention_reason(
             node.retention_code = "SINK_CYCLE_PROTECTED"
             node.retention_detail = "handoff cycle has no active exit node outside cycle; fail-closed"
             return
-        if not any_reachable_without_cycle_guard:
+        if not any_reachable_without_cycle_guard and not is_non_tip_lineage_member:
             node.retention_code = "NO_ACTIVE_SUCCESSOR"
             node.retention_detail = "all downstream successor sessions are archived, malformed, or absent"
             return
-        if max_epoch is not None and any(ts > max_epoch for ts, _ in raw_sup_edges):
-            node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
-            node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
-            return
-        if getattr(node.ts_info, "has_invalid_user_timestamp", False):
-            node.retention_code = "INVALID_USER_TIMESTAMP"
-            node.retention_detail = "unparseable/naive user timestamp prevented safe supersession archival; fail-closed"
-            return
+        if any_reachable_without_cycle_guard:
+            if max_epoch is not None and any(ts > max_epoch for ts, _ in raw_sup_edges):
+                node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
+                node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
+                return
+            if getattr(node.ts_info, "has_invalid_user_timestamp", False):
+                node.retention_code = "INVALID_USER_TIMESTAMP"
+                node.retention_detail = "unparseable/naive user timestamp prevented safe supersession archival; fail-closed"
+                return
 
     if is_non_tip_lineage_member and max_epoch is not None and tip_ts > max_epoch:
         node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
@@ -1870,6 +1902,11 @@ def _assign_retention_reason(
     if is_non_tip_lineage_member and getattr(node.ts_info, "has_invalid_user_timestamp", False):
         node.retention_code = "INVALID_USER_TIMESTAMP"
         node.retention_detail = "unparseable/naive user timestamp prevented safe lineage archival; fail-closed"
+        return
+
+    if future_edges and max_epoch is not None:
+        node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
+        node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
         return
 
     if node.outgoing_edges and not raw_sup_edges:
