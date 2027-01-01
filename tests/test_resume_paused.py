@@ -824,6 +824,75 @@ class ResumePausedTests(unittest.TestCase):
             step_count=3,
         )
 
+    def _project_json(self, items, *args):
+        stats = {"listed": len(items) + 1, "superseded_skipped": 1}
+        output = io.StringIO()
+        with mock.patch.object(rp, "audit_sessions", return_value=(items, stats)):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(rp.main(["--json", *args]), 0)
+        return json.loads(output.getvalue())
+
+    def test_project_scan_matches_names_or_basenames_and_keeps_audit_totals(self) -> None:
+        named = self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha Team")
+        folder = self._make_item("example-b", "PAUSED_INTERRUPTED", project="other")
+        folder.workspace_path = os.path.join("example", "Tools") + os.sep
+        other = self._make_item("example-c", "PAUSED_INTERRUPTED", project="Toolshed")
+        items = [named, folder, other]
+        self.assertEqual(len(self._project_json(items, "--scan")["sessions"]), 3)
+        self.assertEqual(self._project_json(items, "--scan", "--project", "missing")["sessions"], [])
+
+        scan = self._project_json(items, "--scan", "--mobile", "--project", "alpha team", "--project", "TOOLS")
+        self.assertEqual([s["cid"] for s in scan["sessions"]], [named.cid, folder.cid])
+        self.assertEqual(scan["stats"], {"listed": 4, "superseded_skipped": 1})
+        self.assertIn("--project='alpha team' --project=TOOLS", scan["mobile_brief"])
+
+    def test_project_resume_filters_before_cid_and_never_falls_back_to_all(self) -> None:
+        items = [
+            self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha"),
+            self._make_item("example-b", "PAUSED_INTERRUPTED", project="Beta"),
+        ]
+        args = ["--resume", "--dry-run", "--project", "alpha"]
+        result = self._project_json(items, *args, "--cid", "example-")
+        self.assertEqual([r["source_cid"] for r in result["resumed"]], ["example-a"])
+        self.assertEqual(self._project_json(items, *args, "--cid", "example-b")["resumed"], [])
+        result = self._project_json(items, "--resume", "--dry-run", "--project", "missing")
+        self.assertEqual(result["resumed"], [])
+
+    def test_project_filter_preserves_running_worktree_guard(self) -> None:
+        paused = self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha")
+        running = self._make_item("example-b", "RUNNING", project="Beta")
+        with tempfile.TemporaryDirectory() as tmp:
+            paused.workspace_path = running.workspace_path = tmp
+            result = self._project_json([paused, running], "--resume", "--dry-run", "--project", "Alpha")
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["skipped"][0]["skipped_reason"], "CONFLICT_RUNNING_WORKTREE")
+
+    def test_project_rejects_unsafe_or_unscoped_requests(self) -> None:
+        invalid_cases = (
+            ["--project", ""],
+            ["--project", "   "],
+            ["--project", "a\nb"],
+            ["--project", "a", "--archive-superseded"],
+            ["--project", "a", "--archive-after-stop", "cid-1"],
+            ["--project", "a", "--stats"],
+            ["--project", "a", "--since-last"],
+            ["--project", "a", "--watch", "5"],
+            ["--project", "a", "--explain", "cid-1"],
+            ["--project", "a", "--tree"],
+        )
+        for args in invalid_cases:
+            with self.subTest(args=args):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(rp.main(args), 2)
+                self.assertIn("INVALID_ARGS", err.getvalue())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(rp.main(["--json", *args]), 2)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error_code"], "INVALID_ARGS")
+
     def test_mobile_brief_buckets_priority_and_strict_15_line_cap(self) -> None:
         # 1. 空清單也須維持固定三欄與底部重整指令，且不超過 15 行
         empty_brief = rp.format_mobile_brief([], {"listed": 0, "superseded_skipped": 0}, 12.0)

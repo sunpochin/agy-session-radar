@@ -2108,6 +2108,21 @@ def format_mobile_resume_results(
     return _enforce_mobile_line_cap(lines, max_lines)
 
 
+def filter_projects(items: List[SessionAuditItem], projects: List[str]) -> List[SessionAuditItem]:
+    if not projects:
+        return items
+    names = {name.casefold() for name in projects}
+    matched: List[SessionAuditItem] = []
+    for item in items:
+        proj_name = (item.project_name or "").casefold()
+        # 去除結尾斜線避免 /repo/proj/ 的 basename 變空字串而漏配
+        ws_stripped = (item.workspace_path or "").rstrip("/\\")
+        ws_base = os.path.basename(ws_stripped).casefold() if ws_stripped else ""
+        if proj_name in names or (ws_base and ws_base in names):
+            matched.append(item)
+    return matched
+
+
 def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
@@ -2159,6 +2174,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-archive-source", action="store_true", help="Do not auto-archive the paused source conversation after --resume.")
     parser.add_argument("--archive-after-stop", default="", help="Internal background worker: archive source CID once IDLE and child exists.")
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
+    parser.add_argument("--project", action="append", default=[], help="Match a project name or workspace basename before --cid (case-insensitive, repeatable).")
     parser.add_argument("--cid", action="append", default=[], help="Target specific conversation ID or prefix (repeatable).")
     parser.add_argument("--include-waiting", action="store_true", help="Also resume WAITING_USER sessions during bulk --resume.")
     parser.add_argument("--include-done", action="store_true", help="Include DONE sessions in --scan output.")
@@ -2199,6 +2215,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours"},
     )
     args = parser.parse_args(norm_argv)
+
+    if args.project:
+        # 排除全域狀態快照與非掃描／續跑模式，避免子集覆寫全域基準或被靜默忽略
+        if (
+            args.archive_superseded
+            or args.archive_after_stop
+            or args.stats
+            or args.since_last
+            or args.watch is not None
+            or args.explain is not None
+            or args.tree
+        ):
+            err_detail = "--project only applies to --scan and --resume."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
+        if any(not name.strip() or _MOBILE_CONTROL_RE.search(name) for name in args.project):
+            err_detail = "--project requires a non-empty name without control characters."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2420,7 +2461,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     running_subagents: List[SessionAuditItem] = []
     try:
-        items, stats = audit_sessions(
+        all_items, stats = audit_sessions(
             limit=args.limit,
             max_age_hours=args.max_age_hours,
             max_retries=max_retries_val,
@@ -2434,10 +2475,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
         return 3
 
-    for it in items:
+    # 先對完整稽核集合標註斷路器狀態，再篩選專案並保留完整集合供 worktree 碰撞檢查。
+    for it in all_items:
         if isinstance(it, SessionAuditItem):
             it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
-
+    items = filter_projects(all_items, args.project)
+    # 手機指令須保留專案範圍，否則複製續跑指令會誤派發到其他專案。
+    mobile_cmd = DEFAULT_MOBILE_SCRIPT_CMD + "".join(
+        f" --project={shlex.quote(name)}" for name in args.project
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if args.enrich or args.with_reviewlatch:
         re_enrich.enrich_sessions(
@@ -2454,7 +2500,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             svg_f.write(re_enrich.render_fleet_svg(items, stats, elapsed_ms))
 
     conflicts_fallback = rg.annotate_worktree_conflicts(
-        items + running_subagents,
+        all_items + running_subagents,
         auto_resumable_states=AUTO_RESUMABLE_STATES,
     )
 
@@ -2464,7 +2510,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             items,
             stats,
             elapsed_ms,
-            script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+            script_cmd=mobile_cmd,
             limit=args.limit,
             max_age_hours=args.max_age_hours,
             max_retries=max_retries_val,
@@ -2533,6 +2579,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2546,6 +2593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 items,
                 stats,
                 elapsed_ms,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,
@@ -2592,7 +2640,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         allow_stalled_loop=args.allow_stalled_loop,
     )
     targets, skipped_collisions = rg.detect_worktree_collisions(
-        items + running_subagents,
+        all_items + running_subagents,
         budget_targets,
         explicit_cid_mode=has_explicit_cid,
         allow_collision=args.allow_worktree_collision,
@@ -2619,6 +2667,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2630,6 +2679,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2734,7 +2784,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "WORKTREE_CHANGED",
                             "reason": "取得派發鎖後來源對話之 worktree 已變更，未持有新目錄鎖故已暫緩",
                         }
-                    if not select_targets([live_item], args.cid, args.include_waiting):
+                    if not select_targets(filter_projects([live_item], args.project), args.cid, args.include_waiting):
                         return {
                             "_skipped": True,
                             "cid": live_item.cid,
@@ -2853,6 +2903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 total_ms,
                 skipped=all_skipped,
                 dry_run=args.dry_run,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,
@@ -2865,6 +2916,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 total_ms,
                 skipped=all_skipped,
                 dry_run=args.dry_run,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,
