@@ -68,6 +68,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--export-svg",
         "--export-html",
         "--stats-days",
+        "--older-than-hours",
         "--explain",
     }
 )
