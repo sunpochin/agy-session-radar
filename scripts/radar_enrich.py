@@ -19,17 +19,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import radar_guardrails as rg
 
 MAX_STATE_FILE_BYTES = 32 * 1024
-MAX_ANCHOR_READ_BYTES = 64 * 1024
 CONTEXT_CLIFF_TOKENS = 260000
 
-_BASE_COMMIT_RE = re.compile(
-    r"(?:^|\n)\s*[-*]?\s*\*{0,2}Base Commit\*{0,2}\s*:\s*`?([0-9a-fA-F]{7,40})`?",
-    re.IGNORECASE,
-)
-_BRANCH_RE = re.compile(
-    r"(?:^|\n)\s*[-*]?\s*\*{0,2}Branch\*{0,2}\s*:\s*`?([^\s`\n]+)`?",
-    re.IGNORECASE,
-)
 _GITHUB_PR_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)/pull/(\d+)"
 )
@@ -40,6 +31,7 @@ _XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff
 def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
     """執行唯讀外部命令並嚴格套用逾時與輸出截斷，失敗或遇到非 UTF-8 輸出時回傳非零碼不中斷掃描。"""
     try:
+        env = rg.sanitized_git_env() if cmd and cmd[0] == "git" else None
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -47,6 +39,7 @@ def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             timeout=timeout,
             check=False,
         )
@@ -124,35 +117,8 @@ def _find_state_v4_file(anchor_root: str, skey: str) -> str:
 
 
 def _read_anchor_git_ref(incoming_relay: Optional[Dict[str, Any]]) -> Tuple[str, str]:
-    """優先讀取不可變 snapshot_path（退回 anchor_path）取得交接時的 Base Commit 與 Branch。"""
-    if not incoming_relay:
-        return "", ""
-    direct_commit = str(incoming_relay.get("base_commit") or incoming_relay.get("head_commit") or "").strip()
-    if direct_commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", direct_commit):
-        direct_commit = ""
-    direct_branch = str(incoming_relay.get("branch") or incoming_relay.get("git_branch") or "").strip()
-    if direct_commit and direct_branch:
-        return direct_commit, direct_branch
-
-    # 必須先讀不可變的 snapshot_path（.snapshots/<digest>.md），再退回可變動的 anchor_path，避免後續覆寫掩蓋原始交接狀態。
-    for key in ("snapshot_path", "anchor_path"):
-        fp = str(incoming_relay.get(key) or "")
-        if not fp or not os.path.isfile(fp) or os.path.islink(fp):
-            continue
-        try:
-            if os.path.getsize(fp) > MAX_ANCHOR_READ_BYTES:
-                continue
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                txt = f.read(MAX_ANCHOR_READ_BYTES)
-            m_commit = _BASE_COMMIT_RE.search(txt)
-            m_branch = _BRANCH_RE.search(txt)
-            file_commit = m_commit.group(1).strip() if m_commit else ""
-            file_branch = m_branch.group(1).strip() if m_branch else ""
-            if file_commit or file_branch:
-                return direct_commit or file_commit, direct_branch or file_branch
-        except OSError:
-            continue
-    return direct_commit, direct_branch
+    """委派至 radar_guardrails.read_anchor_git_ref，避免跨模組重複解析 Base Commit 與 Branch。"""
+    return rg.read_anchor_git_ref(incoming_relay)
 
 
 def _read_anchor_base_commit(incoming_relay: Optional[Dict[str, Any]]) -> str:

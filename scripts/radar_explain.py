@@ -559,7 +559,7 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None, False
     try:
         st = os.fstat(fd)
@@ -604,7 +604,7 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None, False
     try:
         st = os.fstat(fd)
@@ -1097,7 +1097,8 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
         meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
         return meta
     sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
-    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files?|lines?|items?|steps?|tests?)"))
+    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files|touched|changed|items|tests)"))
+    extract_sec5_fn = getattr(rp_mod, "extract_anchor_section5", None)
     for key in ("snapshot_path", "anchor_path"):
         path = str(incoming_relay.get(key) or "")
         if not path:
@@ -1120,41 +1121,28 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
             meta["_raw_section5"] = truncated_sentinel
             meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
             break
-        txt = rp_mod._strip_fenced_code(raw_text)
-        if not txt.strip():
+        # 共用 radar_transcript.extract_anchor_section5 以保留前段未閉合圍欄上下文，防止分類與診斷軌跡分裂
+        if extract_sec5_fn is not None:
+            sec5 = extract_sec5_fn(
+                raw_text,
+                strip_fenced_fn=rp_mod._strip_fenced_code,
+                heading_re=sec5_heading_re,
+                count_words=sec5_count_words,
+            )
+        else:
+            from radar_transcript import extract_anchor_section5 as _fallback_extract_sec5
+
+            sec5 = _fallback_extract_sec5(
+                raw_text,
+                strip_fenced_fn=rp_mod._strip_fenced_code,
+                heading_re=sec5_heading_re,
+                count_words=sec5_count_words,
+            )
+        if not sec5:
             meta["source_key"] = "none"
             continue
-        sec5 = txt
-        if sec5_heading_re is not None:
-            headings = list(sec5_heading_re.finditer(txt))
-            if headings:
-                # 與 radar_transcript.read_anchor_section5 對齊：預編譯分層 Section 6 正則並跳過重疊內層標題，維持 O(N)
-                sec6_res = {
-                    lvl: re.compile(
-                        rf"(?m)^ {{0,3}}#{{1,{lvl}}}\s*6\.?(?:\s+(?!{sec5_count_words}\b)|$)",
-                        re.IGNORECASE,
-                    )
-                    for lvl in (1, 2, 3, 4)
-                }
-                sections: List[str] = []
-                covered_end = 0
-                emitted_len = 0
-                for h in headings:
-                    if h.start() < covered_end:
-                        continue
-                    h_level = len(h.group(1))
-                    next_sec = sec6_res[h_level].search(txt, h.start() + 1)
-                    end_idx = next_sec.start() if next_sec else len(txt)
-                    chunk = txt[h.start():end_idx]
-                    sections.append(chunk)
-                    emitted_len += len(chunk)
-                    covered_end = end_idx
-                    if emitted_len > max_bytes:
-                        meta["truncated_fail_closed"] = True
-                        sec5 = truncated_sentinel
-                        break
-                else:
-                    sec5 = "\n".join(sections)
+        if sec5 == truncated_sentinel:
+            meta["truncated_fail_closed"] = True
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
@@ -2026,27 +2014,40 @@ def _build_leaf_rule_trace(
         raw_sec5 = sec5_meta.get("_raw_section5", "")
         s3_rule_id = "unstarted_no_planner_steps"
         s3_excerpt = ""
+        s3_source = "transcript_unstarted"
         if raw_sec5:
-            sec5_non_fenced = rp_mod._strip_fenced_code(raw_sec5)
-            sec5_clean = rp_mod._strip_fenced_and_inline_code(raw_sec5)
-            sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
-            sec5_last_line = (
-                re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
-            )
-            if rp_mod.matches_gate_pattern(sec5_non_fenced):
-                g_rule, g_exc = _identify_gate_rule(rp_mod, sec5_non_fenced)
-                s3_rule_id = f"section5_{g_rule}"
-                s3_excerpt = g_exc
-            elif rp_mod._USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
-                w_rule, w_exc = _identify_waiting_rule(rp_mod, sec5_clean, sec5_last_line)
-                s3_rule_id = f"section5_{w_rule}"
-                s3_excerpt = w_exc
+            s3_source = "anchor_section5"
+            eof_sec5 = rp_mod.parse_eof_state_contract(raw_sec5)
+            if eof_sec5 is not None:
+                s3_rule_id = f"section5_eof_contract_{eof_sec5.state.lower()}"
+                s3_excerpt = sanitize_diagnostic_text(
+                    eof_sec5.gate or eof_sec5.reason or eof_sec5.state,
+                    MAX_EXCERPT_CHARS,
+                )
+                s3_source = "eof_contract"
             else:
-                sec5_for_neg = rp_mod._IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-                m_done = rp_mod._IDLE_COMPLETED_PATTERNS.search(sec5_clean)
-                if m_done and not rp_mod._IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
-                    s3_rule_id = "section5_idle_completed_100pct"
-                    s3_excerpt = sanitize_diagnostic_text(m_done.group(0), MAX_EXCERPT_CHARS)
+                sec5_non_fenced = rp_mod._strip_fenced_code(raw_sec5)
+                sec5_clean = rp_mod._strip_fenced_and_inline_code(raw_sec5)
+                sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
+                sec5_last_line = (
+                    re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
+                )
+                if rp_mod.matches_gate_pattern(sec5_non_fenced):
+                    g_rule, g_exc = _identify_gate_rule(rp_mod, sec5_non_fenced)
+                    s3_rule_id = f"section5_{g_rule}"
+                    s3_excerpt = g_exc
+                elif rp_mod._USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
+                    w_rule, w_exc = _identify_waiting_rule(rp_mod, sec5_clean, sec5_last_line)
+                    s3_rule_id = f"section5_{w_rule}"
+                    s3_excerpt = w_exc
+                else:
+                    sec5_for_neg = rp_mod._IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
+                    m_done = rp_mod._IDLE_COMPLETED_PATTERNS.search(sec5_clean)
+                    if m_done and not rp_mod._IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
+                        s3_rule_id = "section5_idle_completed_100pct"
+                        s3_excerpt = sanitize_diagnostic_text(m_done.group(0), MAX_EXCERPT_CHARS)
+                    else:
+                        s3_source = "transcript_unstarted"
 
         s3_detail = (
             f"planner_count={ts_info.planner_count}, transcript_exists={ts_info.exists}, "
@@ -2066,7 +2067,7 @@ def _build_leaf_rule_trace(
             {
                 "rule_id": s3_rule_id,
                 "matched_excerpt": s3_excerpt,
-                "source": "anchor_section5" if raw_sec5 and s3_rule_id != "unstarted_no_planner_steps" else "transcript_unstarted",
+                "source": s3_source,
             }
         )
         for skipped_idx, skipped_name in (
@@ -2119,6 +2120,42 @@ def _build_leaf_rule_trace(
             (6, "WAITING_USER vs DONE (choice/question check)"),
         ):
             steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
+        return steps, sec5_meta, matched_rule_summary
+
+    # Tier-2 顯式 EOF 狀態契約優先於 Tier-3 自然語言正則；必須傳入未 .strip() 原始文本以保留首行 4 空格縮排判斷
+    eof_sig = rp_mod.parse_eof_state_contract(ts_info.last_content)
+    if eof_sig is not None:
+        safe_excerpt = sanitize_diagnostic_text(
+            eof_sig.gate or eof_sig.reason or eof_sig.state,
+            MAX_EXCERPT_CHARS,
+        )
+        steps.append(
+            {
+                "step": 5,
+                "rule": "Tier-2 EOF state contract (<!-- radar-state -->)",
+                "verdict": "MATCH",
+                "detail": (
+                    f"Matched explicit EOF contract state={eof_sig.state}"
+                    + (f" gate={sanitize_diagnostic_text(eof_sig.gate, 64)}" if eof_sig.gate else "")
+                    + (f" reason={sanitize_diagnostic_text(eof_sig.reason, 64)}" if eof_sig.reason else "")
+                ),
+            }
+        )
+        steps.append(
+            {
+                "step": 6,
+                "rule": "WAITING_USER vs DONE (choice/question check)",
+                "verdict": "SKIP",
+                "detail": "Short-circuited by Tier-2 EOF contract",
+            }
+        )
+        matched_rule_summary.update(
+            {
+                "rule_id": f"eof_contract_{eof_sig.state.lower()}",
+                "matched_excerpt": safe_excerpt,
+                "source": "eof_contract",
+            }
+        )
         return steps, sec5_meta, matched_rule_summary
 
     # Step 5: BLOCKED_GATE (完全鏡射 classify_leaf_session 的圍欄剝除、歷史引用過濾與 ### Done 行內碼豁免)
@@ -3029,6 +3066,8 @@ def run_diagnostic_cli(
             ("dry_run", "--dry-run"),
             ("allow_worktree_collision", "--allow-worktree-collision"),
             ("allow_stalled_loop", "--allow-stalled-loop"),
+            ("allow_drift", "--allow-drift"),
+            ("inject_git_delta", "--inject-git-delta"),
             ("enrich", "--enrich"),
             ("with_reviewlatch", "--with-reviewlatch"),
             ("export_svg", "--export-svg"),

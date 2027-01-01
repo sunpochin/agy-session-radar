@@ -53,6 +53,7 @@ from radar_text_hygiene import (  # noqa: E402
     CROSS_VENDOR_REVIEW_POLICY_PROMPT,
     CROSS_VENDOR_REVIEW_TAG,
     DEFAULT_CONTINUE_PROMPT,
+    EofStateContract,
     _BLANK_FILLERS_RE,
     _CONFUSABLE_HOMOGLYPHS,
     _CONTINUE_FIX_CONDITIONAL_RE,
@@ -61,6 +62,10 @@ from radar_text_hygiene import (  # noqa: E402
     _CONTINUE_FIX_PATTERNS,
     _CONTINUE_FIX_SUFFIX_NEG_RE,
     _DONE_MARKERS,
+    _EOF_CONTRACT_ALLOWED_KEYS,
+    _EOF_CONTRACT_ALLOWED_STATES,
+    _EOF_CONTRACT_MAX_BYTES,
+    _EOF_CONTRACT_RE,
     _GATE_PATTERNS,
     _IDLE_COMPLETED_DOUBLE_NEG_RE,
     _IDLE_COMPLETED_NEGATED_RE,
@@ -77,6 +82,7 @@ from radar_text_hygiene import (  # noqa: E402
     build_cross_vendor_policy_text,
     build_effective_continue_prompt,
     matches_gate_pattern,
+    parse_eof_state_contract,
 )
 import radar_transcript  # noqa: E402
 from radar_transcript import (  # noqa: E402
@@ -85,6 +91,10 @@ from radar_transcript import (  # noqa: E402
     _ANCHOR_TRUNCATED_SENTINEL,
     _SEC5_COUNT_WORDS,
     _SEC5_HEADING_RE,
+    _has_active_target,
+    classify_anchor_section5,
+    effective_supersession_epoch,
+    extract_anchor_section5,
     extract_user_request_body,
     inspect_transcript,
     load_anchor_store,
@@ -211,46 +221,6 @@ def archive_conversation(
     return {"ok": bool(ann.get("archived", True)), "cid": target, "archived": True, "dry_run": False}
 
 
-def effective_supersession_epoch(
-    brain_dir: str,
-    relay_ts: float,
-    child_cid: str = "",
-    *,
-    source_cid: str = "",
-    active_cids: Optional[Set[str]] = None,
-    transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
-    max_epoch: Optional[float] = None,
-) -> float:
-    """
-    計算父對話被子對話接棒的有效時間點：取交棒時間與子對話最新使用者發言時間的較大值。
-    原因：若使用者先在父對話補問一題、之後才點擊進入子對話繼續，Compaction Guard 重用冪等 relay
-    時不會改寫 created_at；納入子對話最新使用者發言時間可避免誤判為 REACTIVATED_BY_USER 而漏封存，
-    同時若使用者後來又回到父對話發言（時間更新），仍安全保留不封存。
-    若指定 max_epoch，任何嚴重偏未來的時間戳皆 fail-closed 不得用來壓制父對話。
-    """
-    raw_relay_ts = _finite_epoch(relay_ts)
-    if max_epoch is not None and raw_relay_ts > max_epoch:
-        return 0.0
-    eff = raw_relay_ts
-    dst = (child_cid or "").strip()
-    src = (source_cid or "").strip()
-    # 阻擋自指接棒與已封存／不存在於活躍清單的子對話，避免誤讀過期磁碟紀錄而錯誤壓制父對話。
-    if dst and dst != "tag-successor" and dst != src and (active_cids is None or dst in active_cids):
-        if transcript_cache is not None and dst in transcript_cache:
-            child_info = transcript_cache[dst]
-        else:
-            child_info = inspect_transcript(brain_dir, dst)
-            if transcript_cache is not None:
-                transcript_cache[dst] = child_info
-        child_epoch = _finite_epoch(child_info.last_user_epoch)
-        # 子對話若因時鐘偏差出現未來時間戳，僅忽略該偏差值而不覆蓋正常的 relay_ts。
-        if max_epoch is not None and child_epoch > max_epoch:
-            child_epoch = 0.0
-        if child_epoch > eff:
-            eff = child_epoch
-    return eff
-
-
 def archive_after_stop_worker(
     source_cid: str,
     verify_child_cid: str = "",
@@ -356,6 +326,7 @@ def archive_after_stop_worker(
         child,
         source_cid=src,
         max_epoch=max_epoch,
+        inspect_fn=inspect_transcript,
     )
     if eff_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
@@ -454,6 +425,7 @@ class SessionAuditItem:
     enrichment: Dict[str, Any] = field(default_factory=dict)
     retry_depth: int = 0
     stalled_loop: bool = False
+    state_source: str = ""
 
 
 def _dedupe_conversations_deterministic(
@@ -659,51 +631,6 @@ def _build_supersession_edges(
     return edges
 
 
-def _has_active_target(
-    target_cid: str,
-    active_cids: Set[str],
-    edges: Dict[str, List[Tuple[float, str]]],
-    *,
-    source_cid: str = "",
-) -> bool:
-    """
-    確認目標子對話或其後代中至少存在一個仍在活躍（未封存／未刪除）的會話，同時保留多跳接力鏈保護。
-    若 source_cid 可被 target_cid 回達（形成循環），必須存在無法回達 source_cid 的活躍下游節點才可判定淘汰，避免純循環全滅。
-    """
-    seen: Set[str] = set()
-    stack = [target_cid]
-    while stack:
-        cur = stack.pop()
-        if not cur or cur in seen:
-            continue
-        seen.add(cur)
-        for _, nxt in edges.get(cur, ()):
-            if nxt not in seen:
-                stack.append(nxt)
-    active_reachable = [cid for cid in seen if cid in active_cids]
-    if not active_reachable:
-        return False
-    src = (source_cid or "").strip()
-    if src and src in seen:
-        rev: Dict[str, List[str]] = {}
-        for node in seen:
-            for _, nxt in edges.get(node, ()):
-                if nxt in seen:
-                    rev.setdefault(nxt, []).append(node)
-        can_reach_src: Set[str] = set()
-        r_stack = [src]
-        while r_stack:
-            node = r_stack.pop()
-            if node in can_reach_src:
-                continue
-            can_reach_src.add(node)
-            for prev in rev.get(node, ()):
-                if prev not in can_reach_src:
-                    r_stack.append(prev)
-        return any(cand not in can_reach_src for cand in active_reachable)
-    return True
-
-
 def _can_reach_node(
     start_cid: str,
     target_cid: str,
@@ -724,6 +651,7 @@ def _can_reach_node(
             if nxt not in seen:
                 stack.append(nxt)
     return False
+
 
 
 def _best_supersession_target(
@@ -751,6 +679,7 @@ def _best_supersession_target(
             active_cids=active_cids,
             transcript_cache=transcript_cache,
             max_epoch=max_epoch,
+            inspect_fn=inspect_transcript,
         )
         # 拒絕超過 max_epoch 或無效的邊（eff <= 0），防止偽造未來出口時間戳遮蔽合法循環邊
         if eff <= 0.0:
@@ -761,6 +690,14 @@ def _best_supersession_target(
             best_eff = eff
             best_dst = dst
     return best_eff, best_dst
+
+def _format_eof_contract_reason(contract: EofStateContract, *, from_section5: bool = False) -> str:
+    prefix = "Idle 交接筆記 EOF 契約" if from_section5 else "EOF 狀態契約"
+    detail = contract.gate or contract.reason
+    if detail:
+        return f"{prefix}: {contract.state} ({detail})"
+    return f"{prefix}: {contract.state}"
+
 
 def classify_leaf_session(
     conv: Dict[str, Any],
@@ -811,6 +748,7 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="structural",
         )
 
     # 1. Compaction Guard 交接寫到一半中斷的交易
@@ -832,9 +770,10 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="structural",
         )
 
-    # 2. 已建立 handoff 續集（如 --mode idle）但尚未啟動：先檢查第五節是否為故意停在安全閘門／選擇題／已完工
+    # 2. 已建立 handoff 續集（如 --mode idle）但尚未啟動：先檢查第五節 EOF 契約或凍結之安全閘門／選擇題／已完工啟發式規則
     unconsumed_binding = bool(
         incoming_binding
         and incoming_binding.get("delivery_state") != "acknowledged"
@@ -844,66 +783,27 @@ def classify_leaf_session(
         incoming_relay and ts_info.planner_count == 0
     ) or (not ts_info.exists) or (ts_info.step_count > 0 and ts_info.planner_count == 0):
         sec5 = read_anchor_section5(incoming_relay)
-        if sec5:
-            sec5_non_fenced = _strip_fenced_code(sec5)
-            sec5_clean = _strip_fenced_and_inline_code(sec5)
-            sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
-            sec5_last_line = re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
-            if matches_gate_pattern(sec5_non_fenced):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="BLOCKED_GATE",
-                    reason="Idle 交接筆記標明需擁有者／審查閘門核准後才可執行",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                )
-            if _USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="WAITING_USER",
-                    reason="Idle 交接筆記列出多方案選項或待確認提問，待使用者拍板",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                )
-            sec5_for_neg = _IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-            if _IDLE_COMPLETED_PATTERNS.search(sec5_clean) and not _IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="DONE",
-                    reason="Idle 交接筆記已標明任務 100% 完成無待辦",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                )
+        sec5_match = classify_anchor_section5(sec5)
+        if sec5_match is not None:
+            sec5_category, sec5_reason, sec5_source, sec5_tail = sec5_match
+            return SessionAuditItem(
+                cid=cid,
+                title=title,
+                project_id=project_id,
+                project_name=project_name,
+                workspace_path=workspace_path,
+                run_state=run_state,
+                category=sec5_category,
+                reason=sec5_reason,
+                update_epoch=update_epoch,
+                step_count=ts_info.step_count,
+                model=model,
+                incoming_relay=incoming_relay,
+                incoming_binding=incoming_binding,
+                last_user_text=ts_info.last_user_text,
+                last_reply_tail=sec5_tail,
+                state_source=sec5_source,
+            )
         return SessionAuditItem(
             cid=cid,
             title=title,
@@ -920,6 +820,7 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="structural",
         )
 
     # 3. 執行中途斷線：最後一步不是完成的文字回覆（例如停在工具輸出、錯誤、取消或空白回應）
@@ -944,9 +845,32 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="structural",
         )
 
-    # 4. 命中憲法安全閘門或審查上限，必須由人類決策
+    # Tier-2 顯式 EOF 狀態契約：必須傳入未呼叫 .strip() 的原始文本，避免削去首行 4 空格／Tab 縮排而將縮排程式碼範例誤判為真實契約
+    eof_contract = parse_eof_state_contract(ts_info.last_content)
+    if eof_contract is not None:
+        return SessionAuditItem(
+            cid=cid,
+            title=title,
+            project_id=project_id,
+            project_name=project_name,
+            workspace_path=workspace_path,
+            run_state=run_state,
+            category=eof_contract.state,
+            reason=_format_eof_contract_reason(eof_contract),
+            update_epoch=update_epoch,
+            step_count=ts_info.step_count,
+            model=model,
+            incoming_relay=incoming_relay,
+            incoming_binding=incoming_binding,
+            last_user_text=ts_info.last_user_text,
+            last_reply_tail=tail_snippet,
+            state_source="eof_contract",
+        )
+
+    # 4. Tier-3（已凍結維護模式）：命中憲法安全閘門或審查上限，必須由人類決策
     # 先剝除已閉合的圍欄程式碼區塊與空行，掃描完整非圍欄內容（不截斷 200 行／64K），防堵長列表推擠繞過
     last_text = ts_info.last_content.strip()
     non_fenced = _strip_fenced_code(last_text)
@@ -1036,6 +960,7 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="heuristic_fallback",
         )
 
     # 5. 結尾是詢問使用者的選擇題或確認問句（清掉圍欄／縮排／行內碼／URL 與句尾粗體標記，避免範例選項或 **問句？** 誤判）
@@ -1061,6 +986,7 @@ def classify_leaf_session(
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
+            state_source="heuristic_fallback",
         )
 
     # 6. 正常完成回覆
@@ -1080,6 +1006,7 @@ def classify_leaf_session(
         incoming_binding=incoming_binding,
         last_user_text=ts_info.last_user_text,
         last_reply_tail=tail_snippet,
+        state_source="heuristic_fallback",
     )
 
 
@@ -1169,6 +1096,7 @@ def find_superseded_conversations(
                 active_cids=active_cids,
                 transcript_cache=transcript_cache,
                 max_epoch=max_epoch,
+                inspect_fn=inspect_transcript,
             )
             # 要求 tip 必須有合法且有界之正時間戳（eff_tip_ts > 0），缺時間證據時一律 fail-closed 不封存兄弟節點
             if eff_tip_ts > 0 and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
@@ -1409,6 +1337,7 @@ def audit_sessions(
                     active_cids=active_cids,
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
+                    inspect_fn=inspect_transcript,
                 )
                 if (eff_tip_ts > 0 or tip_ts <= 0) and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
                     stats["superseded_skipped"] += 1
@@ -1497,16 +1426,20 @@ def resume_single_session(
     dry_run: bool = False,
     archive_source: bool = True,
     cross_vendor_review: bool = False,
+    drift_prefix: str = "",
     cg_scripts_dir: Optional[str] = None,
     rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """優先透過 Compaction Guard execute_relay 保留完整 lineage，無安裝或跨目錄不符時自動降級為原生 CreateConversation。"""
     anchor_md = synthesize_five_section_anchor(item)
+    # 必須在附加不可信的 git commit 漂移摘要前完成跨廠商意圖判定，防止 commit message 夾帶關鍵字誤觸複審政策
     instruction, cross_vendor_attached = build_effective_continue_prompt(
         item,
         prompt,
         cross_vendor_review=cross_vendor_review,
     )
+    if drift_prefix:
+        instruction = f"{drift_prefix}{instruction}"
     chosen_model = model_override.strip() or item.model or ""
     cg_dir = os.path.expanduser(
         cg_scripts_dir or "~/.gemini/config/plugins/compaction-guard/scripts"
@@ -1543,7 +1476,7 @@ def resume_single_session(
                         source_archived = bool(arch_res.get("ok"))
                     except Exception:
                         source_archived = False
-                return {
+                out_a: Dict[str, Any] = {
                     "ok": True,
                     "source_cid": item.cid,
                     "title": item.title,
@@ -1555,6 +1488,9 @@ def resume_single_session(
                     "spawned_cid": res.get("spawned_cid", ""),
                     "spawned_title": res.get("spawned_title", item.title),
                 }
+                if drift_prefix:
+                    out_a["drift_delta_injected"] = True
+                return out_a
         except Exception:
             # 若因 worktree 切換導致 TARGET_MISMATCH 等限制，無縫降級至路徑 B 原生接力
             pass
@@ -1579,7 +1515,7 @@ def resume_single_session(
         rpc_body["model"] = chosen_model
 
     if dry_run:
-        return {
+        out_dry: Dict[str, Any] = {
             "ok": True,
             "source_cid": item.cid,
             "title": item.title,
@@ -1590,6 +1526,9 @@ def resume_single_session(
             "spawned_cid": "(dry-run)",
             "spawned_title": new_title,
         }
+        if drift_prefix:
+            out_dry["drift_delta_injected"] = True
+        return out_dry
 
     rpc = call_conversation_rpc if rpc_fn is None else rpc_fn
     resp = rpc("CreateConversation", rpc_body)
@@ -1606,7 +1545,7 @@ def resume_single_session(
             source_archived = bool(arch_res.get("ok"))
         except Exception:
             source_archived = False
-    return {
+    out_b: Dict[str, Any] = {
         "ok": bool(spawned_id),
         "source_cid": item.cid,
         "title": item.title,
@@ -1618,6 +1557,9 @@ def resume_single_session(
         "spawned_cid": spawned_id,
         "spawned_title": new_title,
     }
+    if drift_prefix:
+        out_b["drift_delta_injected"] = True
+    return out_b
 
 
 def format_markdown_report(
@@ -2061,9 +2003,16 @@ def select_targets(
                     selected.append(it)
         return rs.order_resume_targets(selected)
     allowed = set(AUTO_RESUMABLE_STATES)
+    selected_bulk = [it for it in items if it.category in allowed]
     if include_waiting:
-        allowed.add("WAITING_USER")
-    return rs.order_resume_targets([it for it in items if it.category in allowed])
+        # 預設 fail-closed：批次 --include-waiting 僅放行非啟發式（如 Tier-2 EOF 契約）之 WAITING_USER，避免將誤判之 BLOCKED_GATE 喚醒
+        selected_bulk.extend(
+            it
+            for it in items
+            if it.category == "WAITING_USER"
+            and getattr(it, "state_source", "") not in {"heuristic_fallback", "anchor_section5"}
+        )
+    return rs.order_resume_targets(selected_bulk)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2091,6 +2040,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-retries", default=str(rcb.DEFAULT_MAX_RETRIES), help="Max consecutive unprogressed auto-resumes before STALLED_LOOP trips (default: 3; 0 disables).")
     parser.add_argument("--allow-stalled-loop", action="store_true", help="Override STALLED_LOOP retry budget when paired with explicit --cid.")
     parser.add_argument("--allow-worktree-collision", action="store_true", help="Override worktree collision guard during --resume.")
+    parser.add_argument("--inject-git-delta", action="store_true", help="Prepend bounded git drift notice when resuming a single drifted --cid (soft drift only).")
+    parser.add_argument("--allow-drift", action="store_true", help="Override DRIFTED_WORKTREE guard (including hard blocks) for a single explicit --cid.")
     parser.add_argument("--dispatch-cooldown-sec", type=float, default=30.0, help="Per-source dispatch lock cooldown seconds (default: 30).")
     parser.add_argument("--enrich", action="store_true", help="Opt-in read-only probe for git freshness, Compaction Guard .state-v4, and drift.")
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
@@ -2350,6 +2301,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "project_name": it.project_name,
                     "workspace_path": it.workspace_path,
                     "category": it.category,
+                    "state_source": getattr(it, "state_source", ""),
                     "reason": it.reason,
                     "step_count": it.step_count,
                     "model": it.model,
@@ -2612,6 +2564,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                         return sk
                     dispatch_item = live_item
 
+                # 取得雙層鎖（與 live 重驗）後才執行唯讀 Git 漂移檢查；預設 --scan 與 Stop Hook 完全不呼叫
+                drift_prefix = ""
+                drift_report = rg.evaluate_worktree_drift(
+                    dispatch_item.workspace_path,
+                    incoming_relay=dispatch_item.incoming_relay,
+                    pause_epoch=dispatch_item.update_epoch,
+                )
+                if drift_report.checked and not drift_report.ok:
+                    if args.allow_drift and single_explicit_cid:
+                        if args.inject_git_delta and not drift_report.hard_block:
+                            drift_prefix = rg.build_drift_delta_prompt(drift_report)
+                    elif args.inject_git_delta and single_explicit_cid and not drift_report.hard_block:
+                        drift_prefix = rg.build_drift_delta_prompt(drift_report)
+                    else:
+                        override_hint = (
+                            "請確認分支／環境後以單一 --cid <prefix> --allow-drift 明確覆寫"
+                            if drift_report.hard_block
+                            else "請以單一 --cid <prefix> --inject-git-delta 注入變更摘要後續跑，或加 --allow-drift 覆寫"
+                        )
+                        return {
+                            "_skipped": True,
+                            "cid": dispatch_item.cid,
+                            "title": dispatch_item.title,
+                            "project": dispatch_item.project_name,
+                            "workspace_path": dispatch_item.workspace_path,
+                            "category": dispatch_item.category,
+                            "skipped_reason": "DRIFTED_WORKTREE",
+                            "drift_reasons": list(drift_report.reasons),
+                            "hard_block": drift_report.hard_block,
+                            "reason": f"工作區於暫停期間發生漂移 ({', '.join(drift_report.reasons)})；{override_hint}",
+                        }
+
                 res = resume_single_session(
                     dispatch_item,
                     prompt=args.prompt,
@@ -2619,6 +2603,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     dry_run=args.dry_run,
                     archive_source=not args.no_archive_source,
                     cross_vendor_review=args.cross_vendor_review,
+                    drift_prefix=drift_prefix,
                 )
                 if res.get("ok") and not args.dry_run:
                     spawned_id = str(res.get("spawned_cid") or "")
