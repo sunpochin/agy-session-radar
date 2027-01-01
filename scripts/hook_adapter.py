@@ -43,25 +43,16 @@ CANONICAL_DECISIONS = frozenset({"allow", "deny", "ask", "stop", "noop"})
 _MISSING = object()
 
 # 各宿主原生事件名稱對應到中立事件；僅接受各宿主明確支援的名稱，避免跨宿主語意混淆
+_STANDARD_HOST_EVENTS: Dict[str, str] = {
+    "PreToolUse": "PreToolUse",
+    "PostToolUse": "PostToolUse",
+    "Stop": "Stop",
+    "SessionStart": "SessionStart",
+}
 HOST_EVENT_TO_CANONICAL: Dict[str, Dict[str, str]] = {
-    "antigravity": {
-        "PreToolUse": "PreToolUse",
-        "PostToolUse": "PostToolUse",
-        "Stop": "Stop",
-        "SessionStart": "SessionStart",
-    },
-    "claude": {
-        "PreToolUse": "PreToolUse",
-        "PostToolUse": "PostToolUse",
-        "Stop": "Stop",
-        "SessionStart": "SessionStart",
-    },
-    "codex": {
-        "PreToolUse": "PreToolUse",
-        "PostToolUse": "PostToolUse",
-        "Stop": "Stop",
-        "SessionStart": "SessionStart",
-    },
+    "antigravity": dict(_STANDARD_HOST_EVENTS),
+    "claude": dict(_STANDARD_HOST_EVENTS),
+    "codex": dict(_STANDARD_HOST_EVENTS),
     "gemini": {
         "BeforeTool": "PreToolUse",
         "AfterTool": "PostToolUse",
@@ -681,6 +672,19 @@ def _range_buckets(lo_cp: int, hi_cp: int) -> Tuple[int, int]:
     return pos_mask, exact_mask
 
 
+_CHAR_CLASS_ESCAPES: Dict[str, Tuple[int, int]] = {
+    "d": (_ASCII_DIGIT_MASK, _UNICODE_DIGIT_MASK),
+    "w": (_ASCII_WORD_MASK, _UNICODE_WORD_MASK),
+    "s": (_ASCII_SPACE_MASK, _UNICODE_SPACE_MASK),
+}
+_HEX_ESCAPE_WIDTHS: Dict[str, int] = {"x": 2, "u": 4, "U": 8}
+
+
+def _single_cp_escape(end_idx: int, cp: int) -> Tuple[int, int, int, int, bool]:
+    b = _codepoint_bucket(cp)
+    return end_idx, b, (b if cp < 128 else 0), cp, False
+
+
 def _parse_escape_atom(
     pattern: str,
     idx: int,
@@ -701,30 +705,20 @@ def _parse_escape_atom(
         if "1" <= nxt <= "9":
             raise PolicyEvaluationError("Regex backreferences are disallowed for ReDoS safety")
 
-    if nxt in ("d", "D", "w", "W", "s", "S"):
-        if nxt in ("d", "D"):
-            base = _ASCII_DIGIT_MASK if ascii_only else _UNICODE_DIGIT_MASK
-            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "D" else base
-        elif nxt in ("w", "W"):
-            base = _ASCII_WORD_MASK if ascii_only else _UNICODE_WORD_MASK
-            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "W" else base
-        else:
-            base = _ASCII_SPACE_MASK if ascii_only else _UNICODE_SPACE_MASK
-            m = (_ALL_CHAR_BUCKETS ^ base) if nxt == "S" else base
+    cls_masks = _CHAR_CLASS_ESCAPES.get(nxt.lower())
+    if cls_masks is not None:
+        base = cls_masks[0] if ascii_only else cls_masks[1]
+        m = (_ALL_CHAR_BUCKETS ^ base) if nxt.isupper() else base
         return idx + 2, m, m, None, False
 
     if in_char_class and nxt == "b":
-        cp = 0x08
-        b = 1 << cp
-        return idx + 2, b, b, cp, False
+        return _single_cp_escape(idx + 2, 0x08)
 
     if nxt in _SIMPLE_CONTROL_ESCAPES:
-        cp = _SIMPLE_CONTROL_ESCAPES[nxt]
-        b = 1 << cp
-        return idx + 2, b, b, cp, False
+        return _single_cp_escape(idx + 2, _SIMPLE_CONTROL_ESCAPES[nxt])
 
-    if nxt in ("x", "u", "U"):
-        width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+    width = _HEX_ESCAPE_WIDTHS.get(nxt)
+    if width is not None:
         end_idx = idx + 2 + width
         hex_part = pattern[idx + 2 : end_idx]
         if len(hex_part) != width or any(c not in "0123456789abcdefABCDEF" for c in hex_part):
@@ -732,8 +726,7 @@ def _parse_escape_atom(
         cp = int(hex_part, 16)
         if cp > 0x10FFFF:
             raise PolicyEvaluationError("Unicode escape out of range in regex pattern")
-        b = _codepoint_bucket(cp)
-        return end_idx, b, (b if cp < 128 else 0), cp, False
+        return _single_cp_escape(end_idx, cp)
 
     if nxt == "N":
         if idx + 2 >= n or pattern[idx + 2] != "{":
@@ -751,21 +744,15 @@ def _parse_escape_atom(
             raise PolicyEvaluationError(
                 f"Multi-character Unicode named sequence is unsupported: {char_name}"
             )
-        cp = ord(ch)
-        b = _codepoint_bucket(cp)
-        return close_brace + 1, b, (b if cp < 128 else 0), cp, False
+        return _single_cp_escape(close_brace + 1, ord(ch))
 
     if "0" <= nxt <= "7":
         end_idx = idx + 2
         while end_idx < min(n, idx + 4) and ("0" <= pattern[end_idx] <= "7"):
             end_idx += 1
-        cp = int(pattern[idx + 1 : end_idx], 8) & 0x1FF
-        b = _codepoint_bucket(cp)
-        return end_idx, b, (b if cp < 128 else 0), cp, False
+        return _single_cp_escape(end_idx, int(pattern[idx + 1 : end_idx], 8) & 0x1FF)
 
-    cp = ord(nxt)
-    b = _codepoint_bucket(cp)
-    return idx + 2, b, (b if cp < 128 else 0), cp, False
+    return _single_cp_escape(idx + 2, ord(nxt))
 
 
 def _parse_char_class(
@@ -862,6 +849,53 @@ def _parse_char_class(
     raise PolicyEvaluationError("Unterminated character class in regex pattern")
 
 
+@dataclass
+class _ClosedRegexGroup:
+    has_quantifier: bool
+    has_repeating: bool
+    has_alternation: bool
+    group_paths: int
+    out_trailing_mask: int
+    out_nullable_mask: int
+    out_nullable_count: int
+    total_mask: int
+
+
+@dataclass
+class _RegexFrame:
+    ignorecase: bool = False
+    dotall: bool = False
+    ascii_only: bool = False
+    is_zero_width: bool = False
+    entry_trailing_mask: int = 0
+    trailing_repeating_mask: int = 0
+    out_trailing_mask: int = 0
+    entry_nullable_mask: int = 0
+    entry_nullable_count: int = 0
+    trailing_nullable_mask: int = 0
+    trailing_nullable_count: int = 0
+    out_nullable_mask: int = 0
+    out_nullable_count: int = 0
+    total_mask: int = 0
+    # 累積單一分支內展開的選擇路徑乘積與同層分支總和，攔截無 * / + 但展開為 2^k 的 (a|aa)^k 與 a?^k a^k
+    branch_paths: int = 1
+    group_paths_sum: int = 0
+    has_quantifier: bool = False
+    has_repeating: bool = False
+    has_alternation: bool = False
+    pending_atom: bool = False
+    pending_atom_mask: int = 0
+    pending_is_zero_width: bool = False
+    pending_closed_group: Optional[_ClosedRegexGroup] = None
+
+
+_DISALLOWED_GROUP_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("(?P=", "Named regex backreferences are disallowed for ReDoS safety"),
+    ("(?#", "Regex comment groups (?#...) are disallowed for ReDoS safety"),
+    ("(?(", "Conditional regex groups are disallowed for ReDoS safety"),
+)
+
+
 def _validate_safe_regex(pattern: str) -> Pattern[str]:
     """靜態驗證正則無巢狀量詞、重疊分隔重複量詞（如 a*aa*b）、反向參照或超大重複次數，再安全編譯。"""
     if not isinstance(pattern, str) or not pattern:
@@ -872,88 +906,61 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
     # 追蹤每個括號層級的有效旗標與前序重複量詞字元集：
     # 唯有遇到與前序重複字元集完全互斥（bitmask 交集為 0）的必填非可空字元，才允許解除重複鏈追蹤，
     # 藉此阻斷 a*aa*aa*aa*aa*b、\w+a\w+、.*x.*、(?i)a*Aa*b 等多項式/超線性回溯。
-    def _new_frame(
-        *,
-        entry_trailing_mask: int = 0,
-        entry_nullable_mask: int = 0,
-        entry_nullable_count: int = 0,
-        ignorecase: bool = False,
-        dotall: bool = False,
-        ascii_only: bool = False,
-        is_zero_width: bool = False,
-    ) -> Dict[str, Any]:
-        return {
-            "ignorecase": ignorecase,
-            "dotall": dotall,
-            "ascii_only": ascii_only,
-            "is_zero_width": is_zero_width,
-            "entry_trailing_mask": entry_trailing_mask,
-            "trailing_repeating_mask": entry_trailing_mask,
-            "out_trailing_mask": 0,
-            "entry_nullable_mask": entry_nullable_mask,
-            "entry_nullable_count": entry_nullable_count,
-            "trailing_nullable_mask": entry_nullable_mask,
-            "trailing_nullable_count": entry_nullable_count,
-            "out_nullable_mask": 0,
-            "out_nullable_count": 0,
-            "total_mask": 0,
-            # 累積單一分支內展開的選擇路徑乘積與同層分支總和，攔截無 * / + 但展開為 2^k 的 (a|aa)^k 與 a?^k a^k
-            "branch_paths": 1,
-            "group_paths_sum": 0,
-            "has_quantifier": False,
-            "has_repeating": False,
-            "has_alternation": False,
-            "pending_atom": False,
-            "pending_atom_mask": 0,
-            "pending_is_zero_width": False,
-            "pending_closed_group": None,
-        }
-
-    def _multiply_branch_paths(frame: Dict[str, Any], factor: int) -> None:
+    def _multiply_branch_paths(frame: _RegexFrame, factor: int) -> None:
         if factor > 1:
-            frame["branch_paths"] *= factor
-            if frame["branch_paths"] > MAX_REGEX_BRANCH_PATHS:
+            frame.branch_paths *= factor
+            if frame.branch_paths > MAX_REGEX_BRANCH_PATHS:
                 raise PolicyEvaluationError(
                     f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
                 )
 
-    def _flush_pending(frame: Dict[str, Any]) -> None:
-        """結算前一個未接量詞的原子是否構成與前序重複量詞完全互斥的強制分隔符。"""
-        if not frame["pending_atom"]:
-            return
-        closed_grp = frame["pending_closed_group"]
+    def _clear_pending(frame: _RegexFrame) -> None:
+        frame.pending_atom = False
+        frame.pending_atom_mask = 0
+        frame.pending_is_zero_width = False
+        frame.pending_closed_group = None
+
+    def _set_pending(frame: _RegexFrame, mask: int, *, is_zw: bool = False) -> None:
+        frame.pending_atom = True
+        frame.pending_atom_mask = mask
+        frame.pending_is_zero_width = is_zw
+
+    def _apply_required_atom(
+        frame: _RegexFrame,
+        closed_grp: Optional[_ClosedRegexGroup],
+        atom_mask: int,
+    ) -> None:
+        """結算必填單次原子或群組：僅當與前序重複／可空字元集完全互斥時才解除追蹤。"""
         if closed_grp is not None:
-            _multiply_branch_paths(frame, closed_grp["group_paths"])
-        if frame["pending_is_zero_width"]:
+            frame.trailing_repeating_mask = closed_grp.out_trailing_mask
+            frame.trailing_nullable_mask = closed_grp.out_nullable_mask
+            frame.trailing_nullable_count = closed_grp.out_nullable_count
+            frame.total_mask |= closed_grp.total_mask
+            return
+        frame.total_mask |= atom_mask
+        if frame.trailing_repeating_mask and (frame.trailing_repeating_mask & atom_mask) == 0:
+            frame.trailing_repeating_mask = 0
+        if frame.trailing_nullable_mask and (frame.trailing_nullable_mask & atom_mask) == 0:
+            frame.trailing_nullable_mask = 0
+            frame.trailing_nullable_count = 0
+
+    def _flush_pending(frame: _RegexFrame) -> None:
+        """結算前一個未接量詞的原子是否構成與前序重複量詞完全互斥的強制分隔符。"""
+        if not frame.pending_atom:
+            return
+        closed_grp = frame.pending_closed_group
+        if closed_grp is not None:
+            _multiply_branch_paths(frame, closed_grp.group_paths)
+        if frame.pending_is_zero_width:
             # 零寬度斷言（\b、^、$、(?=...)）或純空群組（(?:)）不消耗輸入字元，不可解除前序重複追蹤；
             # 若 lookaround 內部自身含重複量詞，保守併入其字元集以防多段 lookaround 疊代回溯。
-            if closed_grp is not None and closed_grp["has_repeating"]:
-                frame["trailing_repeating_mask"] |= closed_grp["total_mask"]
-        elif closed_grp is not None:
-            frame["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
-            frame["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
-            frame["trailing_nullable_count"] = closed_grp["out_nullable_count"]
-            frame["total_mask"] |= closed_grp["total_mask"]
+            if closed_grp is not None and closed_grp.has_repeating:
+                frame.trailing_repeating_mask |= closed_grp.total_mask
         else:
-            atom_mask = frame["pending_atom_mask"]
-            frame["total_mask"] |= atom_mask
-            if (
-                frame["trailing_repeating_mask"] != 0
-                and (frame["trailing_repeating_mask"] & atom_mask) == 0
-            ):
-                frame["trailing_repeating_mask"] = 0
-            if (
-                frame["trailing_nullable_mask"] != 0
-                and (frame["trailing_nullable_mask"] & atom_mask) == 0
-            ):
-                frame["trailing_nullable_mask"] = 0
-                frame["trailing_nullable_count"] = 0
-        frame["pending_atom"] = False
-        frame["pending_atom_mask"] = 0
-        frame["pending_is_zero_width"] = False
-        frame["pending_closed_group"] = None
+            _apply_required_atom(frame, closed_grp, frame.pending_atom_mask)
+        _clear_pending(frame)
 
-    stack: List[Dict[str, Any]] = [_new_frame()]
+    stack: List[_RegexFrame] = [_RegexFrame()]
     total_quantifiers = 0
     n = len(pattern)
     i = 0
@@ -964,30 +971,20 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
         if ch == "\\":
             _flush_pending(top)
             next_i, pos_mask, _, _, is_zw = _parse_escape_atom(
-                pattern,
-                i,
-                in_char_class=False,
-                ascii_only=top["ascii_only"],
+                pattern, i, in_char_class=False, ascii_only=top.ascii_only
             )
-            if not is_zw and top["ignorecase"]:
-                pos_mask = _fold_case_mask(pos_mask, top["ascii_only"])
-            top["pending_atom"] = True
-            top["pending_atom_mask"] = pos_mask
-            top["pending_is_zero_width"] = is_zw
+            if not is_zw and top.ignorecase:
+                pos_mask = _fold_case_mask(pos_mask, top.ascii_only)
+            _set_pending(top, pos_mask, is_zw=is_zw)
             i = next_i
             continue
 
         if ch == "[":
             _flush_pending(top)
             next_i, class_mask = _parse_char_class(
-                pattern,
-                i,
-                ignorecase=top["ignorecase"],
-                ascii_only=top["ascii_only"],
+                pattern, i, ignorecase=top.ignorecase, ascii_only=top.ascii_only
             )
-            top["pending_atom"] = True
-            top["pending_atom_mask"] = class_mask
-            top["pending_is_zero_width"] = False
+            _set_pending(top, class_mask)
             i = next_i
             continue
 
@@ -999,18 +996,11 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     f"Regex group nesting exceeds max depth ({MAX_REGEX_GROUP_DEPTH})"
                 )
             # 拒絕具名反向參照 (?P=name)、內嵌註解 (?#...) 與條件群組 (?(id)...)，消除解析差異與 NP 回溯
-            if pattern.startswith("(?P=", i):
-                raise PolicyEvaluationError("Named regex backreferences are disallowed for ReDoS safety")
-            if pattern.startswith("(?#", i):
-                raise PolicyEvaluationError("Regex comment groups (?#...) are disallowed for ReDoS safety")
-            if pattern.startswith("(?(", i):
-                raise PolicyEvaluationError("Conditional regex groups are disallowed for ReDoS safety")
+            for prefix, err_msg in _DISALLOWED_GROUP_PREFIXES:
+                if pattern.startswith(prefix, i):
+                    raise PolicyEvaluationError(err_msg)
 
-            child_ic = top["ignorecase"]
-            child_dotall = top["dotall"]
-            child_ascii = top["ascii_only"]
-            child_zw = False
-
+            child_ic, child_dotall, child_ascii, child_zw = top.ignorecase, top.dotall, top.ascii_only, False
             if i + 1 < n and pattern[i + 1] == "?":
                 i += 2
                 if i >= n:
@@ -1045,9 +1035,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     else:
                         add_flags, sub_flags = flag_spec, ""
                     if "x" in add_flags:
-                        raise PolicyEvaluationError(
-                            "Verbose (?x) regex flag is disallowed for ReDoS safety"
-                        )
+                        raise PolicyEvaluationError("Verbose (?x) regex flag is disallowed for ReDoS safety")
                     for fc in add_flags:
                         if fc not in ("a", "i", "m", "s", "u"):
                             raise PolicyEvaluationError(f"Unsupported inline regex flag: {fc!r}")
@@ -1075,9 +1063,7 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                                 "Global inline regex flags are only allowed at the start of the pattern"
                             )
                         for fr in stack:
-                            fr["ignorecase"] = child_ic
-                            fr["dotall"] = child_dotall
-                            fr["ascii_only"] = child_ascii
+                            fr.ignorecase, fr.dotall, fr.ascii_only = child_ic, child_dotall, child_ascii
                         i += 1
                         continue
                     i += 1
@@ -1085,14 +1071,17 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                 i += 1
 
             stack.append(
-                _new_frame(
-                    entry_trailing_mask=top["trailing_repeating_mask"],
-                    entry_nullable_mask=top["trailing_nullable_mask"],
-                    entry_nullable_count=top["trailing_nullable_count"],
+                _RegexFrame(
                     ignorecase=child_ic,
                     dotall=child_dotall,
                     ascii_only=child_ascii,
                     is_zero_width=child_zw,
+                    entry_trailing_mask=top.trailing_repeating_mask,
+                    trailing_repeating_mask=top.trailing_repeating_mask,
+                    entry_nullable_mask=top.trailing_nullable_mask,
+                    entry_nullable_count=top.trailing_nullable_count,
+                    trailing_nullable_mask=top.trailing_nullable_mask,
+                    trailing_nullable_count=top.trailing_nullable_count,
                 )
             )
             continue
@@ -1103,81 +1092,65 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             _flush_pending(top)
             closed = stack.pop()
             parent = stack[-1]
-            if closed["has_quantifier"]:
-                parent["has_quantifier"] = True
-            if closed["has_repeating"]:
-                parent["has_repeating"] = True
-            if closed["has_alternation"]:
-                parent["has_alternation"] = True
-            closed_group_paths = closed["group_paths_sum"] + closed["branch_paths"]
+            parent.has_quantifier = parent.has_quantifier or closed.has_quantifier
+            parent.has_repeating = parent.has_repeating or closed.has_repeating
+            parent.has_alternation = parent.has_alternation or closed.has_alternation
+            closed_group_paths = closed.group_paths_sum + closed.branch_paths
             if closed_group_paths > MAX_REGEX_BRANCH_PATHS:
                 raise PolicyEvaluationError(
                     f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
                 )
-            closed_out_trailing = closed["out_trailing_mask"] | closed["trailing_repeating_mask"]
-            closed_out_nullable_mask = closed["out_nullable_mask"] | closed["trailing_nullable_mask"]
-            closed_out_nullable_count = max(closed["out_nullable_count"], closed["trailing_nullable_count"])
             # 純空或僅含零寬斷言之群組（total_mask == 0，例如 (?:) 或 (\b)）等同零寬原子，不可套用量詞或充當分隔符
-            closed_is_zw = closed["is_zero_width"] or (closed["total_mask"] == 0)
-            parent["pending_atom"] = True
-            parent["pending_is_zero_width"] = closed_is_zw
-            parent["pending_closed_group"] = {
-                "has_quantifier": closed["has_quantifier"],
-                "has_repeating": closed["has_repeating"],
-                "has_alternation": closed["has_alternation"],
-                "group_paths": closed_group_paths,
-                "out_trailing_mask": (
-                    parent["trailing_repeating_mask"]
+            closed_is_zw = closed.is_zero_width or (closed.total_mask == 0)
+            parent.pending_atom = True
+            parent.pending_is_zero_width = closed_is_zw
+            parent.pending_closed_group = _ClosedRegexGroup(
+                has_quantifier=closed.has_quantifier,
+                has_repeating=closed.has_repeating,
+                has_alternation=closed.has_alternation,
+                group_paths=closed_group_paths,
+                out_trailing_mask=(
+                    parent.trailing_repeating_mask
                     if closed_is_zw
-                    else closed_out_trailing
+                    else (closed.out_trailing_mask | closed.trailing_repeating_mask)
                 ),
-                "out_nullable_mask": (
-                    parent["trailing_nullable_mask"]
+                out_nullable_mask=(
+                    parent.trailing_nullable_mask
                     if closed_is_zw
-                    else closed_out_nullable_mask
+                    else (closed.out_nullable_mask | closed.trailing_nullable_mask)
                 ),
-                "out_nullable_count": (
-                    parent["trailing_nullable_count"]
+                out_nullable_count=(
+                    parent.trailing_nullable_count
                     if closed_is_zw
-                    else closed_out_nullable_count
+                    else max(closed.out_nullable_count, closed.trailing_nullable_count)
                 ),
-                "total_mask": closed["total_mask"],
-            }
+                total_mask=closed.total_mask,
+            )
             i += 1
             continue
 
         if ch == "|":
             _flush_pending(top)
-            top["out_trailing_mask"] |= top["trailing_repeating_mask"]
-            top["trailing_repeating_mask"] = top["entry_trailing_mask"]
-            top["out_nullable_mask"] |= top["trailing_nullable_mask"]
-            top["out_nullable_count"] = max(top["out_nullable_count"], top["trailing_nullable_count"])
-            top["trailing_nullable_mask"] = top["entry_nullable_mask"]
-            top["trailing_nullable_count"] = top["entry_nullable_count"]
-            top["group_paths_sum"] += top["branch_paths"]
-            if top["group_paths_sum"] > MAX_REGEX_BRANCH_PATHS:
+            top.out_trailing_mask |= top.trailing_repeating_mask
+            top.trailing_repeating_mask = top.entry_trailing_mask
+            top.out_nullable_mask |= top.trailing_nullable_mask
+            top.out_nullable_count = max(top.out_nullable_count, top.trailing_nullable_count)
+            top.trailing_nullable_mask = top.entry_nullable_mask
+            top.trailing_nullable_count = top.entry_nullable_count
+            top.group_paths_sum += top.branch_paths
+            if top.group_paths_sum > MAX_REGEX_BRANCH_PATHS:
                 raise PolicyEvaluationError(
                     f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
                 )
-            top["branch_paths"] = 1
-            top["has_alternation"] = True
+            top.branch_paths = 1
+            top.has_alternation = True
             i += 1
             continue
 
-        quant_detected = False
-        is_repeating_quant = False
-        is_nullable_quant = False
-        is_zero_count_quant = False
-        is_optional_single_quant = False
-        next_i = i + 1
-
+        quant: Optional[Tuple[int, bool, bool, bool, bool]] = None
         if ch in ("+", "*", "?"):
-            quant_detected = True
-            is_repeating_quant = ch in ("+", "*")
-            is_nullable_quant = ch in ("*", "?")
-            is_optional_single_quant = ch == "?"
-            if next_i < n and pattern[next_i] in ("?", "+"):
-                next_i += 1
+            next_i = i + 2 if (i + 1 < n and pattern[i + 1] in ("?", "+")) else i + 1
+            quant = (next_i, ch in ("+", "*"), ch in ("*", "?"), False, ch == "?")
         elif ch == "{":
             parsed_brace = _parse_brace_quantifier(pattern, i)
             if parsed_brace is not None:
@@ -1190,112 +1163,82 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                     )
                 if max_rep is not None and max_rep < min_rep:
                     raise PolicyEvaluationError("Regex quantifier max < min")
-                quant_detected = True
-                is_repeating_quant = (max_rep is None) or (max_rep > 1)
-                is_nullable_quant = min_rep == 0
-                is_zero_count_quant = max_rep == 0
-                is_optional_single_quant = min_rep == 0 and max_rep == 1
+                quant = (
+                    next_i,
+                    max_rep is None or max_rep > 1,
+                    min_rep == 0,
+                    max_rep == 0,
+                    min_rep == 0 and max_rep == 1,
+                )
 
-        if quant_detected:
+        if quant is not None:
+            next_i, is_repeating_quant, is_nullable_quant, is_zero_count_quant, is_optional_single_quant = quant
             total_quantifiers += 1
             if total_quantifiers > MAX_REGEX_TOTAL_QUANTIFIERS:
                 raise PolicyEvaluationError(
                     f"Regex quantifier count exceeds max ({MAX_REGEX_TOTAL_QUANTIFIERS}) for ReDoS safety"
                 )
-            if not top["pending_atom"] or top["pending_is_zero_width"]:
+            if not top.pending_atom or top.pending_is_zero_width:
                 raise PolicyEvaluationError(
                     "Quantifier applied to empty or zero-width assertion in regex pattern"
                 )
-            closed_grp = top["pending_closed_group"]
+            closed_grp = top.pending_closed_group
             # 若被量化的群組內部已含任意量詞，或含分支且受重複量詞修飾，立即視為潛在指數級回溯（ReDoS）
             if closed_grp is not None:
-                if closed_grp["has_quantifier"]:
-                    raise PolicyEvaluationError(
-                        "Nested regex quantifiers are disallowed for ReDoS safety"
-                    )
-                if closed_grp["has_alternation"] and is_repeating_quant:
-                    raise PolicyEvaluationError(
-                        "Repeated regex alternation groups are disallowed for ReDoS safety"
-                    )
-                atom_mask = 0 if is_zero_count_quant else closed_grp["total_mask"]
-                base_paths = closed_grp["group_paths"]
+                if closed_grp.has_quantifier:
+                    raise PolicyEvaluationError("Nested regex quantifiers are disallowed for ReDoS safety")
+                if closed_grp.has_alternation and is_repeating_quant:
+                    raise PolicyEvaluationError("Repeated regex alternation groups are disallowed for ReDoS safety")
+                atom_mask = 0 if is_zero_count_quant else closed_grp.total_mask
+                base_paths = closed_grp.group_paths
             else:
-                atom_mask = 0 if is_zero_count_quant else top["pending_atom_mask"]
+                atom_mask = 0 if is_zero_count_quant else top.pending_atom_mask
                 base_paths = 1
 
-            if is_zero_count_quant:
-                quant_paths = 1
-            elif is_optional_single_quant:
-                quant_paths = 1 + base_paths
-            elif not is_repeating_quant:
-                quant_paths = base_paths
-            else:
-                quant_paths = 1
+            quant_paths = (
+                1
+                if is_zero_count_quant or is_repeating_quant
+                else (1 + base_paths if is_optional_single_quant else base_paths)
+            )
             _multiply_branch_paths(top, quant_paths)
 
-            top["total_mask"] |= atom_mask
+            top.total_mask |= atom_mask
             if is_repeating_quant:
                 # 若前序重複量詞尚未被完全互斥的必填字元隔開（如 a*a*b、a*aa*b、.*x.*、\w+a\w+），一律拒絕
-                if top["trailing_repeating_mask"] != 0:
+                if top.trailing_repeating_mask != 0:
                     raise PolicyEvaluationError(
                         "Overlapping or adjacent repeating regex quantifiers are disallowed for ReDoS safety"
                     )
-                top["has_repeating"] = True
-                top["trailing_repeating_mask"] = atom_mask
+                top.has_repeating = True
+                top.trailing_repeating_mask = atom_mask
             elif not is_nullable_quant:
                 # {1} / {1,1} 等同單次必填原子，僅在所有分支皆與前序重複集合完全互斥時才可解除追蹤
-                if closed_grp is not None:
-                    top["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
-                    top["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
-                    top["trailing_nullable_count"] = closed_grp["out_nullable_count"]
-                else:
-                    if (
-                        top["trailing_repeating_mask"] != 0
-                        and (top["trailing_repeating_mask"] & atom_mask) == 0
-                    ):
-                        top["trailing_repeating_mask"] = 0
-                    if (
-                        top["trailing_nullable_mask"] != 0
-                        and (top["trailing_nullable_mask"] & atom_mask) == 0
-                    ):
-                        top["trailing_nullable_mask"] = 0
-                        top["trailing_nullable_count"] = 0
+                _apply_required_atom(top, closed_grp, atom_mask)
 
             # 追蹤連續可空量詞（如 a?a?a?...），避免指數級回溯（2^n）繞過 * / + 檢查
             if is_nullable_quant:
-                top["trailing_nullable_count"] += 1
-                top["trailing_nullable_mask"] |= atom_mask
-                if top["trailing_nullable_count"] > MAX_REGEX_TRAILING_NULLABLE:
+                top.trailing_nullable_count += 1
+                top.trailing_nullable_mask |= atom_mask
+                if top.trailing_nullable_count > MAX_REGEX_TRAILING_NULLABLE:
                     raise PolicyEvaluationError(
                         f"Excessive unseparated nullable regex quantifiers (> {MAX_REGEX_TRAILING_NULLABLE}) are disallowed for ReDoS safety"
                     )
 
-            top["has_quantifier"] = True
-            top["pending_atom"] = False
-            top["pending_atom_mask"] = 0
-            top["pending_is_zero_width"] = False
-            top["pending_closed_group"] = None
+            top.has_quantifier = True
+            _clear_pending(top)
             i = next_i
             continue
 
         _flush_pending(top)
-        top["pending_atom"] = True
         if ch in ("^", "$"):
-            top["pending_atom_mask"] = 0
-            top["pending_is_zero_width"] = True
+            _set_pending(top, 0, is_zw=True)
         elif ch == ".":
-            top["pending_atom_mask"] = (
-                _ALL_CHAR_BUCKETS
-                if top["dotall"]
-                else (_ALL_CHAR_BUCKETS ^ (1 << ord("\n")))
-            )
-            top["pending_is_zero_width"] = False
+            _set_pending(top, _ALL_CHAR_BUCKETS if top.dotall else (_ALL_CHAR_BUCKETS ^ (1 << ord("\n"))))
         else:
             lit_mask = _codepoint_bucket(ord(ch))
-            if top["ignorecase"]:
-                lit_mask = _fold_case_mask(lit_mask, top["ascii_only"])
-            top["pending_atom_mask"] = lit_mask
-            top["pending_is_zero_width"] = False
+            if top.ignorecase:
+                lit_mask = _fold_case_mask(lit_mask, top.ascii_only)
+            _set_pending(top, lit_mask)
         i += 1
 
     if len(stack) != 1:
@@ -1308,37 +1251,42 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
         raise PolicyEvaluationError(f"Invalid or unsafe regex pattern: {exc}") from exc
 
 
+_POLICY_SEQ_FIELDS = (
+    "denied_tools",
+    "ask_tools",
+    "allowed_tools",
+    "denied_input_patterns",
+    "ask_input_patterns",
+)
+_POLICY_SCALAR_FIELDS = (
+    "default_pre_tool_action",
+    "stop_action",
+    "post_tool_action",
+    "session_start_action",
+    "remediation_hint",
+)
+_POLICY_ALLOWED_FIELDS = frozenset(_POLICY_SEQ_FIELDS) | frozenset(_POLICY_SCALAR_FIELDS)
+_POLICY_ACTION_CHOICES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("default_pre_tool_action", ("noop", "allow", "deny", "ask")),
+    ("stop_action", ("stop", "noop")),
+    ("post_tool_action", ("noop", "allow", "deny", "stop")),
+    ("session_start_action", ("noop", "allow", "deny", "stop")),
+)
+
+
 def _validate_policy_and_compile(
     policy: Any,
 ) -> Tuple[HookPolicy, Tuple[Pattern[str], ...], Tuple[Pattern[str], ...]]:
     """驗證策略欄位並預先靜態檢查與編譯所有正則，任何異常由呼叫端 fail-closed。"""
-    allowed_fields = {
-        "default_pre_tool_action",
-        "denied_tools",
-        "ask_tools",
-        "allowed_tools",
-        "denied_input_patterns",
-        "ask_input_patterns",
-        "stop_action",
-        "post_tool_action",
-        "session_start_action",
-        "remediation_hint",
-    }
     if isinstance(policy, Mapping):
-        unknown_keys = set(policy.keys()) - allowed_fields
+        unknown_keys = set(policy.keys()) - _POLICY_ALLOWED_FIELDS
         if unknown_keys:
             raise PolicyEvaluationError(
                 f"Unknown policy fields: {', '.join(sorted(str(k) for k in unknown_keys))}"
             )
         kwargs: Dict[str, Any] = {}
         for k, v in policy.items():
-            if k in (
-                "denied_tools",
-                "ask_tools",
-                "allowed_tools",
-                "denied_input_patterns",
-                "ask_input_patterns",
-            ):
+            if k in _POLICY_SEQ_FIELDS:
                 if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
                     raise PolicyEvaluationError(f"Policy field '{k}' must be a sequence of strings")
                 kwargs[k] = tuple(v)
@@ -1353,33 +1301,10 @@ def _validate_policy_and_compile(
     else:
         raise PolicyEvaluationError("Policy must be a HookPolicy or mapping")
 
-    if not isinstance(policy_obj.default_pre_tool_action, str) or policy_obj.default_pre_tool_action not in (
-        "noop",
-        "allow",
-        "deny",
-        "ask",
-    ):
-        raise PolicyEvaluationError(
-            f"Invalid default_pre_tool_action: {policy_obj.default_pre_tool_action!r}"
-        )
-    if not isinstance(policy_obj.stop_action, str) or policy_obj.stop_action not in ("stop", "noop"):
-        raise PolicyEvaluationError(f"Invalid stop_action: {policy_obj.stop_action!r}")
-    if not isinstance(policy_obj.post_tool_action, str) or policy_obj.post_tool_action not in (
-        "noop",
-        "allow",
-        "deny",
-        "stop",
-    ):
-        raise PolicyEvaluationError(f"Invalid post_tool_action: {policy_obj.post_tool_action!r}")
-    if not isinstance(policy_obj.session_start_action, str) or policy_obj.session_start_action not in (
-        "noop",
-        "allow",
-        "deny",
-        "stop",
-    ):
-        raise PolicyEvaluationError(
-            f"Invalid session_start_action: {policy_obj.session_start_action!r}"
-        )
+    for field_name, allowed in _POLICY_ACTION_CHOICES:
+        val = getattr(policy_obj, field_name)
+        if not isinstance(val, str) or val not in allowed:
+            raise PolicyEvaluationError(f"Invalid {field_name}: {val!r}")
     if not isinstance(policy_obj.remediation_hint, str):
         raise PolicyEvaluationError("remediation_hint must be a string")
 
@@ -1450,22 +1375,6 @@ BUILTIN_POLICY_PRESETS: Dict[str, HookPolicy] = {
         remediation_hint="Read-only audit preset active: use read/search inspection tools without mutating files or running commands.",
     ),
 }
-
-_POLICY_SEQ_FIELDS = (
-    "denied_tools",
-    "ask_tools",
-    "allowed_tools",
-    "denied_input_patterns",
-    "ask_input_patterns",
-)
-_POLICY_SCALAR_FIELDS = (
-    "default_pre_tool_action",
-    "stop_action",
-    "post_tool_action",
-    "session_start_action",
-    "remediation_hint",
-)
-
 
 def _dedupe_tuple(items: Sequence[str]) -> Tuple[str, ...]:
     seen: set[str] = set()
@@ -1881,6 +1790,17 @@ def _format_decision_message(decision: HookDecision) -> str:
     return reason or remediation
 
 
+def _pretool_specific(decision_val: str, reason: str = "") -> Dict[str, Any]:
+    """建構 Claude Code / Codex CLI 共用的 PreToolUse hookSpecificOutput 封包。"""
+    inner: Dict[str, Any] = {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": decision_val,
+    }
+    if reason:
+        inner["permissionDecisionReason"] = reason
+    return {"hookSpecificOutput": inner}
+
+
 def render_host_response(
     host: str,
     event: Union[NormalizedHookEvent, str],
@@ -1917,19 +1837,16 @@ def render_host_response(
 
     action = decision.action
     msg = _format_decision_message(decision)
+    fail_exit = 2 if decision.fail_closed else 0
 
     # 1. Antigravity：嚴格 protojson，禁止輸出任何未定義欄位；Stop 永遠輸出 {"decision":"stop"}
     if validated_host == "antigravity":
         if canonical_event == "Stop":
             # 不變量：無論決策為何，Antigravity Stop 永遠只輸出 {"decision":"stop"}，杜絕 parse error 與無窮迴圈
             return (0, {"decision": "stop"})
-        if canonical_event == "SessionStart":
+        if canonical_event in ("SessionStart", "PostToolUse") or action in ("allow", "noop"):
             return (0, {})
-        if canonical_event == "PostToolUse":
-            return (0, {})
-        # PreToolUse：allow/noop 採空物件放行；deny/stop/ask（降級為 deny）皆以 exit 2 + 精簡 protojson 阻斷
-        if action in ("allow", "noop"):
-            return (0, {})
+        # PreToolUse：deny/stop/ask（降級為 deny）皆以 exit 2 + 精簡 protojson 阻斷
         return (2, {"decision": "deny"})
 
     # 2. Claude Code：唯一原生支援 PreToolUse permissionDecision="ask" 與 continue=false 的宿主
@@ -1951,56 +1868,18 @@ def render_host_response(
         if action == "noop":
             return (0, {})
         if action == "allow":
-            out: Dict[str, Any] = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                }
-            }
-            if msg:
-                out["hookSpecificOutput"]["permissionDecisionReason"] = msg
-            return (0, out)
+            return (0, _pretool_specific("allow", msg))
         if action == "ask":
-            return (
-                0,
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": msg or "User confirmation required.",
-                    }
-                },
-            )
+            return (0, _pretool_specific("ask", msg or "User confirmation required."))
         if action == "stop":
-            return (
-                2 if decision.fail_closed else 0,
-                {
-                    "continue": False,
-                    "stopReason": msg or "Execution halted by PreToolUse policy.",
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": msg or "Execution halted by PreToolUse policy.",
-                    },
-                },
-            )
-        return (
-            2 if decision.fail_closed else 0,
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": msg or "Tool call denied by policy.",
-                }
-            },
-        )
+            stop_msg = msg or "Execution halted by PreToolUse policy."
+            return (fail_exit, {"continue": False, "stopReason": stop_msg, **_pretool_specific("deny", stop_msg)})
+        return (fail_exit, _pretool_specific("deny", msg or "Tool call denied by policy."))
 
     # 3. Codex CLI：不支援 PreToolUse ask 或 continue:false，一律安全降級為 exit 2 + deny 防止 fail-open
     if validated_host == "codex":
-        if canonical_event == "Stop":
-            return (0, {})
-        if canonical_event == "SessionStart":
-            # Codex CLI SessionStart 可用性視版本而定且不可靠阻斷；採安全 noop 降級，強制規則應掛載於 PreToolUse
+        if canonical_event in ("Stop", "SessionStart"):
+            # Codex CLI SessionStart 不可靠阻斷；採安全 noop 降級，強制規則應掛載於 PreToolUse
             return (0, {})
         if canonical_event == "PostToolUse":
             if action == "deny":
@@ -2010,15 +1889,7 @@ def render_host_response(
         if action == "noop":
             return (0, {})
         if action == "allow":
-            out = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                }
-            }
-            if msg:
-                out["hookSpecificOutput"]["permissionDecisionReason"] = msg
-            return (0, out)
+            return (0, _pretool_specific("allow", msg))
         # deny / ask（不支援，fail-closed 降級為 deny）/ stop（不支援 continue:false，降級為 deny）一律 exit 2 阻斷
         degraded_note = msg or "Tool call denied by policy."
         if action == "ask":
@@ -2029,23 +1900,14 @@ def render_host_response(
             degraded_note = _sanitize_text(
                 f"Codex CLI does not support PreToolUse 'continue:false'; degraded fail-closed to deny. {degraded_note}"
             )
-        return (
-            2,
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": degraded_note,
-                }
-            },
-        )
+        return (2, _pretool_specific("deny", degraded_note))
 
     # 4. Gemini CLI：BeforeTool / AfterTool / AfterAgent / SessionStart 頂層 decision 格式
     if canonical_event == "Stop":
         # Gemini AfterAgent：回傳 {"decision":"allow"} 允許結束；回傳 deny 會強制重試造成無窮迴圈
         return (0, {"decision": "allow"})
     if canonical_event == "SessionStart":
-        # Gemini CLI SessionStart 無法阻斷啟動（會忽略 continue:false / decision）；一律明確降級為 (0, {}) noop，強制檢查應掛載於 BeforeTool
+        # Gemini CLI SessionStart 無法阻斷啟動（會忽略 continue:false / decision）；一律明確降級為 (0, {}) noop
         return (0, {})
     if canonical_event == "PostToolUse":
         if action == "deny":
@@ -2057,24 +1919,14 @@ def render_host_response(
     if action == "noop":
         return (0, {})
     if action == "allow":
-        payload: Dict[str, Any] = {"decision": "allow"}
-        if msg:
-            payload["reason"] = msg
-        return (0, payload)
-    if action == "ask":
+        return (0, {"decision": "allow", **({"reason": msg} if msg else {})})
+    if action in ("ask", "stop"):
+        fallback = "User confirmation required." if action == "ask" else "Execution halted by policy."
         degraded_note = _sanitize_text(
-            f"Gemini CLI BeforeTool 'ask' degraded fail-closed to deny. {msg or 'User confirmation required.'}"
+            f"Gemini CLI BeforeTool '{action}' degraded fail-closed to deny. {msg or fallback}"
         )
         return (2, {"decision": "deny", "reason": degraded_note})
-    if action == "stop":
-        degraded_note = _sanitize_text(
-            f"Gemini CLI BeforeTool 'stop' degraded fail-closed to deny. {msg or 'Execution halted by policy.'}"
-        )
-        return (2, {"decision": "deny", "reason": degraded_note})
-    return (
-        2 if decision.fail_closed else 0,
-        {"decision": "deny", "reason": msg or "Tool call denied by policy."},
-    )
+    return (fail_exit, {"decision": "deny", "reason": msg or "Tool call denied by policy."})
 
 
 def resolve_fallback_event(host: str, event_arg: Optional[str]) -> str:
@@ -2216,6 +2068,15 @@ def _emit_wire_json(payload: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _emit_fail_closed(host: str, event: str, reason: str, *, rule_id: str) -> int:
+    """統一輸出 fail-closed wire JSON 與 stderr 診斷訊息，消除 CLI 錯誤路徑重複樣板。"""
+    decision = _fail_closed_decision(event, reason, rule_id=rule_id)
+    code, payload = render_host_response(host, event, decision)
+    _emit_wire_json(payload)
+    sys.stderr.write(_format_decision_message(decision) + "\n")
+    return code
+
+
 def _emit_cli_fallback_on_error(
     raw_argv: Sequence[str],
     reason: str,
@@ -2234,11 +2095,7 @@ def _emit_cli_fallback_on_error(
     except HookAdapterError:
         fallback_event = "PreToolUse"
 
-    decision = _fail_closed_decision(fallback_event, reason, rule_id=rule_id)
-    code, payload = render_host_response(raw_host, fallback_event, decision)
-    _emit_wire_json(payload)
-    sys.stderr.write(_format_decision_message(decision) + "\n")
-    return code
+    return _emit_fail_closed(raw_host, fallback_event, reason, rule_id=rule_id)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -2338,40 +2195,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             safe_fallback = resolve_fallback_event(args.host, args.event)
         except HookAdapterError as exc:
-            decision = _fail_closed_decision(
+            return _emit_fail_closed(
+                args.host,
                 "PreToolUse",
                 f"Invalid --event argument: {exc}",
                 rule_id="fail_closed_invalid_fallback_event",
             )
-            code, payload = render_host_response(args.host, "PreToolUse", decision)
-            _emit_wire_json(payload)
-            sys.stderr.write(_format_decision_message(decision) + "\n")
-            return code
 
         if args.max_bytes <= 0 or args.max_bytes > MAX_PAYLOAD_BYTES:
-            decision = _fail_closed_decision(
+            return _emit_fail_closed(
+                args.host,
                 safe_fallback,
                 f"--max-bytes must be between 1 and {MAX_PAYLOAD_BYTES}.",
                 rule_id="fail_closed_invalid_max_bytes",
             )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
-            _emit_wire_json(payload)
-            sys.stderr.write(_format_decision_message(decision) + "\n")
-            return code
 
         try:
             raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
         except HookAdapterError as exc:
-            decision = _fail_closed_decision(
+            return _emit_fail_closed(
+                args.host,
                 safe_fallback,
                 f"Hook stdin rejected fail-closed: {exc}",
                 rule_id="fail_closed_bounded_read",
             )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
-            _emit_wire_json(payload)
-            if code != 0 or decision.fail_closed:
-                sys.stderr.write(_format_decision_message(decision) + "\n")
-            return code
 
         try:
             policy = get_builtin_policy_preset(args.preset) if args.preset else HookPolicy()
@@ -2401,16 +2248,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.event is None
                 else safe_fallback
             )
-            decision = _fail_closed_decision(
+            return _emit_fail_closed(
+                args.host,
                 error_event,
                 f"Hook policy load failed closed: {exc}",
                 rule_id="fail_closed_policy_load",
             )
-            code, payload = render_host_response(args.host, error_event, decision)
-            _emit_wire_json(payload)
-            if code != 0 or decision.fail_closed:
-                sys.stderr.write(_format_decision_message(decision) + "\n")
-            return code
 
         code, payload, decision = process_hook_bytes(
             args.host,

@@ -244,13 +244,11 @@ def _get_rp_module(rp_mod: Any = None) -> Any:
 
 
 def _md_inline_code(text: str) -> str:
-    """自動依內文反引號長度調整 Markdown inline code 圍欄，防止惡意 CID 或路徑破壞排版。"""
+    """重用 resume_paused._md_inline_code 並先清除控制／BiDi／surrogate 字元，防止惡意 CID 或路徑破壞排版。"""
     clean = _CONTROL_OR_WS_RE.sub(" ", str(text or "")).strip()
-    runs = [len(m.group(0)) for m in re.finditer(r"`+", clean)]
-    fence = "`" * ((max(runs) if runs else 0) + 1)
-    if not clean or clean.startswith("`") or clean.endswith("`"):
-        return f"{fence} {clean} {fence}"
-    return f"{fence}{clean}{fence}"
+    if not clean:
+        return "`  `"
+    return _get_rp_module()._md_inline_code(clean)
 
 
 def _format_iso_utc(epoch: float) -> str:
@@ -378,8 +376,10 @@ def _is_contained_under(root_dir: str, target_path: str) -> bool:
         return False
 
 
-def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[bytes], bool]:
-    """以 O_NOFOLLOW | O_NONBLOCK 開啟並驗證為一般檔案後恢復阻塞模式再進行有界讀取，阻擋 symlink 追蹤與 FIFO 阻塞。"""
+def _read_regular_file(
+    path: str, max_bytes: int, *, from_tail: bool = False
+) -> Tuple[Optional[bytes], bool]:
+    """以 O_NOFOLLOW | O_NONBLOCK 驗證一般檔案後恢復阻塞並執行有界讀取（支援檔頭或檔尾 16 MiB 視窗）。"""
     if not path or max_bytes < 0:
         return None, False
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -389,7 +389,7 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
         return None, False
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
             return None, False
         set_blocking = getattr(os, "set_blocking", None)
         if set_blocking is not None:
@@ -398,6 +398,22 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
             except OSError:
                 pass
         chunks: List[bytes] = []
+        if from_tail:
+            truncated = st.st_size > max_bytes
+            if truncated:
+                os.lseek(fd, max(0, st.st_size - max_bytes), os.SEEK_SET)
+            remaining = max_bytes
+            while remaining > 0:
+                part = os.read(fd, min(65536, remaining))
+                if not part:
+                    break
+                remaining -= len(part)
+                chunks.append(part)
+            data = b"".join(chunks)
+            if truncated:
+                nl = data.find(b"\n")
+                data = data[nl + 1 :] if nl != -1 else b""
+            return data, truncated
         total = 0
         limit = max_bytes + 1
         while total < limit:
@@ -419,48 +435,27 @@ def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[byte
             pass
 
 
+def _read_regular_file_bounded(path: str, max_bytes: int) -> Tuple[Optional[bytes], bool]:
+    return _read_regular_file(path, max_bytes, from_tail=False)
+
+
 def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional[bytes], bool]:
-    """
-    以 O_NOFOLLOW | O_NONBLOCK 驗證為一般檔案後恢復阻塞模式，並從檔尾 seek 讀取最多 max_bytes。
-    原因：對齊 radar_transcript.inspect_transcript() 的 16 MiB 尾端視窗，確保超過 4 MiB 的長對話
-    仍以最新尾端事件分類，且丟棄 seek 造成的半行截斷以免誤判首筆 JSON 損毀。
-    """
-    if not path or max_bytes < 0:
-        return None, False
+    return _read_regular_file(path, max_bytes, from_tail=True)
+
+
+def _is_safe_regular_file(path_str: str) -> bool:
+    """驗證路徑為非 symlink 之一般檔案，阻擋 FIFO 阻塞與 symlink 追蹤。"""
+    if not path_str:
+        return False
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path_str, flags)
     except (OSError, ValueError):
-        return None, False
+        return False
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
-            return None, False
-        set_blocking = getattr(os, "set_blocking", None)
-        if set_blocking is not None:
-            try:
-                set_blocking(fd, True)
-            except OSError:
-                pass
-        skip_partial = False
-        if st.st_size > max_bytes:
-            os.lseek(fd, max(0, st.st_size - max_bytes), os.SEEK_SET)
-            skip_partial = True
-        chunks: List[bytes] = []
-        remaining = max_bytes
-        while remaining > 0:
-            part = os.read(fd, min(65536, remaining))
-            if not part:
-                break
-            remaining -= len(part)
-            chunks.append(part)
-        data = b"".join(chunks)
-        if skip_partial:
-            nl = data.find(b"\n")
-            data = data[nl + 1 :] if nl != -1 else b""
-        return data, skip_partial
+        return stat.S_ISREG(os.fstat(fd).st_mode)
     except OSError:
-        return None, False
+        return False
     finally:
         try:
             os.close(fd)
@@ -469,160 +464,33 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
 
 
 def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
-    """以 realpath 非 symlink 包含檢查搭配有界 O_NOFOLLOW 尾端讀取解析 TranscriptSummary，對齊 --scan 16 MiB 視窗。"""
-    ts_cls = getattr(rp_mod, "TranscriptSummary", None)
-    summary = ts_cls() if ts_cls is not None else rp_mod.inspect_transcript(brain_dir, "__invalid_cid__")
+    """重用 radar_transcript.inspect_transcript 單一來源（含路徑穿越、symlink 防護與 16 MiB 尾端視窗）。"""
     if not _safe_cid_component(cid):
-        return summary
-    tf = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
-    if not _is_contained_under(brain_dir, tf):
-        return summary
-    raw_bytes, _ = _read_regular_file_tail_bounded(tf, _MAX_TRANSCRIPT_BYTES)
-    if raw_bytes is None:
-        return summary
-    summary.exists = True
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-    summary.step_count = len(lines)
-    extract_fn = getattr(rp_mod, "extract_user_request_body", None)
-    for raw in lines:
-        if not raw.strip():
-            continue
-        try:
-            obj = json.loads(raw)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(obj, dict):
-            continue
-        tp = str(obj.get("type") or "")
-        if tp == "PLANNER_RESPONSE":
-            summary.planner_count += 1
-            if obj.get("model"):
-                summary.last_model = str(obj["model"])
-        elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = rp_mod.parse_iso_epoch(str(obj.get("created_at") or ""))
-            if ts >= summary.last_user_epoch:
-                summary.last_user_epoch = ts
-                raw_content = str(obj.get("content") or "")
-                summary.last_user_text = extract_fn(raw_content) if extract_fn is not None else raw_content
-        summary.last_type = tp
-        summary.last_status = str(obj.get("status") or "")
-        summary.last_content = str(obj.get("content") or "")
-    return summary
+        ts_cls = getattr(rp_mod, "TranscriptSummary", None)
+        return ts_cls() if ts_cls is not None else rp_mod.inspect_transcript(brain_dir, "__invalid_cid__")
+    return rp_mod.inspect_transcript(brain_dir, cid, max_scan_bytes=_MAX_TRANSCRIPT_BYTES)
 
 
 def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
-    """以有界 O_NOFOLLOW | O_NONBLOCK 讀取 .bindings/.relays/.operations，並清除拒絕存取之 snapshot_path/anchor_path 以防 classify_leaf_session 分裂。"""
+    """重用 radar_transcript.load_anchor_store，額外阻擋根目錄 symlink 並中和非一般檔案的 snapshot_path/anchor_path。"""
     store_cls = getattr(rp_mod, "AnchorLineageStore", None)
-    if store_cls is None:
-        return rp_mod.load_anchor_store(os.path.join(anc_dir, "__nonexistent__"))
-    store = store_cls()
     if not os.path.isdir(anc_dir) or os.path.islink(anc_dir):
-        return store
-    store.available = True
-    max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
+        return store_cls() if store_cls is not None else rp_mod.load_anchor_store(os.path.join(anc_dir, "__nonexistent__"))
+    store = rp_mod.load_anchor_store(anc_dir)
 
-    def _is_safe_anchor_file(path_str: str) -> bool:
-        if not path_str:
-            return False
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(path_str, flags)
-        except (OSError, ValueError):
-            return False
-        try:
-            return stat.S_ISREG(os.fstat(fd).st_mode)
-        except OSError:
-            return False
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    def _sanitize_relay(rel: Dict[str, Any]) -> Dict[str, Any]:
+        # 中和 symlink / FIFO / 非一般檔案的 anchor 路徑，確保 classify_leaf_session 與 _inspect_anchor_section5_meta 行為一致
+        sanitized = dict(rel)
+        for path_key in ("snapshot_path", "anchor_path"):
+            cand_p = str(sanitized.get(path_key) or "")
+            if cand_p and not _is_safe_regular_file(cand_p):
+                sanitized[path_key] = ""
+        return sanitized
 
-    bindings_dir = os.path.join(anc_dir, ".bindings")
-    if os.path.isdir(bindings_dir) and _is_contained_under(anc_dir, bindings_dir):
-        for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
-            if not _is_contained_under(anc_dir, fp):
-                continue
-            raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
-            if raw_bytes is None or truncated:
-                continue
-            try:
-                b = json.loads(raw_bytes.decode("utf-8"))
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(b, dict):
-                continue
-            op_id = str(b.get("operation_id") or "").strip()
-            if op_id:
-                store.bindings_by_op[op_id] = b
-
-    completed_ops: Set[Tuple[str, str]] = set()
-    relays_dir = os.path.join(anc_dir, ".relays")
-    if os.path.isdir(relays_dir) and _is_contained_under(anc_dir, relays_dir):
-        for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
-            if not _is_contained_under(anc_dir, fp):
-                continue
-            raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
-            if raw_bytes is None or truncated:
-                continue
-            try:
-                r = json.loads(raw_bytes.decode("utf-8"))
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(r, dict):
-                continue
-            src = _as_valid_cid(r.get("source_cid"))
-            dst = _as_valid_cid(r.get("spawned_cid"))
-            op_id = str(r.get("operation_id") or "").strip()
-            rel_ts = rp_mod._finite_epoch(r.get("created_at"))
-            if src and dst and src == dst:
-                continue
-            # 中和 symlink / FIFO / 非一般檔案的 anchor 路徑，確保 classify_leaf_session 與 _inspect_anchor_section5_meta 行為一致
-            sanitized_r = dict(r)
-            for path_key in ("snapshot_path", "anchor_path"):
-                cand_p = str(sanitized_r.get(path_key) or "")
-                if cand_p and not _is_safe_anchor_file(cand_p):
-                    sanitized_r[path_key] = ""
-            if src:
-                store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
-            if dst and rel_ts > 0:
-                prev = store.incoming_by_spawned.get(dst)
-                if not prev or rel_ts >= rp_mod._finite_epoch(prev.get("created_at")):
-                    store.incoming_by_spawned[dst] = sanitized_r
-                if src and op_id:
-                    completed_ops.add((src, op_id))
-
-    ops_dir = os.path.join(anc_dir, ".operations")
-    if os.path.isdir(ops_dir) and _is_contained_under(anc_dir, ops_dir):
-        for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
-            if not _is_contained_under(anc_dir, fp):
-                continue
-            raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
-            if raw_bytes is None or truncated:
-                continue
-            try:
-                op = json.loads(raw_bytes.decode("utf-8"))
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(op, dict):
-                continue
-            src = _as_valid_cid(op.get("source_cid"))
-            phase = str(op.get("phase") or "").strip()
-            op_id = str(op.get("operation_id") or "").strip()
-            if src and op_id and (src, op_id) in completed_ops:
-                continue
-            if src and phase in {"writing", "prepared", "dispatching", "created"}:
-                prev_op = store.pending_ops_by_source.get(src)
-                op_ts = rp_mod._finite_epoch(op.get("updated_at") or op.get("created_at"))
-                prev_ts = (
-                    rp_mod._finite_epoch(prev_op.get("updated_at") or prev_op.get("created_at"))
-                    if prev_op
-                    else 0.0
-                )
-                if prev_op is None or op_ts >= prev_ts:
-                    store.pending_ops_by_source[src] = op
-
+    for src, rels in list(store.outgoing_by_source.items()):
+        store.outgoing_by_source[src] = [_sanitize_relay(r) for r in rels]
+    for dst, rel in list(store.incoming_by_spawned.items()):
+        store.incoming_by_spawned[dst] = _sanitize_relay(rel)
     return store
 
 
@@ -653,30 +521,29 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
     by_type: Dict[str, int] = {}
     try:
         for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
-            if True:
-                counts["total_lines"] += 1
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except (ValueError, RecursionError):
-                    counts["malformed_lines"] += 1
-                    continue
-                if not isinstance(obj, dict):
-                    counts["malformed_lines"] += 1
-                    continue
-                counts["valid_events"] += 1
-                tp = sanitize_diagnostic_text(obj.get("type") or "UNKNOWN", 40) or "UNKNOWN"
-                by_type[tp] = by_type.get(tp, 0) + 1
-                if tp == "PLANNER_RESPONSE":
-                    counts["planner_response_count"] += 1
-                elif tp == "USER_INPUT":
-                    counts["user_input_count"] += 1
-                    if obj.get("source") == "USER_EXPLICIT":
-                        counts["user_explicit_count"] += 1
-                else:
-                    counts["other_event_count"] += 1
+            counts["total_lines"] += 1
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except (ValueError, RecursionError):
+                counts["malformed_lines"] += 1
+                continue
+            if not isinstance(obj, dict):
+                counts["malformed_lines"] += 1
+                continue
+            counts["valid_events"] += 1
+            tp = sanitize_diagnostic_text(obj.get("type") or "UNKNOWN", 40) or "UNKNOWN"
+            by_type[tp] = by_type.get(tp, 0) + 1
+            if tp == "PLANNER_RESPONSE":
+                counts["planner_response_count"] += 1
+            elif tp == "USER_INPUT":
+                counts["user_input_count"] += 1
+                if obj.get("source") == "USER_EXPLICIT":
+                    counts["user_explicit_count"] += 1
+            else:
+                counts["other_event_count"] += 1
     except ValueError:
         return counts
     counts["by_type"] = dict(sorted(by_type.items()))
@@ -801,7 +668,7 @@ def _identify_waiting_rule(rp_mod: Any, choice_block: str, cleaned_last_line: st
 
 
 def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """以單次 O_NOFOLLOW | O_NONBLOCK 有界讀取解析交接筆記第五節，防止 symlink 追蹤、FIFO 阻塞與重複開檔。"""
+    """重用 radar_transcript.read_anchor_section5 以 O_NOFOLLOW | O_NONBLOCK 單次有界讀取第五節，避免重複實作與分類分裂。"""
     meta: Dict[str, Any] = {
         "source_key": "none",
         "truncated_fail_closed": False,
@@ -811,53 +678,21 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
     }
     if not isinstance(incoming_relay, dict):
         return meta
-    max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
-    truncated_sentinel = str(getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)"))
-    sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
-    sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files|touched|changed|items|tests)"))
-    extract_sec5_fn = getattr(rp_mod, "extract_anchor_section5", None)
+    truncated_sentinel = str(
+        getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)")
+    )
+    read_sec5_fn = getattr(rp_mod, "read_anchor_section5", None)
+    if read_sec5_fn is None:
+        from radar_transcript import read_anchor_section5 as read_sec5_fn  # noqa: WPS433
     for key in ("snapshot_path", "anchor_path"):
         path = str(incoming_relay.get(key) or "")
         if not path:
             continue
-        raw_bytes, truncated = _read_regular_file_bounded(path, max_bytes)
-        if raw_bytes is None:
+        sec5 = read_sec5_fn({key: path})
+        if not sec5:
             continue
         meta["source_key"] = key
-        if truncated:
-            meta["truncated_fail_closed"] = True
-            meta["has_content"] = True
-            meta["_raw_section5"] = truncated_sentinel
-            meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
-            break
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        # 字元數上限與 resume_paused.read_anchor_section5 對齊
-        if len(raw_text) > max_bytes:
-            meta["truncated_fail_closed"] = True
-            meta["has_content"] = True
-            meta["_raw_section5"] = truncated_sentinel
-            meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
-            break
-        # 共用 radar_transcript.extract_anchor_section5 以保留前段未閉合圍欄上下文，防止分類與診斷軌跡分裂
-        if extract_sec5_fn is not None:
-            sec5 = extract_sec5_fn(
-                raw_text,
-                strip_fenced_fn=rp_mod._strip_fenced_code,
-                heading_re=sec5_heading_re,
-                count_words=sec5_count_words,
-            )
-        else:
-            from radar_transcript import extract_anchor_section5 as _fallback_extract_sec5
-
-            sec5 = _fallback_extract_sec5(
-                raw_text,
-                strip_fenced_fn=rp_mod._strip_fenced_code,
-                heading_re=sec5_heading_re,
-                count_words=sec5_count_words,
-            )
-        if not sec5:
-            meta["source_key"] = "none"
-            continue
+        meta["truncated_fail_closed"] = sec5 == truncated_sentinel
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
@@ -1582,6 +1417,27 @@ def _resolve_explain_target(
     return matched[0]
 
 
+_LEAF_TRACE_RULES: Tuple[Tuple[int, str], ...] = (
+    (1, "RUNNING (runState check)"),
+    (2, "PAUSED_PENDING_RELAY (.operations pending relay check)"),
+    (3, "PAUSED_UNSTARTED & Anchor Section-5 Gate"),
+    (4, "PAUSED_INTERRUPTED (final PLANNER_RESPONSE:DONE check)"),
+    (5, "BLOCKED_GATE (safety/review gate regex)"),
+    (6, "WAITING_USER vs DONE (choice/question check)"),
+)
+
+
+def _append_skipped_steps(
+    steps: List[Dict[str, Any]],
+    from_step: int,
+    detail: str = "Short-circuited by earlier MATCH",
+) -> None:
+    """補齊短路後的剩餘規則步驟為 SKIP，消除重複步驟清單常數。"""
+    for idx, rule_name in _LEAF_TRACE_RULES:
+        if idx >= from_step:
+            steps.append({"step": idx, "rule": rule_name, "verdict": "SKIP", "detail": detail})
+
+
 def _build_leaf_rule_trace(
     rp_mod: Any,
     node: _DiagnosticNode,
@@ -1617,14 +1473,7 @@ def _build_leaf_rule_trace(
     else:
         s0_verdict = "PASS"
         s0_detail = "Active non-superseded leaf session enters 6-state classifier"
-    steps.append(
-        {
-            "step": 0,
-            "rule": "lifecycle_and_supersession_filter",
-            "verdict": s0_verdict,
-            "detail": s0_detail,
-        }
-    )
+    steps.append({"step": 0, "rule": "lifecycle_and_supersession_filter", "verdict": s0_verdict, "detail": s0_detail})
 
     incoming_relay = node.leaf_item.incoming_relay
     incoming_binding = node.leaf_item.incoming_binding
@@ -1641,21 +1490,15 @@ def _build_leaf_rule_trace(
     steps.append(
         {
             "step": 1,
-            "rule": "RUNNING (runState check)",
+            "rule": _LEAF_TRACE_RULES[0][1],
             "verdict": "MATCH" if r1_hit else "PASS",
-            "detail": f"runState={sanitize_diagnostic_text(node.run_state, 64)}" + (" (malformed RPC payload)" if node.malformed_rpc else ""),
+            "detail": f"runState={sanitize_diagnostic_text(node.run_state, 64)}"
+            + (" (malformed RPC payload)" if node.malformed_rpc else ""),
         }
     )
     if r1_hit:
         matched_rule_summary.update({"rule_id": "active_run_state", "source": "rpc_state"})
-        for skipped_idx, skipped_name in (
-            (2, "PAUSED_PENDING_RELAY (.operations pending relay check)"),
-            (3, "PAUSED_UNSTARTED & Anchor Section-5 Gate"),
-            (4, "PAUSED_INTERRUPTED (final PLANNER_RESPONSE:DONE check)"),
-            (5, "BLOCKED_GATE (safety/review gate regex)"),
-            (6, "WAITING_USER vs DONE (choice/question check)"),
-        ):
-            steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
+        _append_skipped_steps(steps, 2)
         return steps, sec5_meta, matched_rule_summary
 
     # Step 2: PAUSED_PENDING_RELAY (.operations)
@@ -1666,80 +1509,58 @@ def _build_leaf_rule_trace(
         steps.append(
             {
                 "step": 2,
-                "rule": "PAUSED_PENDING_RELAY (.operations pending relay check)",
+                "rule": _LEAF_TRACE_RULES[1][1],
                 "verdict": "MATCH",
                 "detail": f"Incomplete .operations transaction found (phase={phase}, operation_id={op_id})",
             }
         )
         matched_rule_summary.update({"rule_id": f"pending_op_phase_{phase or 'unknown'}", "source": "operations_journal"})
-        for skipped_idx, skipped_name in (
-            (3, "PAUSED_UNSTARTED & Anchor Section-5 Gate"),
-            (4, "PAUSED_INTERRUPTED (final PLANNER_RESPONSE:DONE check)"),
-            (5, "BLOCKED_GATE (safety/review gate regex)"),
-            (6, "WAITING_USER vs DONE (choice/question check)"),
-        ):
-            steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
+        _append_skipped_steps(steps, 3)
         return steps, sec5_meta, matched_rule_summary
 
     steps.append(
         {
             "step": 2,
-            "rule": "PAUSED_PENDING_RELAY (.operations pending relay check)",
+            "rule": _LEAF_TRACE_RULES[1][1],
             "verdict": "PASS",
             "detail": "No incomplete .operations entry for source CID",
         }
     )
 
-    # Step 3: PAUSED_UNSTARTED + Section-5 Gate Inspection
-    unconsumed_binding = bool(
-        incoming_binding
-        and incoming_binding.get("delivery_state") != "acknowledged"
-        and not incoming_binding.get("consumed_at")
-    )
-    enter_unstarted = bool(
-        (unconsumed_binding and ts_info.planner_count == 0)
-        or (incoming_relay and ts_info.planner_count == 0)
-        or (not ts_info.exists)
-        or (ts_info.step_count > 0 and ts_info.planner_count == 0)
-    )
+    # Step 3: PAUSED_UNSTARTED + Section-5 Gate Inspection（共用 resume_paused._is_unstarted_leaf 與 classify_anchor_section5）
+    enter_unstarted, unconsumed_binding = rp_mod._is_unstarted_leaf(ts_info, incoming_relay, incoming_binding)
     if enter_unstarted:
         raw_sec5 = sec5_meta.get("_raw_section5", "")
         s3_rule_id = "unstarted_no_planner_steps"
         s3_excerpt = ""
         s3_source = "transcript_unstarted"
-        if raw_sec5:
-            s3_source = "anchor_section5"
-            eof_sec5 = rp_mod.parse_eof_state_contract(raw_sec5)
-            if eof_sec5 is not None:
-                s3_rule_id = f"section5_eof_contract_{eof_sec5.state.lower()}"
-                s3_excerpt = sanitize_diagnostic_text(
-                    eof_sec5.gate or eof_sec5.reason or eof_sec5.state,
-                    MAX_EXCERPT_CHARS,
-                )
-                s3_source = "eof_contract"
-            else:
-                sec5_non_fenced = rp_mod._strip_fenced_code(raw_sec5)
+        sec5_cls = rp_mod.classify_anchor_section5(raw_sec5) if raw_sec5 else None
+        if sec5_cls is not None:
+            sec5_cat, _, sec5_src, _ = sec5_cls
+            s3_source = sec5_src
+            if sec5_src == "eof_contract":
+                eof_sec5 = rp_mod.parse_eof_state_contract(raw_sec5)
+                if eof_sec5 is not None:
+                    s3_rule_id = f"section5_eof_contract_{eof_sec5.state.lower()}"
+                    s3_excerpt = sanitize_diagnostic_text(
+                        eof_sec5.gate or eof_sec5.reason or eof_sec5.state,
+                        MAX_EXCERPT_CHARS,
+                    )
+            elif sec5_cat == "BLOCKED_GATE":
+                g_rule, g_exc = _identify_gate_rule(rp_mod, rp_mod._strip_fenced_code(raw_sec5))
+                s3_rule_id = f"section5_{g_rule}"
+                s3_excerpt = g_exc
+            elif sec5_cat == "WAITING_USER":
                 sec5_clean = rp_mod._strip_fenced_and_inline_code(raw_sec5)
-                sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
-                sec5_last_line = (
-                    re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
-                )
-                if rp_mod.matches_gate_pattern(sec5_non_fenced):
-                    g_rule, g_exc = _identify_gate_rule(rp_mod, sec5_non_fenced)
-                    s3_rule_id = f"section5_{g_rule}"
-                    s3_excerpt = g_exc
-                elif rp_mod._USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
-                    w_rule, w_exc = _identify_waiting_rule(rp_mod, sec5_clean, sec5_last_line)
-                    s3_rule_id = f"section5_{w_rule}"
-                    s3_excerpt = w_exc
-                else:
-                    sec5_for_neg = rp_mod._IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-                    m_done = rp_mod._IDLE_COMPLETED_PATTERNS.search(sec5_clean)
-                    if m_done and not rp_mod._IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
-                        s3_rule_id = "section5_idle_completed_100pct"
-                        s3_excerpt = sanitize_diagnostic_text(m_done.group(0), MAX_EXCERPT_CHARS)
-                    else:
-                        s3_source = "transcript_unstarted"
+                sec5_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
+                sec5_last = re.sub(r"[*_~\"'」』）)]+$", "", sec5_lines[-1].strip()) if sec5_lines else ""
+                w_rule, w_exc = _identify_waiting_rule(rp_mod, sec5_clean, sec5_last)
+                s3_rule_id = f"section5_{w_rule}"
+                s3_excerpt = w_exc
+            elif sec5_cat == "DONE":
+                m_done = rp_mod._IDLE_COMPLETED_PATTERNS.search(rp_mod._strip_fenced_and_inline_code(raw_sec5))
+                s3_rule_id = "section5_idle_completed_100pct"
+                s3_excerpt = sanitize_diagnostic_text(m_done.group(0), MAX_EXCERPT_CHARS) if m_done else ""
 
         s3_detail = (
             f"planner_count={ts_info.planner_count}, transcript_exists={ts_info.exists}, "
@@ -1747,33 +1568,15 @@ def _build_leaf_rule_trace(
         )
         if s3_excerpt:
             s3_detail += f" [match: {s3_excerpt}]"
-        steps.append(
-            {
-                "step": 3,
-                "rule": "PAUSED_UNSTARTED & Anchor Section-5 Gate",
-                "verdict": "MATCH",
-                "detail": s3_detail,
-            }
-        )
-        matched_rule_summary.update(
-            {
-                "rule_id": s3_rule_id,
-                "matched_excerpt": s3_excerpt,
-                "source": s3_source,
-            }
-        )
-        for skipped_idx, skipped_name in (
-            (4, "PAUSED_INTERRUPTED (final PLANNER_RESPONSE:DONE check)"),
-            (5, "BLOCKED_GATE (safety/review gate regex)"),
-            (6, "WAITING_USER vs DONE (choice/question check)"),
-        ):
-            steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
+        steps.append({"step": 3, "rule": _LEAF_TRACE_RULES[2][1], "verdict": "MATCH", "detail": s3_detail})
+        matched_rule_summary.update({"rule_id": s3_rule_id, "matched_excerpt": s3_excerpt, "source": s3_source})
+        _append_skipped_steps(steps, 4)
         return steps, sec5_meta, matched_rule_summary
 
     steps.append(
         {
             "step": 3,
-            "rule": "PAUSED_UNSTARTED & Anchor Section-5 Gate",
+            "rule": _LEAF_TRACE_RULES[2][1],
             "verdict": "PASS",
             "detail": f"planner_count={ts_info.planner_count} (>0 completed planner activity present)",
         }
@@ -1781,22 +1584,15 @@ def _build_leaf_rule_trace(
 
     # Step 4: PAUSED_INTERRUPTED
     last_nonempty = bool(ts_info.last_content.strip())
-    r4_hit = (
-        ts_info.last_type != "PLANNER_RESPONSE"
-        or ts_info.last_status != "DONE"
-        or not last_nonempty
-    )
+    r4_hit = ts_info.last_type != "PLANNER_RESPONSE" or ts_info.last_status != "DONE" or not last_nonempty
     safe_last_type = sanitize_diagnostic_text(ts_info.last_type, 40) or "EMPTY"
     safe_last_status = sanitize_diagnostic_text(ts_info.last_status, 40) or "NONE"
     steps.append(
         {
             "step": 4,
-            "rule": "PAUSED_INTERRUPTED (final PLANNER_RESPONSE:DONE check)",
+            "rule": _LEAF_TRACE_RULES[3][1],
             "verdict": "MATCH" if r4_hit else "PASS",
-            "detail": (
-                f"last_type={safe_last_type}, "
-                f"last_status={safe_last_status}, nonempty={last_nonempty}"
-            ),
+            "detail": f"last_type={safe_last_type}, last_status={safe_last_status}, nonempty={last_nonempty}",
         }
     )
     if r4_hit:
@@ -1807,20 +1603,13 @@ def _build_leaf_rule_trace(
                 "source": "transcript_tail",
             }
         )
-        for skipped_idx, skipped_name in (
-            (5, "BLOCKED_GATE (safety/review gate regex)"),
-            (6, "WAITING_USER vs DONE (choice/question check)"),
-        ):
-            steps.append({"step": skipped_idx, "rule": skipped_name, "verdict": "SKIP", "detail": "Short-circuited by earlier MATCH"})
+        _append_skipped_steps(steps, 5)
         return steps, sec5_meta, matched_rule_summary
 
     # Tier-2 顯式 EOF 狀態契約優先於 Tier-3 自然語言正則；必須傳入未 .strip() 原始文本以保留首行 4 空格縮排判斷
     eof_sig = rp_mod.parse_eof_state_contract(ts_info.last_content)
     if eof_sig is not None:
-        safe_excerpt = sanitize_diagnostic_text(
-            eof_sig.gate or eof_sig.reason or eof_sig.state,
-            MAX_EXCERPT_CHARS,
-        )
+        safe_excerpt = sanitize_diagnostic_text(eof_sig.gate or eof_sig.reason or eof_sig.state, MAX_EXCERPT_CHARS)
         steps.append(
             {
                 "step": 5,
@@ -1833,14 +1622,7 @@ def _build_leaf_rule_trace(
                 ),
             }
         )
-        steps.append(
-            {
-                "step": 6,
-                "rule": "WAITING_USER vs DONE (choice/question check)",
-                "verdict": "SKIP",
-                "detail": "Short-circuited by Tier-2 EOF contract",
-            }
-        )
+        _append_skipped_steps(steps, 6, detail="Short-circuited by Tier-2 EOF contract")
         matched_rule_summary.update(
             {
                 "rule_id": f"eof_contract_{eof_sig.state.lower()}",
@@ -1850,96 +1632,16 @@ def _build_leaf_rule_trace(
         )
         return steps, sec5_meta, matched_rule_summary
 
-    # Step 5: BLOCKED_GATE (完全鏡射 classify_leaf_session 的圍欄剝除、歷史引用過濾與 ### Done 行內碼豁免)
+    # Step 5: BLOCKED_GATE（共用 resume_paused._evaluate_reply_gate 單一來源，確保零漂移）
     last_text = ts_info.last_content.strip()
-    non_fenced = rp_mod._strip_fenced_code(last_text)
-    gate_full_lines = [ln for ln in non_fenced.splitlines() if ln.strip()]
-    norm_full_lines = [rp_mod._strip_invisible_unicode(ln) for ln in gate_full_lines]
-    gate_full_text = "\n".join(norm_full_lines)
-
-    neg_merged = re.search(
-        r"(?:\bNOT\s*(?:YET\s*)?MERGED\b|\bdo\s*not\s*merge\b|\bdon't\s*merge\b|尚未\s*(?:合併|merge)|還沒\s*(?:合併|merge)|還未\s*(?:合併|merge)|未合併|待合併|\bunmerged\b)",
-        gate_full_text,
-        re.IGNORECASE,
-    )
-    unquoted_lines = [
-        ln_norm for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines)
-        if not ln_raw.lstrip().startswith(">")
-    ]
-    unquoted_text = "\n".join(unquoted_lines)
-    pos_merged = re.search(
-        r"(?:已合併至\s*(?:main|master)\b|\bMERGED\s+(?:into|to)\s+(?:main|master)\b|PR\s*#?\d+\s*(?:已合併|MERGED))",
-        unquoted_text,
-        re.IGNORECASE,
-    )
-    has_real_done_heading = bool(
-        re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-]\s*(?!NOT\b))", unquoted_text, re.IGNORECASE)
-    )
-    has_merged_done = bool(has_real_done_heading and pos_merged and not neg_merged)
-
-    if has_merged_done:
-        filtered_lines: List[str] = []
-        for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines):
-            if ln_raw.lstrip().startswith(">"):
-                is_historical_note = bool(
-                    re.search(r"^\s*>\s*(?:歷史說明|先前曾觸發)", ln_norm, re.IGNORECASE)
-                    and not re.search(
-                        r"(?:但|目前|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|待|PR\s*#?\d+|"
-                        r"\b(?:required|needed|must|before|pending|awaiting|blocked|destructive|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
-                        ln_norm,
-                        re.IGNORECASE,
-                    )
-                )
-                if is_historical_note:
-                    continue
-            filtered_lines.append(ln_raw)
-        gate_inspect_text = "\n".join(filtered_lines)
-    else:
-        gate_inspect_text = "\n".join(gate_full_lines)
-
-    raw_gate_hit = rp_mod.matches_gate_pattern(gate_inspect_text)
-    final_gate_text = gate_inspect_text
-    doc_note_exempted = False
-    if (
-        raw_gate_hit
-        and has_real_done_heading
-        and re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", non_fenced, re.IGNORECASE)
-    ):
-        in_done_section = False
-        sanitized_lines: List[str] = []
-        for ln_raw in gate_inspect_text.splitlines():
-            ln_norm = rp_mod._strip_invisible_unicode(ln_raw)
-            if re.match(r"^ {0,3}#{1,6}\s+", ln_raw):
-                in_done_section = bool(
-                    re.match(r"^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", ln_raw, re.IGNORECASE)
-                )
-            is_doc_note = bool(
-                in_done_section
-                and re.search(
-                    r"(?:文件|說明|更新|新增|修正|測試|\b(?:regex|pattern|docs?|readme|tests?|examples?|comments?)\b)",
-                    ln_norm,
-                    re.IGNORECASE,
-                )
-                and not re.search(
-                    r"(?:需要|必須|需|狀態|等待|待|阻擋|暫停|確認|上限|達|觸發|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|"
-                    r"\b(?:status|blocked|pending|waiting|awaiting|upon|requires?|needed|needs|hit|reached|exceeded|triggered|limit|before|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
-                    ln_norm,
-                    re.IGNORECASE,
-                )
-            )
-            sanitized_lines.append(rp_mod._strip_inline_code_spans(ln_raw) if is_doc_note else ln_raw)
-        final_gate_text = "\n".join(sanitized_lines)
-        gate_hit = rp_mod.matches_gate_pattern(final_gate_text)
-        doc_note_exempted = bool(raw_gate_hit and not gate_hit)
-    else:
-        gate_hit = raw_gate_hit
+    gate_hit, final_gate_text, has_merged_done, doc_note_exempted, unquoted_text = rp_mod._evaluate_reply_gate(last_text)
 
     if gate_hit or leaf_cat == "BLOCKED_GATE":
         g_rule, g_exc = _identify_gate_rule(rp_mod, final_gate_text)
         steps.append(
             {
                 "step": 5,
-                "rule": "BLOCKED_GATE (safety/review gate regex)",
+                "rule": _LEAF_TRACE_RULES[4][1],
                 "verdict": "MATCH",
                 "detail": (
                     f"Matched {g_rule} [excerpt: {g_exc}] "
@@ -1947,27 +1649,14 @@ def _build_leaf_rule_trace(
                 ),
             }
         )
-        steps.append(
-            {
-                "step": 6,
-                "rule": "WAITING_USER vs DONE (choice/question check)",
-                "verdict": "SKIP",
-                "detail": "Short-circuited by earlier MATCH",
-            }
-        )
-        matched_rule_summary.update(
-            {
-                "rule_id": g_rule,
-                "matched_excerpt": g_exc,
-                "source": "planner_reply",
-            }
-        )
+        _append_skipped_steps(steps, 6)
+        matched_rule_summary.update({"rule_id": g_rule, "matched_excerpt": g_exc, "source": "planner_reply"})
         return steps, sec5_meta, matched_rule_summary
 
     steps.append(
         {
             "step": 5,
-            "rule": "BLOCKED_GATE (safety/review gate regex)",
+            "rule": _LEAF_TRACE_RULES[4][1],
             "verdict": "PASS",
             "detail": (
                 f"No safety gate matched "
@@ -1976,12 +1665,8 @@ def _build_leaf_rule_trace(
         }
     )
 
-    # Step 6: WAITING_USER vs DONE
-    choice_text = rp_mod._strip_fenced_and_inline_code(last_text)
-    choice_tail_lines = [ln for ln in choice_text.splitlines() if ln.strip()][-30:]
-    choice_tail_block = "\n".join(choice_tail_lines)[-4000:]
-    last_line_raw = choice_tail_lines[-1].strip() if choice_tail_lines else ""
-    last_line = re.sub(r"[*_~\"'」』）)]+$", "", last_line_raw)
+    # Step 6: WAITING_USER vs DONE（共用 resume_paused._extract_choice_tail）
+    choice_tail_block, last_line = rp_mod._extract_choice_tail(last_text)
     done_markers = bool(rp_mod._DONE_MARKERS.search(unquoted_text))
 
     if leaf_cat == "WAITING_USER":
@@ -1989,34 +1674,22 @@ def _build_leaf_rule_trace(
         steps.append(
             {
                 "step": 6,
-                "rule": "WAITING_USER vs DONE (choice/question check)",
+                "rule": _LEAF_TRACE_RULES[5][1],
                 "verdict": "MATCH",
                 "detail": f"Matched WAITING_USER via {w_rule} [excerpt: {w_exc}]",
             }
         )
-        matched_rule_summary.update(
-            {
-                "rule_id": w_rule,
-                "matched_excerpt": w_exc,
-                "source": "planner_reply_tail",
-            }
-        )
+        matched_rule_summary.update({"rule_id": w_rule, "matched_excerpt": w_exc, "source": "planner_reply_tail"})
     else:
         steps.append(
             {
                 "step": 6,
-                "rule": "WAITING_USER vs DONE (choice/question check)",
+                "rule": _LEAF_TRACE_RULES[5][1],
                 "verdict": "MATCH",
                 "detail": f"No choice prompt or trailing question mark -> DONE (done_markers_detected={done_markers})",
             }
         )
-        matched_rule_summary.update(
-            {
-                "rule_id": "completed_planner_turn",
-                "matched_excerpt": "",
-                "source": "planner_reply_tail",
-            }
-        )
+        matched_rule_summary.update({"rule_id": "completed_planner_turn", "matched_excerpt": "", "source": "planner_reply_tail"})
     return steps, sec5_meta, matched_rule_summary
 
 

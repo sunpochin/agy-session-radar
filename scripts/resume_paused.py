@@ -572,6 +572,124 @@ def _format_eof_contract_reason(contract: EofStateContract, *, from_section5: bo
     return f"{prefix}: {contract.state}"
 
 
+def _is_unstarted_leaf(
+    ts_info: TranscriptSummary,
+    incoming_relay: Optional[Dict[str, Any]],
+    incoming_binding: Optional[Dict[str, Any]],
+) -> Tuple[bool, bool]:
+    """判斷葉對話是否屬於尚未開始執行（含未消費交接綁定），供 classify_leaf_session 與 radar_explain 共用。"""
+    unconsumed_binding = bool(
+        incoming_binding
+        and incoming_binding.get("delivery_state") != "acknowledged"
+        and not incoming_binding.get("consumed_at")
+    )
+    enter_unstarted = bool(
+        (unconsumed_binding and ts_info.planner_count == 0)
+        or (incoming_relay and ts_info.planner_count == 0)
+        or (not ts_info.exists)
+        or (ts_info.step_count > 0 and ts_info.planner_count == 0)
+    )
+    return enter_unstarted, unconsumed_binding
+
+
+def _evaluate_reply_gate(last_text: str) -> Tuple[bool, str, bool, bool, str]:
+    """
+    單一來源 Tier-3 BLOCKED_GATE 評估（圍欄剝除、歷史引用過濾與 ### Done 純文件行內碼豁免）。
+    回傳 (gate_hit, final_gate_text, has_merged_done, doc_note_exempted, unquoted_text)，
+    供 classify_leaf_session 與 radar_explain._build_leaf_rule_trace 共用，杜絕規則漂移。
+    """
+    non_fenced = _strip_fenced_code(last_text)
+    gate_full_lines = [ln for ln in non_fenced.splitlines() if ln.strip()]
+    norm_full_lines = [_strip_invisible_unicode(ln) for ln in gate_full_lines]
+    gate_full_text = "\n".join(norm_full_lines)
+
+    # 先於完整正規化文字（含引用區塊）檢查未合併否定詞，防止 ZWSP 拆字或 > PR #2 尚未合併遭掩蓋
+    neg_merged = re.search(
+        r"(?:\bNOT\s*(?:YET\s*)?MERGED\b|\bdo\s*not\s*merge\b|\bdon't\s*merge\b|尚未\s*(?:合併|merge)|還沒\s*(?:合併|merge)|還未\s*(?:合併|merge)|未合併|待合併|\bunmerged\b)",
+        gate_full_text,
+        re.IGNORECASE,
+    )
+    unquoted_lines = [
+        ln_norm for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines)
+        if not ln_raw.lstrip().startswith(">")
+    ]
+    unquoted_text = "\n".join(unquoted_lines)
+    pos_merged = re.search(
+        r"(?:已合併至\s*(?:main|master)\b|\bMERGED\s+(?:into|to)\s+(?:main|master)\b|PR\s*#?\d+\s*(?:已合併|MERGED))",
+        unquoted_text,
+        re.IGNORECASE,
+    )
+    has_real_done_heading = bool(
+        re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-]\s*(?!NOT\b))", unquoted_text, re.IGNORECASE)
+    )
+    has_merged_done = bool(has_real_done_heading and pos_merged and not neg_merged)
+
+    if has_merged_done:
+        # 僅安全忽略明確標記「歷史說明／先前曾觸發」且未含任何仍待處理／英文阻擋詞或 PR 編號的引用行
+        filtered_lines: List[str] = []
+        for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines):
+            if ln_raw.lstrip().startswith(">"):
+                is_historical_note = bool(
+                    re.search(r"^\s*>\s*(?:歷史說明|先前曾觸發)", ln_norm, re.IGNORECASE)
+                    and not re.search(
+                        r"(?:但|目前|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|待|PR\s*#?\d+|"
+                        r"\b(?:required|needed|must|before|pending|awaiting|blocked|destructive|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
+                        ln_norm,
+                        re.IGNORECASE,
+                    )
+                )
+                if is_historical_note:
+                    continue
+            filtered_lines.append(ln_raw)
+        gate_inspect_text = "\n".join(filtered_lines)
+    else:
+        gate_inspect_text = "\n".join(gate_full_lines)
+
+    # 僅在未經 NFKC 轉換的原始文本確有 ASCII `### Done` 標題、且僅針對嚴格位於 ### Done 節內
+    # （遇到任何 #..###### 標題即重設）之純粹文件／測試說明行（經 ZWSP 正規化檢查且不含任何阻擋詞）才豁免行內反引號
+    raw_gate_hit = matches_gate_pattern(gate_inspect_text)
+    final_gate_text = gate_inspect_text
+    doc_note_exempted = False
+    if (
+        raw_gate_hit
+        and has_real_done_heading
+        and re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", non_fenced, re.IGNORECASE)
+    ):
+        in_done_section = False
+        sanitized_lines: List[str] = []
+        for ln_raw in gate_inspect_text.splitlines():
+            ln_norm = _strip_invisible_unicode(ln_raw)
+            if re.match(r"^ {0,3}#{1,6}\s+", ln_raw):
+                in_done_section = bool(re.match(r"^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", ln_raw, re.IGNORECASE))
+            is_doc_note = bool(
+                in_done_section
+                and re.search(r"(?:文件|說明|更新|新增|修正|測試|\b(?:regex|pattern|docs?|readme|tests?|examples?|comments?)\b)", ln_norm, re.IGNORECASE)
+                and not re.search(
+                    r"(?:需要|必須|需|狀態|等待|待|阻擋|暫停|確認|上限|達|觸發|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|"
+                    r"\b(?:status|blocked|pending|waiting|awaiting|upon|requires?|needed|needs|hit|reached|exceeded|triggered|limit|before|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
+                    ln_norm,
+                    re.IGNORECASE,
+                )
+            )
+            sanitized_lines.append(_strip_inline_code_spans(ln_raw) if is_doc_note else ln_raw)
+        final_gate_text = "\n".join(sanitized_lines)
+        gate_hit = matches_gate_pattern(final_gate_text)
+        doc_note_exempted = bool(raw_gate_hit and not gate_hit)
+    else:
+        gate_hit = raw_gate_hit
+    return gate_hit, final_gate_text, has_merged_done, doc_note_exempted, unquoted_text
+
+
+def _extract_choice_tail(last_text: str) -> Tuple[str, str]:
+    """萃取結尾選擇題／提問檢測區塊與去標點尾行，供 classify_leaf_session 與 radar_explain 共用。"""
+    choice_text = _strip_fenced_and_inline_code(last_text)
+    choice_tail_lines = [ln for ln in choice_text.splitlines() if ln.strip()][-30:]
+    choice_tail_block = "\n".join(choice_tail_lines)[-4000:]
+    last_line_raw = choice_tail_lines[-1].strip() if choice_tail_lines else ""
+    last_line = re.sub(r"[*_~\"'」』）)]+$", "", last_line_raw)
+    return choice_tail_block, last_line
+
+
 def classify_leaf_session(
     conv: Dict[str, Any],
     ts_info: TranscriptSummary,
@@ -647,14 +765,8 @@ def classify_leaf_session(
         )
 
     # 2. 已建立 handoff 續集（如 --mode idle）但尚未啟動：先檢查第五節 EOF 契約或凍結之安全閘門／選擇題／已完工啟發式規則
-    unconsumed_binding = bool(
-        incoming_binding
-        and incoming_binding.get("delivery_state") != "acknowledged"
-        and not incoming_binding.get("consumed_at")
-    )
-    if (unconsumed_binding and ts_info.planner_count == 0) or (
-        incoming_relay and ts_info.planner_count == 0
-    ) or (not ts_info.exists) or (ts_info.step_count > 0 and ts_info.planner_count == 0):
+    enter_unstarted, _ = _is_unstarted_leaf(ts_info, incoming_relay, incoming_binding)
+    if enter_unstarted:
         sec5 = read_anchor_section5(incoming_relay)
         sec5_match = classify_anchor_section5(sec5)
         if sec5_match is not None:
@@ -744,77 +856,9 @@ def classify_leaf_session(
         )
 
     # 4. Tier-3（已凍結維護模式）：命中憲法安全閘門或審查上限，必須由人類決策
-    # 先剝除已閉合的圍欄程式碼區塊與空行，掃描完整非圍欄內容（不截斷 200 行／64K），防堵長列表推擠繞過
+    # 共用 _evaluate_reply_gate 掃描完整非圍欄內容（含歷史引用過濾與 ### Done 文件行內碼豁免）
     last_text = ts_info.last_content.strip()
-    non_fenced = _strip_fenced_code(last_text)
-    gate_full_lines = [ln for ln in non_fenced.splitlines() if ln.strip()]
-    norm_full_lines = [_strip_invisible_unicode(ln) for ln in gate_full_lines]
-    gate_full_text = "\n".join(norm_full_lines)
-
-    # 先於完整正規化文字（含引用區塊）檢查未合併否定詞，防止 ZWSP 拆字或 > PR #2 尚未合併遭掩蓋
-    neg_merged = re.search(
-        r"(?:\bNOT\s*(?:YET\s*)?MERGED\b|\bdo\s*not\s*merge\b|\bdon't\s*merge\b|尚未\s*(?:合併|merge)|還沒\s*(?:合併|merge)|還未\s*(?:合併|merge)|未合併|待合併|\bunmerged\b)",
-        gate_full_text,
-        re.IGNORECASE,
-    )
-    unquoted_lines = [
-        ln_norm for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines)
-        if not ln_raw.lstrip().startswith(">")
-    ]
-    unquoted_text = "\n".join(unquoted_lines)
-    pos_merged = re.search(
-        r"(?:已合併至\s*(?:main|master)\b|\bMERGED\s+(?:into|to)\s+(?:main|master)\b|PR\s*#?\d+\s*(?:已合併|MERGED))",
-        unquoted_text,
-        re.IGNORECASE,
-    )
-    has_real_done_heading = bool(
-        re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-]\s*(?!NOT\b))", unquoted_text, re.IGNORECASE)
-    )
-    has_merged_done = bool(has_real_done_heading and pos_merged and not neg_merged)
-
-    if has_merged_done:
-        # 僅安全忽略明確標記「歷史說明／先前曾觸發」且未含任何仍待處理／英文阻擋詞或 PR 編號的引用行
-        filtered_lines: List[str] = []
-        for ln_raw, ln_norm in zip(gate_full_lines, norm_full_lines):
-            if ln_raw.lstrip().startswith(">"):
-                is_historical_note = bool(
-                    re.search(r"^\s*>\s*(?:歷史說明|先前曾觸發)", ln_norm, re.IGNORECASE)
-                    and not re.search(
-                        r"(?:但|目前|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|待|PR\s*#?\d+|"
-                        r"\b(?:required|needed|must|before|pending|awaiting|blocked|destructive|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
-                        ln_norm,
-                        re.IGNORECASE,
-                    )
-                )
-                if is_historical_note:
-                    continue
-            filtered_lines.append(ln_raw)
-        gate_inspect_text = "\n".join(filtered_lines)
-    else:
-        gate_inspect_text = "\n".join(gate_full_lines)
-
-    # 僅在未經 NFKC 轉換的原始文本確有 ASCII `### Done` 標題、且僅針對嚴格位於 ### Done 節內
-    # （遇到任何 #..###### 標題即重設）之純粹文件／測試說明行（經 ZWSP 正規化檢查且不含任何阻擋詞）才豁免行內反引號
-    gate_hit = matches_gate_pattern(gate_inspect_text)
-    if gate_hit and has_real_done_heading and re.search(r"(?m)^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", non_fenced, re.IGNORECASE):
-        in_done_section = False
-        sanitized_lines: List[str] = []
-        for ln_raw in gate_inspect_text.splitlines():
-            ln_norm = _strip_invisible_unicode(ln_raw)
-            if re.match(r"^ {0,3}#{1,6}\s+", ln_raw):
-                in_done_section = bool(re.match(r"^ {0,3}###\s+Done(?:\s*$|\s*\(|\s*[:—-])", ln_raw, re.IGNORECASE))
-            is_doc_note = bool(
-                in_done_section
-                and re.search(r"(?:文件|說明|更新|新增|修正|測試|\b(?:regex|pattern|docs?|readme|tests?|examples?|comments?)\b)", ln_norm, re.IGNORECASE)
-                and not re.search(
-                    r"(?:需要|必須|需|狀態|等待|待|阻擋|暫停|確認|上限|達|觸發|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|"
-                    r"\b(?:status|blocked|pending|waiting|awaiting|upon|requires?|needed|needs|hit|reached|exceeded|triggered|limit|before|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
-                    ln_norm,
-                    re.IGNORECASE,
-                )
-            )
-            sanitized_lines.append(_strip_inline_code_spans(ln_raw) if is_doc_note else ln_raw)
-        gate_hit = matches_gate_pattern("\n".join(sanitized_lines))
+    gate_hit, _, _, _, _ = _evaluate_reply_gate(last_text)
 
     if gate_hit:
         return SessionAuditItem(
@@ -837,11 +881,7 @@ def classify_leaf_session(
         )
 
     # 5. 結尾是詢問使用者的選擇題或確認問句（清掉圍欄／縮排／行內碼／URL 與句尾粗體標記，避免範例選項或 **問句？** 誤判）
-    choice_text = _strip_fenced_and_inline_code(last_text)
-    choice_tail_lines = [ln for ln in choice_text.splitlines() if ln.strip()][-30:]
-    choice_tail_block = "\n".join(choice_tail_lines)[-4000:]
-    last_line_raw = choice_tail_lines[-1].strip() if choice_tail_lines else ""
-    last_line = re.sub(r"[*_~\"'」』）)]+$", "", last_line_raw)
+    choice_tail_block, last_line = _extract_choice_tail(last_text)
     if _USER_CHOICE_PATTERNS.search(choice_tail_block) or last_line.endswith(("?", "？")):
         return SessionAuditItem(
             cid=cid,
