@@ -1070,7 +1070,7 @@ def find_superseded_conversations(
 
     raw_convs = conversations if conversations is not None else list_recent_conversations(limit)
     convs = _dedupe_conversations_deterministic(raw_convs, max_epoch=max_epoch)
-    anchor_store = load_anchor_store(anc_dir)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
     _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
         convs, anchor_store, allow_title_seq_fallback=False
     )
@@ -1282,7 +1282,7 @@ def find_archivable_done_sessions(
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     convs = conversations if conversations is not None else list_recent_conversations(limit)
 
-    anchor_store = load_anchor_store(anc_dir)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
     _, _, tag_edges, _ = _collect_tag_lineage_details(convs, anchor_store)
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
 
@@ -1528,7 +1528,7 @@ def audit_sessions(
     max_epoch = now + 300.0
     convs = _dedupe_conversations_deterministic(raw_convs, max_epoch=max_epoch)
     projects_map = load_projects_map(cfg_dir)
-    anchor_store = load_anchor_store(anc_dir)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
     _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
         convs, anchor_store, allow_title_seq_fallback=True
     )

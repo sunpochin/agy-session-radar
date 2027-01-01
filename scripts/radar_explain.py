@@ -701,7 +701,7 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     return summary
 
 
-def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
+def _safe_load_anchor_store(anc_dir: str, rp_mod: Any, *, now_epoch: Optional[float] = None) -> Any:
     """以有界 O_NOFOLLOW | O_NONBLOCK 讀取 .bindings/.relays/.operations，並清除拒絕存取之 snapshot_path/anchor_path 以防 classify_leaf_session 分裂。"""
     store_cls = getattr(rp_mod, "AnchorLineageStore", None)
     if store_cls is None:
@@ -804,7 +804,16 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                     verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
-    max_relay_epoch = time.time() + 300.0
+    ref_now = (
+        float(now_epoch)
+        if (
+            not isinstance(now_epoch, bool)
+            and isinstance(now_epoch, (int, float))
+            and math.isfinite(now_epoch)
+        )
+        else time.time()
+    )
+    max_relay_epoch = ref_now + 300.0
     relays_dir = os.path.join(anc_dir, ".relays")
     if os.path.isdir(relays_dir) and _is_contained_under(anc_dir, relays_dir):
         for fp in _list_json_fps(relays_dir):
@@ -823,11 +832,10 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             dst = _as_valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(r.get("created_at"))
-            # 排除自指 relay 與超過未來容許窗口之偽造時間戳，與 radar_transcript.load_anchor_store 對齊
+            # 排除自指 relay；超過未來容許窗口的 relay 僅保留於 outgoing_by_source 供診斷 FUTURE_TIMESTAMP_REJECTED，絕不污染 incoming_by_spawned 或 completed_ops
             if src and dst and src == dst:
                 continue
-            if rel_ts > max_relay_epoch:
-                continue
+            is_future_relay = rel_ts > max_relay_epoch
             # 與 radar_transcript.read_anchor_section5 對齊：僅忽略非字串或純 ENOENT snapshot_path 並允許回退 anchor_path；unsafe 一律 fail-closed
             sanitized_r = dict(r)
             raw_snap = sanitized_r.get("snapshot_path")
@@ -850,6 +858,8 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
                     sanitized_r["anchor_path"] = ""
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
+            if is_future_relay:
+                continue
             if src and dst and op_id:
                 completed_ops.add((src, op_id))
             if dst and rel_ts > 0:
@@ -1317,7 +1327,7 @@ def _build_diagnostic_index(
                 active_convs.append(conv)
 
     projects_map = rp_mod.load_projects_map(cfg_dir)
-    anchor_store = _safe_load_anchor_store(anc_dir, rp_mod)
+    anchor_store = _safe_load_anchor_store(anc_dir, rp_mod, now_epoch=now if valid_now else None)
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
     # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
@@ -1847,10 +1857,19 @@ def _assign_retention_reason(
             node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
             node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
             return
+        if getattr(node.ts_info, "has_invalid_user_timestamp", False):
+            node.retention_code = "INVALID_USER_TIMESTAMP"
+            node.retention_detail = "unparseable/naive user timestamp prevented safe supersession archival; fail-closed"
+            return
 
     if is_non_tip_lineage_member and max_epoch is not None and tip_ts > max_epoch:
         node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
         node.retention_detail = f"lineage tip {tip_cid[:8]} timestamp exceeded now + 300s clock-skew limit"
+        return
+
+    if is_non_tip_lineage_member and getattr(node.ts_info, "has_invalid_user_timestamp", False):
+        node.retention_code = "INVALID_USER_TIMESTAMP"
+        node.retention_detail = "unparseable/naive user timestamp prevented safe lineage archival; fail-closed"
         return
 
     if node.outgoing_edges and not raw_sup_edges:

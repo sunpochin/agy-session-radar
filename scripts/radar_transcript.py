@@ -694,7 +694,7 @@ def extract_anchor_section5(
     if not headings:
         return txt
     # 預編譯分層 Section 6 正則並以 O(N) 單趟掃描所有非重疊第 5 節區塊（避免前段 # 5./# 6. 掩蓋後續 ## 5. Real Gate），
-    # 同時原地重播頂層圍欄狀態以保留切點前未閉合之 ``` / ~~~ 上下文。
+    # 同時以單調游標追蹤原始圍欄開關，略過位於未閉合 ``` / ~~~ 內的假標題以免跨段拼出閉合圍欄。
     sec6_res = {
         lvl: re.compile(
             rf"(?m)^ {{0,3}}#{{1,{lvl}}}\s*6\.?(?:\s+(?!{count_words}\b)|$)",
@@ -709,14 +709,12 @@ def extract_anchor_section5(
     in_fence = False
     fence_char = ""
     fence_len = 0
-    sections: List[str] = []
-    covered_end = 0
-    emitted_len = 0
-    for h in headings:
-        if h.start() < covered_end:
-            continue
-        txt_line_cursor += txt.count("\n", txt_pos_cursor, h.start())
-        txt_pos_cursor = h.start()
+
+    def _advance_fence_to(target_pos: int) -> None:
+        nonlocal raw_line_cursor, txt_pos_cursor, txt_line_cursor, in_fence, fence_char, fence_len
+        if target_pos > txt_pos_cursor:
+            txt_line_cursor += txt.count("\n", txt_pos_cursor, target_pos)
+            txt_pos_cursor = target_pos
         while raw_line_cursor < txt_line_cursor and raw_line_cursor < len(raw_lines):
             raw_ln = raw_lines[raw_line_cursor]
             if not in_fence:
@@ -732,12 +730,38 @@ def extract_anchor_section5(
                 if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", raw_ln):
                     in_fence = False
             raw_line_cursor += 1
+
+    sections: List[str] = []
+    covered_end = 0
+    emitted_len = 0
+    for h in headings:
+        if h.start() < covered_end:
+            continue
+        _advance_fence_to(h.start())
+        started_in_fence = in_fence
         h_level = len(h.group(1))
-        next_sec = sec6_res[h_level].search(txt, h.start() + 1)
-        end_idx = next_sec.start() if next_sec else len(txt)
+        search_from = h.start() + 1
+        end_idx = len(txt)
+        while True:
+            next_sec = sec6_res[h_level].search(txt, search_from)
+            if next_sec is None:
+                break
+            _advance_fence_to(next_sec.start())
+            if not in_fence:
+                end_idx = next_sec.start()
+                break
+            search_from = next_sec.end()
         chunk = txt[h.start() : end_idx]
-        if in_fence:
-            chunk = f"{fence_char * fence_len}\n\n{chunk}"
+        if started_in_fence:
+            # 僅補回一次外層未閉合圍欄首行並一路延伸至圍欄閉合或 EOF，避免跨段重複輸出開啟符反而拼成閉合圍欄
+            sections.append(f"{fence_char * fence_len}\n\n{chunk}")
+            emitted_len += len(sections[-1])
+            if emitted_len > MAX_RPC_BYTES:
+                return _ANCHOR_TRUNCATED_SENTINEL
+            if end_idx >= len(txt):
+                break
+            covered_end = end_idx
+            continue
         sections.append(chunk)
         emitted_len += len(chunk)
         covered_end = end_idx

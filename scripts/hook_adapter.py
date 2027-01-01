@@ -1976,9 +1976,10 @@ def _normalize_shell_quotes_for_matching(text: str) -> str:
 
 
 def _normalize_shell_and_sql_for_matching(text: str) -> str:
-    """以線性掃描將 SQL 註解與 ${IFS} 轉空白（不先移除 shell 續行反斜線，避免 `-- comment\\` 吞掉下一行 SQL 關鍵字），僅供 matcher 副本使用。"""
+    """以線性掃描將 SQL 註解與 ${IFS} 轉空白（先移除 SQL 行註解再摺疊 shell 續行，同時防堵註解吞噬與 DR\\nOP/**/TABLE 繞過），僅供 matcher 副本使用。"""
     expanded = _IFS_VAR_RE.sub(" ", text)
     expanded = _SQL_LINE_COMMENT_RE.sub(" ", expanded)
+    expanded = _strip_posix_line_continuations(expanded)
     parts: List[str] = []
     i = 0
     n = len(expanded)

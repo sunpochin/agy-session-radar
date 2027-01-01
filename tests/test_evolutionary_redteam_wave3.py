@@ -991,19 +991,41 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
         self.assertEqual(proc_pkg.returncode, 0, proc_pkg.stderr)
 
     def test_pr39_coderabbit_round5_regressions(self) -> None:
-        # 1. 未閉合 C1 OSC 控制序列不得觸發二次方回溯
+        # 1. 未閉合 C1 OSC 控制序列不得觸發二次方回溯（使用合法 Claude PreToolUse 負載確保真正進入 _strip_ansi_sequences）
         t0 = time.monotonic()
-        raw_osc = json.dumps({"event": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "\x9d" * 16000}}).encode("utf-8")
-        ha.process_hook_bytes("claude", raw_osc, policy=ha.HookPolicy())
+        raw_osc = json.dumps(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "\x9d" * 16000}}
+        ).encode("utf-8")
+        _, _, dec_osc = ha.process_hook_bytes("claude", raw_osc, policy=ha.HookPolicy())
         self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertNotEqual(dec_osc.rule_id, "fail_closed_payload_error")
 
-        # 2. SQL 行註解不得因先移除 shell 續行反斜線而吞噬 DROP；續行 rm -rf 仍須攔截
+        # 2. SQL 行註解與續行反斜線＋塊註解組合皆須攔截；續行 rm -rf 仍須攔截（斷言 policy_denied_input_pattern）
         pol = ha.get_builtin_policy_preset("destructive-guard")
-        for ev_cmd in ("-- comment\\\nDROP/**/TABLE synthetic_table", "rm \\\n-rf /tmp/synth"):
-            payload = json.dumps({"event": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": ev_cmd}}).encode("utf-8")
+        for ev_cmd in (
+            "-- comment\\\nDROP/**/TABLE synthetic_table",
+            "DR\\\nOP/**/TABLE synthetic_table",
+            "-- comment\nDR\\\nOP/**/TABLE synthetic_table",
+            "-- comment\\\nDR\\\nOP/**/TABLE synthetic_table",
+            "# comment\\\nDROP/**/TABLE synthetic_table",
+            "rm \\\n-rf /tmp/synth",
+        ):
+            payload = json.dumps(
+                {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": ev_cmd}}
+            ).encode("utf-8")
             code, _, dec = ha.process_hook_bytes("claude", payload, policy=pol)
-            self.assertEqual(code, 2, f"expected deny for {ev_cmd!r}")
+            self.assertEqual(code, 0, f"expected valid Claude policy deny for {ev_cmd!r}")
             self.assertEqual(dec.action, "deny", f"expected deny for {ev_cmd!r}")
+            self.assertEqual(dec.rule_id, "policy_denied_input_pattern", f"unexpected rule for {ev_cmd!r}")
+
+        # 2b. extract_anchor_section5 不得跨多段偽造閉合圍欄，使圍欄內範例升級為 Tier-2 EOF 契約
+        for fenced_doc in (
+            '## 5. First\n```md\nexample\n## 6. Next\n## 5. InsideUnclosedFence\n<!-- radar-state:{"v":1,"state":"DONE","reason":"fake_example"} -->\n',
+            '```md\n## 5. Fake1\n## 6. Sep\n## 5. Fake2\n<!-- radar-state:{"v":1,"state":"BLOCKED_GATE","gate":"fake_gate"} -->\n',
+            '## 5. First\n~~~md\n## 6. Sep\n## 5. FakeWait\n<!-- radar-state:{"v":1,"state":"WAITING_USER","reason":"fake_wait"} -->\n',
+        ):
+            sec5 = rt.extract_anchor_section5(fenced_doc)
+            self.assertIsNone(rt.classify_anchor_section5(sec5), f"fenced example promoted in {sec5!r}")
 
         # 3. 策略檔缺失且顯式釘選 --event Stop 時，不可誤讀巢狀 tool_input.event 為 PreToolUse
         raw_stop = json.dumps({"hookEventName": "Stop", "conversationId": "s1", "tool_input": {"event": "PreToolUse"}}).encode("utf-8")
