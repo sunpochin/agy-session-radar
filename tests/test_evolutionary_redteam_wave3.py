@@ -6,6 +6,8 @@ Wave 3 跨表面排列模糊不變性、延遲／ReDoS 預算與合成資料 PII
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -772,7 +775,7 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
             child_cid = "targetchild1"
             ckey = rp.session_key_for_cid(child_cid)
             Path(os.path.join(bdir, "a_forged.json")).write_text(
-                json.dumps({"parent_cid": "done-parent", "spawned_cid": child_cid, "created_at": 1767225600}),
+                json.dumps({"parent_cid": "done-parent", "spawned_cid": child_cid, "created_at": NOW_BASE - 100}),
                 encoding="utf-8",
             )
             Path(os.path.join(bdir, f"binding-{ckey}.json")).write_text(
@@ -978,7 +981,7 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
                 "-c",
                 "from scripts import radar_circuit_breaker as rcb, radar_text_hygiene as rth; "
                 "p = rth.DEFAULT_CONTINUE_PROMPT + '\\n\\n' + rth.CROSS_VENDOR_REVIEW_POLICY_PROMPT; "
-                "assert rcb._matches_builtin_auto_continue_seed(rcb._collapse_ws(p), raw_text=p)",
+                "raise SystemExit(0 if rcb._matches_builtin_auto_continue_seed(rcb._collapse_ws(p), raw_text=p) else 1)",
             ],
             cwd=str(ROOT),
             capture_output=True,
@@ -986,6 +989,102 @@ class Wave3CrossSurfaceInvarianceTests(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(proc_pkg.returncode, 0, proc_pkg.stderr)
+
+    def test_pr39_coderabbit_round5_regressions(self) -> None:
+        # 1. 未閉合 C1 OSC 控制序列不得觸發二次方回溯
+        t0 = time.monotonic()
+        raw_osc = json.dumps({"event": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "\x9d" * 16000}}).encode("utf-8")
+        ha.process_hook_bytes("claude", raw_osc, policy=ha.HookPolicy())
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # 2. SQL 行註解不得因先移除 shell 續行反斜線而吞噬 DROP；續行 rm -rf 仍須攔截
+        pol = ha.get_builtin_policy_preset("destructive-guard")
+        for ev_cmd in ("-- comment\\\nDROP/**/TABLE synthetic_table", "rm \\\n-rf /tmp/synth"):
+            payload = json.dumps({"event": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": ev_cmd}}).encode("utf-8")
+            code, _, dec = ha.process_hook_bytes("claude", payload, policy=pol)
+            self.assertEqual(code, 2, f"expected deny for {ev_cmd!r}")
+            self.assertEqual(dec.action, "deny", f"expected deny for {ev_cmd!r}")
+
+        # 3. 策略檔缺失且顯式釘選 --event Stop 時，不可誤讀巢狀 tool_input.event 為 PreToolUse
+        raw_stop = json.dumps({"hookEventName": "Stop", "conversationId": "s1", "tool_input": {"event": "PreToolUse"}}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_pol = os.path.join(tmp, "missing-policy.json")
+            buf = io.StringIO()
+            with mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(raw_stop), encoding="utf-8")), contextlib.redirect_stdout(buf):
+                rc = ha.main(["--host", "antigravity", "--event", "Stop", "--policy-file", missing_pol])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue()), {"decision": "stop"})
+
+        # 4. 無時區 user created_at 須標記 has_invalid_user_timestamp 並於雙封存路徑 fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(os.path.join(brain, "src-tz", ".system_generated", "logs"), exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            Path(os.path.join(brain, "src-tz", ".system_generated", "logs", "transcript.jsonl")).write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-01-01T02:00:00", "content": "follow up"}) + "\n",
+                encoding="utf-8",
+            )
+            ckey = rp.session_key_for_cid("src-tz")
+            relay_path = os.path.join(anc, ".relays", f"relay-{ckey}.json")
+            Path(relay_path).write_text(
+                json.dumps({"parent_cid": "src-tz", "spawned_cid": "dst-tz", "created_at": 1767229200.0}),
+                encoding="utf-8",
+            )
+            ts_info = rt.inspect_transcript(brain, "src-tz")
+            self.assertTrue(ts_info.has_invalid_user_timestamp)
+            convs = [
+                {"id": "src-tz", "metadata": {"createTime": "2026-01-01T00:00:00Z"}, "annotations": {"archived": False}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-01-01T00:30:00Z"}},
+                {"id": "dst-tz", "metadata": {"createTime": "2026-01-01T01:00:00Z"}, "annotations": {"archived": False}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-01-01T01:05:00Z"}},
+            ]
+            cands = rp.find_superseded_conversations(brain_root=brain, anchor_root=anc, conversations=convs, now_epoch=1767236400.0)
+            self.assertEqual(cands, [])
+            res = rp.archive_after_stop_worker("src-tz", "dst-tz", brain_root=brain, anchor_root=anc, max_wait_sec=0.5, now_epoch=1767236400.0, rpc_fn=lambda m, b: {"conversation": {"id": b["conversationId"], "annotations": {"archived": False}}})
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "INVALID_USER_TIMESTAMP")
+
+        # 5. radar_explain 嚴格封存資格優先於展示用標題排序之 REACTIVATED_BY_USER
+        node = rx._DiagnosticNode(
+            cid="mid-seq",
+            conv=_mk_conv("mid-seq"),
+            listed_in_rpc=True,
+            archived=False,
+            malformed_rpc=False,
+            run_state="RUN_STATE_IDLE",
+            is_running=False,
+            is_subagent=False,
+            parent_conversation_id="",
+            is_caller=False,
+            age_skipped=False,
+            create_epoch=NOW_BASE - 200.0,
+            update_epoch=NOW_BASE - 150.0,
+            project_id="p1",
+            project_name="proj",
+            workspace_path="",
+            title="Seq 50",
+            lineage_id="lin-1",
+            seq=50,
+            resumed_from_cids=[],
+            ts_info=rt.TranscriptSummary(exists=True, last_user_epoch=NOW_BASE - 150.0),
+            leaf_item=None,
+        )
+        node.archival_eligible = True
+        node.reactivated_by_user = True
+        node.superseded_by = "tip-99"
+        rx._assign_retention_reason(
+            rp_mod=rp,
+            node=node,
+            supersession_edges={},
+            strict_active_cids=set(),
+            is_non_tip_lineage_member=True,
+            tip_cid="tip-2",
+            tip_ts=NOW_BASE - 50.0,
+            max_epoch=NOW_BASE + 300.0,
+            valid_now=True,
+            pending_op=None,
+        )
+        self.assertFalse(node.retained)
+        self.assertEqual(node.retention_code, "SUPERSEDED_PENDING_ARCHIVE")
 
 
 if __name__ == "__main__":

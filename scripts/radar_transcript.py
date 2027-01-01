@@ -11,6 +11,7 @@ import errno
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -137,7 +138,7 @@ class AnchorLineageStore:
     pending_ops_by_source: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
-def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
+def load_anchor_store(anchor_root: str, *, now_epoch: Optional[float] = None) -> AnchorLineageStore:
     """選配讀取 Compaction Guard 資料；若使用者未安裝該插件或根目錄為 symlink 則 fail-closed 回傳空結構。"""
     store = AnchorLineageStore()
     clean_root = anchor_root.rstrip(os.sep) or anchor_root if anchor_root else ""
@@ -264,7 +265,16 @@ def load_anchor_store(anchor_root: str) -> AnchorLineageStore:
                     verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
-    max_relay_epoch = time.time() + 300.0
+    ref_now = (
+        float(now_epoch)
+        if (
+            not isinstance(now_epoch, bool)
+            and isinstance(now_epoch, (int, float))
+            and math.isfinite(now_epoch)
+        )
+        else time.time()
+    )
+    max_relay_epoch = ref_now + 300.0
     relays_dir = os.path.join(anchor_root, ".relays")
     if os.path.isdir(relays_dir) and not _has_symlink((".relays",)):
         for base_name in _list_dir_json_names(relays_dir):
@@ -325,6 +335,7 @@ class TranscriptSummary:
     planner_count: int = 0
     last_user_epoch: float = 0.0
     last_user_text: str = ""
+    has_invalid_user_timestamp: bool = False
     last_type: str = ""
     last_status: str = ""
     last_content: str = ""
@@ -566,8 +577,12 @@ def inspect_transcript(
             if status == "DONE" and content_str.strip():
                 last_done_planner_idx = idx
         elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = parse_iso_epoch(obj.get("created_at"))
-            if ts >= summary.last_user_epoch:
+            raw_created = obj.get("created_at")
+            raw_created_str = str(raw_created).strip() if raw_created is not None else ""
+            ts = parse_iso_epoch(raw_created_str) if raw_created_str else 0.0
+            if raw_created_str and ts <= 0.0:
+                summary.has_invalid_user_timestamp = True
+            elif ts >= summary.last_user_epoch:
                 summary.last_user_epoch = ts
                 summary.last_user_text = extract_user_request_body(str(content or ""))
         elif (

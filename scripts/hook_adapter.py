@@ -137,12 +137,67 @@ _CONFUSABLE_ASCII_MAP = str.maketrans(
     }
 )
 
-# 同時剝離 7-bit CSI、8-bit C1 CSI、OSC 與 DCS/APC/PM/SOS 終端控制序列（皆在 Cc 剝離前執行，避免殘留內文黏合字詞）
-_ANSI_CSI_RE = re.compile(
-    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
-    r"|(?:\x1b[P_X^]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c)"
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-)
+# 7-bit/8-bit CSI 參數範圍不含 \x9b，單趟正則即可線性匹配；OSC/DCS 改由線性掃描函數剝離以防未閉合序列二次方回溯
+_ANSI_CSI_ONLY_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_TERM_RE = re.compile(r"[\x07\x1b\x9c]")
+_ANSI_DCS_TERM_RE = re.compile(r"[\x1b\x9c]")
+
+
+def _strip_ansi_sequences(text: str) -> str:
+    """線性掃描並剝離 OSC、DCS/SOS/PM/APC 與 CSI 終端控制序列，防止未閉合 C1 開啟符引發二次方回溯。"""
+    if "\x1b" not in text and not any(ch in text for ch in ("\x9d", "\x90", "\x98", "\x9e", "\x9f", "\x9b")):
+        return text
+    n = len(text)
+    i = 0
+    osc_no_term_before = -1
+    dcs_no_term_before = -1
+    out: List[str] = []
+    while i < n:
+        ch = text[i]
+        is_osc = (ch == "\x9d") or (ch == "\x1b" and i + 1 < n and text[i + 1] == "]")
+        if is_osc:
+            if i >= osc_no_term_before:
+                opener_len = 1 if ch == "\x9d" else 2
+                m = _ANSI_OSC_TERM_RE.search(text, i + opener_len)
+                if m is None:
+                    osc_no_term_before = n
+                else:
+                    j = m.start()
+                    term = text[j]
+                    if term in ("\x07", "\x9c"):
+                        i = j + 1
+                        continue
+                    if term == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        continue
+                    osc_no_term_before = j
+            out.append(ch)
+            i += 1
+            continue
+        is_dcs = (ch in ("\x90", "\x98", "\x9e", "\x9f")) or (
+            ch == "\x1b" and i + 1 < n and text[i + 1] in ("P", "X", "^")
+        )
+        if is_dcs:
+            if i >= dcs_no_term_before:
+                opener_len = 1 if ch != "\x1b" else 2
+                m = _ANSI_DCS_TERM_RE.search(text, i + opener_len)
+                if m is None:
+                    dcs_no_term_before = n
+                else:
+                    j = m.start()
+                    if text[j] == "\x9c":
+                        i = j + 1
+                        continue
+                    if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        continue
+                    dcs_no_term_before = j
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return _ANSI_CSI_ONLY_RE.sub("", "".join(out))
 _ANSI_C_QUOTE_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'")
 _IFS_VAR_RE = re.compile(r"\$\{IFS(?::[^}]*)?\}|\$IFS(?![A-Za-z0-9_])")
 _SQL_LINE_COMMENT_RE = re.compile(r"(?:--[^\r\n]*|#[^\r\n]*)")
@@ -1826,7 +1881,7 @@ def _decode_ansi_c_quotes_for_matching(text: str) -> str:
 
 def _strip_invisible_for_matching(text: str) -> str:
     """移除 ANSI 終端序列、零寬／雙向／隱形控制字元並摺疊退格鍵 (\x08)，將垂直與 Unicode 空白轉為一般空白。"""
-    no_ansi = _ANSI_CSI_RE.sub("", text)
+    no_ansi = _strip_ansi_sequences(text)
     out: List[str] = []
     for ch in no_ansi:
         if ch == "\x08":
@@ -1921,8 +1976,8 @@ def _normalize_shell_quotes_for_matching(text: str) -> str:
 
 
 def _normalize_shell_and_sql_for_matching(text: str) -> str:
-    """以線性掃描將 SQL 註解與 ${IFS} 轉空白、移除單引號外接行與 shell 引號／反斜線跳脫並壓平連續空白，僅供 matcher 副本使用。"""
-    expanded = _IFS_VAR_RE.sub(" ", _strip_posix_line_continuations(text))
+    """以線性掃描將 SQL 註解與 ${IFS} 轉空白（不先移除 shell 續行反斜線，避免 `-- comment\\` 吞掉下一行 SQL 關鍵字），僅供 matcher 副本使用。"""
+    expanded = _IFS_VAR_RE.sub(" ", text)
     expanded = _SQL_LINE_COMMENT_RE.sub(" ", expanded)
     parts: List[str] = []
     i = 0
@@ -2014,10 +2069,9 @@ def _append_candidate_string(results: List[str], value: str) -> None:
             av_norm = _normalize_shell_and_sql_for_matching(av)
             if av_norm and av_norm not in results:
                 results.append(av_norm)
-    if "--" in nfkc:
-        shell_norm = _normalize_shell_quotes_for_matching(nfkc)
-        if shell_norm and shell_norm not in results:
-            results.append(shell_norm)
+    shell_norm = _normalize_shell_quotes_for_matching(nfkc)
+    if shell_norm and shell_norm not in results:
+        results.append(shell_norm)
     dequoted = _normalize_shell_and_sql_for_matching(nfkc)
     if dequoted and dequoted not in results:
         results.append(dequoted)
@@ -2028,10 +2082,9 @@ def _append_candidate_string(results: List[str], value: str) -> None:
         folded_norm = _normalize_shell_and_sql_for_matching(folded)
         if folded_norm and folded_norm not in results:
             results.append(folded_norm)
-        if "--" in folded:
-            folded_shell = _normalize_shell_quotes_for_matching(folded)
-            if folded_shell and folded_shell not in results:
-                results.append(folded_shell)
+        folded_shell = _normalize_shell_quotes_for_matching(folded)
+        if folded_shell and folded_shell not in results:
+            results.append(folded_shell)
     if "\u04cf" in nfkc:
         # Cyrillic palochka（ӏ）在無襯線字體同時近似 l 與 i，額外產生 i 映射副本防堵 wrӏte_file 繞過
         palochka_i = _fold_denylist_text(nfkc.replace("\u04cf", "i"))
@@ -3006,6 +3059,26 @@ def _peek_is_pre_tool_use(
     return False
 
 
+def _resolve_pinned_policy_error_event(
+    validated_host: str,
+    raw_bytes: bytes,
+    safe_fallback: str,
+    *,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> str:
+    """策略載入失敗且 CLI 已釘選 --event 時，若 JSON 可嚴格解析則僅讀頂層事件欄，避免巢狀 tool_input.event 誤轉為 PreToolUse。"""
+    try:
+        parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
+    except HookAdapterError:
+        return "PreToolUse" if _peek_is_pre_tool_use(validated_host, raw_bytes, max_bytes=max_bytes) else safe_fallback
+    host_map = HOST_EVENT_TO_CANONICAL.get(validated_host, {})
+    for ev_key in ("hook_event_name", "hookEventName", "event"):
+        ev_val = parsed.get(ev_key)
+        if isinstance(ev_val, str) and (ev_val == "PreToolUse" or host_map.get(ev_val) == "PreToolUse"):
+            return "PreToolUse"
+    return safe_fallback
+
+
 def process_hook_bytes(
     host: str,
     raw_bytes: bytes,
@@ -3371,7 +3444,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_bytes=effective_max_bytes,
                 )
                 if args.event is None
-                else ("PreToolUse" if _peek_is_pre_tool_use(args.host, raw_bytes) else safe_fallback)
+                else _resolve_pinned_policy_error_event(
+                    args.host,
+                    raw_bytes,
+                    safe_fallback,
+                    max_bytes=effective_max_bytes,
+                )
             )
             # 策略檔載入失敗屬於明確設定錯誤，Claude SessionStart 以 continue:false fail-closed（其他宿主仍安全降級）
             if error_event == "SessionStart":

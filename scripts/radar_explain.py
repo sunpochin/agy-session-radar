@@ -684,8 +684,12 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
             if obj.get("model"):
                 summary.last_model = str(obj["model"])
         elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = rp_mod.parse_iso_epoch(str(obj.get("created_at") or ""))
-            if ts >= summary.last_user_epoch:
+            raw_created = obj.get("created_at")
+            raw_created_str = str(raw_created).strip() if raw_created is not None else ""
+            ts = rp_mod.parse_iso_epoch(raw_created_str) if raw_created_str else 0.0
+            if raw_created_str and ts <= 0.0:
+                summary.has_invalid_user_timestamp = True
+            elif ts >= summary.last_user_epoch:
                 summary.last_user_epoch = ts
                 raw_content = str(obj.get("content") or "")
                 summary.last_user_text = extract_fn(raw_content) if extract_fn is not None else raw_content
@@ -1673,8 +1677,12 @@ def _build_diagnostic_index(
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
                 )
-                # 須比照 find_superseded_conversations 要求 tip 具正時間戳證據，不可對無時戳 tip 回報可封存
-                if s_tip_eff > 0 and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0):
+                # 須比照 find_superseded_conversations 要求 tip 具正時間戳證據且父對話無非法使用者時間戳
+                if (
+                    s_tip_eff > 0
+                    and not getattr(node.ts_info, "has_invalid_user_timestamp", False)
+                    and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0)
+                ):
                     strict_sup = True
                     strict_archival_target = s_tip_cid
             if not strict_sup:
@@ -1686,7 +1694,12 @@ def _build_diagnostic_index(
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
                 )
-                if s_eff > 0 and s_dst and node.ts_info.last_user_epoch <= (s_eff + 10.0):
+                if (
+                    s_eff > 0
+                    and s_dst
+                    and not getattr(node.ts_info, "has_invalid_user_timestamp", False)
+                    and node.ts_info.last_user_epoch <= (s_eff + 10.0)
+                ):
                     strict_sup = True
                     strict_archival_target = s_dst
             node.archival_eligible = strict_sup
@@ -1785,6 +1798,14 @@ def _assign_retention_reason(
         node.retention_detail = "active caller conversation is excluded from self-archival"
         return
 
+    if node.archival_eligible:
+        # 嚴格封存資格判定優先於展示用標題排序的重新啟用標記，避免與 find_superseded_conversations 結論分裂
+        node.retained = False
+        node.retention_code = "SUPERSEDED_PENDING_ARCHIVE"
+        target_short = (tip_cid or node.superseded_by)[:8] if (tip_cid or node.superseded_by) else "tip"
+        node.retention_detail = f"superseded by {target_short}; IDLE and eligible for --archive-superseded"
+        return
+
     if node.reactivated_by_user and node.superseded_by:
         node.retained = True
         node.retention_code = "REACTIVATED_BY_USER"
@@ -1798,14 +1819,6 @@ def _assign_retention_reason(
             node.retention_detail = (
                 f"user input recorded on parent after supersession (target {node.superseded_by[:8]})"
             )
-        return
-
-    if node.archival_eligible:
-        # 狀態機已判定淘汰（--scan 會折疊隱藏），僅因尚未執行 --archive-superseded 或背景封存而暫留於未封存清單
-        node.retained = False
-        node.retention_code = "SUPERSEDED_PENDING_ARCHIVE"
-        target_short = (tip_cid or node.superseded_by)[:8] if (tip_cid or node.superseded_by) else "tip"
-        node.retention_detail = f"superseded by {target_short}; IDLE and eligible for --archive-superseded"
         return
 
     # 以下為具有出向邊或 lineage 關係、但因安全邊界 fail-closed 而未被判定淘汰的保護情境

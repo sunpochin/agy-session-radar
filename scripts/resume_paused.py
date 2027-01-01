@@ -330,6 +330,8 @@ def archive_after_stop_worker(
     )
     if eff_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
+    if getattr(ts_info, "has_invalid_user_timestamp", False):
+        return {"ok": False, "reason": "INVALID_USER_TIMESTAMP"}
     if ts_info.last_user_epoch > (eff_ts + 10.0):
         return {"ok": False, "reason": "REACTIVATED_BY_USER"}
 
@@ -1098,8 +1100,12 @@ def find_superseded_conversations(
                 max_epoch=max_epoch,
                 inspect_fn=inspect_transcript,
             )
-            # 要求 tip 必須有合法且有界之正時間戳（eff_tip_ts > 0），缺時間證據時一律 fail-closed 不封存兄弟節點
-            if eff_tip_ts > 0 and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
+            # 要求 tip 必須有合法且有界之正時間戳，且父對話無無法排序的異常使用者時間戳，缺證據一律 fail-closed
+            if (
+                eff_tip_ts > 0
+                and not getattr(ts_info, "has_invalid_user_timestamp", False)
+                and ts_info.last_user_epoch <= (eff_tip_ts + 10.0)
+            ):
                 candidates.append(
                     {
                         "cid": cid,
@@ -1120,7 +1126,10 @@ def find_superseded_conversations(
         if eff_ts > 0 and dst:
             ts_info = transcript_cache.get(cid) or inspect_transcript(brain_dir, cid)
             transcript_cache[cid] = ts_info
-            if ts_info.last_user_epoch <= (eff_ts + 10.0):
+            if (
+                not getattr(ts_info, "has_invalid_user_timestamp", False)
+                and ts_info.last_user_epoch <= (eff_ts + 10.0)
+            ):
                 candidates.append(
                     {
                         "cid": cid,
