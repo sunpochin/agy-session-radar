@@ -1254,5 +1254,311 @@ class ResumePausedTests(unittest.TestCase):
         self.assertEqual(rp._sanitize_mobile_text("a" * 23 + "\\" + "b", 24), "a" * 23 + "…")
 
 
+class TranscriptSizeAndHighContextAdvisoryTests(unittest.TestCase):
+    """驗證零額外 syscall 的 transcript 位元組粗估訊號、JSON 向下相容、唯讀高上下文提示與不阻擋 --resume。"""
+
+    def _write_transcript(self, brain: str, cid: str, events: list) -> int:
+        log_dir = os.path.join(brain, cid, ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "transcript.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for ev in events:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        return os.path.getsize(path)
+
+    def test_missing_small_and_large_transcript_sizes_reuse_single_fstat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "config")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(os.path.join(cfg, "projects"), exist_ok=True)
+            os.makedirs(anc, exist_ok=True)
+
+            # 1. 缺少 transcript.jsonl 時 size_bytes 與 transcript_bytes 皆為 0
+            missing_ts = rp.inspect_transcript(brain, "synth-missing-0001")
+            self.assertFalse(missing_ts.exists)
+            self.assertEqual(missing_ts.size_bytes, 0)
+
+            # 2. 小型與大型合成 transcript 皆透過既有單次 os.fstat 記錄精確檔長
+            small_size = self._write_transcript(
+                brain,
+                "synth-small-0002",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": "Run check"},
+                    {"type": "TOOL_RESULT", "status": "DONE", "content": "partial output"},
+                ],
+            )
+            pad_text = "x" * (rp.HIGH_CONTEXT_TRANSCRIPT_BYTES + 4096)
+            large_paused_size = self._write_transcript(
+                brain,
+                "synth-lgp-0003",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": pad_text},
+                    {"type": "TOOL_RESULT", "status": "DONE", "content": "waiting for CI"},
+                ],
+            )
+            large_waiting_size = self._write_transcript(
+                brain,
+                "synth-lgw-0004",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": pad_text},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Option A or Option B?"},
+                ],
+            )
+            large_gate_size = self._write_transcript(
+                brain,
+                "synth-lgb-0005",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": pad_text},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": 'Waiting on PR review gate.\n<!-- radar-state:{"v":1,"state":"BLOCKED_GATE","reason":"pr_review","gate":"codex_review"} -->',
+                    },
+                ],
+            )
+            large_done_size = self._write_transcript(
+                brain,
+                "synth-lgd-0006",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": pad_text},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "All synthetic tasks completed."},
+                ],
+            )
+            large_running_size = self._write_transcript(
+                brain,
+                "synth-lgr-0007",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": pad_text},
+                ],
+            )
+
+            with mock.patch("radar_transcript.os.fstat", wraps=os.fstat) as m_fstat:
+                ts_large = rp.inspect_transcript(brain, "synth-lgp-0003")
+                self.assertEqual(m_fstat.call_count, 1)
+                self.assertTrue(ts_large.exists)
+                self.assertEqual(ts_large.size_bytes, large_paused_size)
+
+            convs = [
+                {
+                    "id": "synth-missing-0001",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Missing Transcript"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-small-0002",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Small Paused"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-lgp-0003",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Large Paused"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-lgw-0004",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Large Waiting"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-lgb-0005",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Large Gate"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-lgd-0006",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Large Done"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+                {
+                    "id": "synth-lgr-0007",
+                    "metadata": {"projectId": "p1", "createTime": "2026-12-26T10:00:00Z"},
+                    "annotations": {"title": "Large Running"},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+            ]
+
+            items, stats = rp.audit_sessions(
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=1798280000.0,
+            )
+            by_cid = {it.cid: it for it in items}
+            self.assertEqual(by_cid["synth-missing-0001"].transcript_bytes, 0)
+            self.assertEqual(by_cid["synth-small-0002"].transcript_bytes, small_size)
+            self.assertEqual(by_cid["synth-lgp-0003"].transcript_bytes, large_paused_size)
+            self.assertEqual(by_cid["synth-lgw-0004"].transcript_bytes, large_waiting_size)
+            self.assertEqual(by_cid["synth-lgb-0005"].transcript_bytes, large_gate_size)
+            self.assertEqual(by_cid["synth-lgd-0006"].transcript_bytes, large_done_size)
+            self.assertEqual(by_cid["synth-lgr-0007"].transcript_bytes, large_running_size)
+
+            self.assertFalse(rp.is_high_context_wait_advisory(by_cid["synth-missing-0001"]))
+            self.assertFalse(rp.is_high_context_wait_advisory(by_cid["synth-small-0002"]))
+            self.assertTrue(rp.is_high_context_wait_advisory(by_cid["synth-lgp-0003"]))
+            self.assertTrue(rp.is_high_context_wait_advisory(by_cid["synth-lgw-0004"]))
+            self.assertTrue(rp.is_high_context_wait_advisory(by_cid["synth-lgb-0005"]))
+            # DONE 與 RUNNING 絕不觸發暫停／等待高上下文交接提示
+            self.assertFalse(rp.is_high_context_wait_advisory(by_cid["synth-lgd-0006"]))
+            self.assertFalse(rp.is_high_context_wait_advisory(by_cid["synth-lgr-0007"]))
+
+            # Markdown 輸出僅在大型非 DONE 暫停／等待列附掛唯讀提示，並說明不阻擋 --resume
+            md = rp.format_markdown_report(items, stats, 12.0, include_done=True)
+            row_by_cid = {
+                ln.split("conversation://", 1)[1].split(")", 1)[0]: ln
+                for ln in md.splitlines()
+                if "conversation://" in ln
+            }
+            for adv_cid in ("synth-lgp-0003", "synth-lgw-0004", "synth-lgb-0005"):
+                self.assertIn("高上下文(", row_by_cid[adv_cid])
+            for quiet_cid in ("synth-missing-0001", "synth-small-0002", "synth-lgd-0006", "synth-lgr-0007"):
+                self.assertNotIn("高上下文(", row_by_cid[quiet_cid])
+            self.assertIn("不阻擋 `--resume`", md)
+
+            # 無高上下文項目時 Markdown 維持零多餘雜訊
+            md_small_only = rp.format_markdown_report([by_cid["synth-small-0002"]], stats, 5.0)
+            self.assertNotIn("高上下文", md_small_only)
+
+    def test_scan_json_compatibility_and_resume_not_blocked(self) -> None:
+        # 向下相容：未傳入 transcript_bytes 的既有呼叫端預設為 0
+        legacy_item = rp.SessionAuditItem(
+            cid="synth-legacy-0001",
+            title="Legacy Small",
+            project_id="p1",
+            project_name="demo",
+            workspace_path="/tmp/ws-legacy",
+            run_state="RUN_STATE_IDLE",
+            category="PAUSED_INTERRUPTED",
+            reason="mid-turn stop",
+            update_epoch=1798280000.0,
+            step_count=4,
+            state_source="structural",
+        )
+        self.assertEqual(legacy_item.transcript_bytes, 0)
+        self.assertEqual(rp.get_transcript_bytes(legacy_item), 0)
+
+        large_paused = rp.SessionAuditItem(
+            cid="synth-heavy-0002",
+            title="Heavy CI Wait",
+            project_id="p1",
+            project_name="demo",
+            workspace_path="/tmp/ws-heavy",
+            run_state="RUN_STATE_IDLE",
+            category="PAUSED_INTERRUPTED",
+            reason="mid-turn stop",
+            update_epoch=1798280100.0,
+            step_count=88,
+            state_source="structural",
+            transcript_bytes=rp.HIGH_CONTEXT_TRANSCRIPT_BYTES + 131072,
+        )
+        large_done = rp.SessionAuditItem(
+            cid="synth-done-0003",
+            title="Heavy Completed",
+            project_id="p1",
+            project_name="demo",
+            workspace_path="/tmp/ws-done",
+            run_state="RUN_STATE_IDLE",
+            category="DONE",
+            reason="已完成當輪交付",
+            update_epoch=1798280200.0,
+            step_count=90,
+            state_source="heuristic_fallback",
+            transcript_bytes=rp.HIGH_CONTEXT_TRANSCRIPT_BYTES + 262144,
+        )
+        items = [legacy_item, large_paused, large_done]
+        stats = {"listed": 3, "superseded_skipped": 0}
+
+        # 1. --scan --json 保留既有欄位並新增 transcript_bytes 與 high_context_advisory
+        with mock.patch.object(rp, "audit_sessions", return_value=(items, stats)):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rp.main(["--scan", "--json", "--include-done", "--dry-run"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            sessions = {s["cid"]: s for s in payload["sessions"]}
+            self.assertEqual(sessions["synth-legacy-0001"]["transcript_bytes"], 0)
+            self.assertFalse(sessions["synth-legacy-0001"]["high_context_advisory"])
+            self.assertNotIn("high_context_advisory_note", sessions["synth-legacy-0001"])
+
+            self.assertEqual(
+                sessions["synth-heavy-0002"]["transcript_bytes"],
+                rp.HIGH_CONTEXT_TRANSCRIPT_BYTES + 131072,
+            )
+            self.assertTrue(sessions["synth-heavy-0002"]["high_context_advisory"])
+            self.assertIn("not an exact token count", sessions["synth-heavy-0002"]["high_context_advisory_note"])
+
+            self.assertEqual(
+                sessions["synth-done-0003"]["transcript_bytes"],
+                rp.HIGH_CONTEXT_TRANSCRIPT_BYTES + 262144,
+            )
+            self.assertFalse(sessions["synth-done-0003"]["high_context_advisory"])
+            self.assertNotIn("high_context_advisory_note", sessions["synth-done-0003"])
+
+            # 驗證既有關鍵欄位完整保留（向下相容）
+            for legacy_key in (
+                "cid",
+                "title",
+                "project_id",
+                "project_name",
+                "workspace_path",
+                "category",
+                "state_source",
+                "reason",
+                "step_count",
+                "model",
+                "retry_depth",
+                "stalled_loop",
+                "circuit_breaker",
+                "worktree_conflicts",
+            ):
+                self.assertIn(legacy_key, sessions["synth-heavy-0002"])
+
+        # 2. --resume 絕不因 transcript_bytes 過大而阻擋或略過派發
+        selected = rp.select_targets([large_paused], [], include_waiting=False)
+        self.assertEqual([it.cid for it in selected], ["synth-heavy-0002"])
+        with (
+            tempfile.TemporaryDirectory() as lock_dir,
+            mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir}),
+            mock.patch.object(rp, "audit_sessions", return_value=([large_paused], {"listed": 1, "superseded_skipped": 0})),
+        ):
+            buf_res = io.StringIO()
+            with contextlib.redirect_stdout(buf_res):
+                rc_res = rp.main(["--resume", "--dry-run", "--json"])
+            self.assertEqual(rc_res, 0)
+            res_payload = json.loads(buf_res.getvalue())
+            self.assertTrue(res_payload["ok"])
+            self.assertEqual(res_payload["skipped"], [])
+            self.assertEqual(len(res_payload["resumed"]), 1)
+            self.assertEqual(res_payload["resumed"][0]["source_cid"], "synth-heavy-0002")
+            self.assertTrue(res_payload["resumed"][0]["ok"])
+
+    def test_get_transcript_bytes_defends_invalid_values(self) -> None:
+        item = rp.SessionAuditItem(
+            cid="synth-bad-0001",
+            title="Bad Size",
+            project_id="p1",
+            project_name="demo",
+            workspace_path="/tmp/ws-bad",
+            run_state="RUN_STATE_IDLE",
+            category="PAUSED_INTERRUPTED",
+            reason="mid-turn stop",
+            update_epoch=1798280000.0,
+            step_count=1,
+        )
+        for bad in (True, -5, None, "999999"):
+            item.transcript_bytes = bad  # type: ignore[assignment]
+            self.assertEqual(rp.get_transcript_bytes(item), 0)
+            self.assertFalse(rp.is_high_context_wait_advisory(item))
+
+
 if __name__ == "__main__":
     unittest.main()

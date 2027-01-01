@@ -107,6 +107,19 @@ The scanner automatically:
   (outside any code block):
   `<!-- radar-state:{"v":1,"state":"WAITING_USER|BLOCKED_GATE","reason":"short_code","gate":null|"gate_name"} -->`
   Bulk `--resume --include-waiting` fails closed and only allows explicit Tier-2 EOF-contract `WAITING_USER` sessions (never heuristic-only guesses).
+- **High-context wait handoff advisory (`transcript_bytes`, read-only)**:
+  `--scan` and `--scan --json` surface `transcript_bytes` (default `0` when
+  absent, captured with zero extra syscalls from `os.fstat(fd).st_size` on
+  `transcript.jsonl`) and `high_context_advisory` when a non-`DONE` paused or
+  waiting leaf reaches `512 KiB` (`HIGH_CONTEXT_TRANSCRIPT_BYTES`). Treat
+  `transcript_bytes` strictly as a rough byte-size proxy, not an exact token
+  count, and never as a hard gate (`--resume` is not blocked). When resuming a
+  large-transcript session that is only waiting on CI or a rate-limit cooldown,
+  advise handing off to a fresh low-context continuation session before
+  scheduling the next wait; follow Layer 1 SSOT
+  ([`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills),
+  [#35](https://github.com/sunpochin/agent-verification-skills/issues/35)) for
+  the token break-even rule instead of duplicating that theory here.
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash
   python3 "$RADAR_PY" --archive-superseded
