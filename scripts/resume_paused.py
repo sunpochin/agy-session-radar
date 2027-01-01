@@ -242,54 +242,73 @@ def archive_after_stop_worker(
     """
     src = (source_cid or "").strip()
     child = (verify_child_cid or "").strip()
-    if not src or src == child:
+    if not rcb._as_valid_cid(src) or (child and not rcb._as_valid_cid(child)) or src == child:
         return {"ok": False, "reason": "INVALID_SOURCE_OR_SELF"}
 
     anc_dir = os.path.expanduser(
         anchor_root or os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors"
     )
+    clean_anc = anc_dir.rstrip(os.sep) or anc_dir
+    if os.path.islink(clean_anc):
+        return {"ok": False, "reason": "SYMLINK_ANCHOR_ROOT"}
+    anc_dir = clean_anc
     brain_dir = os.path.expanduser(
         brain_root or os.getenv("ANTIGRAVITY_BRAIN_ROOT") or "~/.gemini/antigravity/brain"
     )
+    clean_brain = brain_dir.rstrip(os.sep) or brain_dir
+    if os.path.islink(clean_brain):
+        # 拒絕 symlink brain_root，避免 inspect_transcript 回傳 last_user_epoch=0 後被誤判為無真人重新介入
+        return {"ok": False, "reason": "SYMLINK_BRAIN_ROOT"}
+    brain_dir = clean_brain
 
-    # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；必須同時驗證 source_cid 與 spawned_cid 完全相符
+    # 若未顯式傳入 child，改以 O_NOFOLLOW | O_NONBLOCK + S_ISREG 安全讀取 relay 紀錄，拒絕 symlink / FIFO / 超大檔
     relay_ts = 0.0
     skey = session_key_for_cid(src)
-    relay_fp = os.path.join(anc_dir, ".relays", f"relay-{skey}.json")
-    if os.path.isfile(relay_fp):
-        try:
-            with open(relay_fp, "r", encoding="utf-8") as f:
-                rel = json.load(f)
-            if isinstance(rel, dict):
-                rel_src = str(rel.get("source_cid") or "").strip()
-                rel_spawned = str(rel.get("spawned_cid") or "").strip()
-                if not rel_src or rel_src == src:
-                    if not child:
-                        child = rel_spawned
-                    if child and rel_spawned == child:
-                        relay_ts = _finite_epoch(rel.get("created_at"))
-        except (OSError, ValueError, RecursionError):
-            pass
+    relays_dir = os.path.join(anc_dir, ".relays")
+    relay_fp = os.path.join(relays_dir, f"relay-{skey}.json")
+    if os.path.isdir(relays_dir) and not os.path.islink(relays_dir):
+        rel = rcb._read_bounded_regular_json(
+            relay_fp,
+            root_dir=anc_dir,
+            rel_parts=(".relays", f"relay-{skey}.json"),
+            real_root=os.path.realpath(anc_dir),
+        )
+        if isinstance(rel, dict):
+            raw_rel_src = rel.get("source_cid")
+            rel_src_omitted = raw_rel_src is None or (isinstance(raw_rel_src, str) and not raw_rel_src.strip())
+            rel_src = "" if rel_src_omitted else rcb._as_valid_cid(raw_rel_src)
+            rel_spawned = rcb._as_valid_cid(rel.get("spawned_cid"))
+            # 僅允許 genuinely omitted 的 source_cid 略過比對；若欄位有值但驗證失敗（如 True、../other）則拒絕採信
+            if rel_src_omitted or rel_src == src:
+                if not child:
+                    child = rel_spawned
+                if child and rel_spawned == child:
+                    relay_ts = _finite_epoch(rel.get("created_at"))
 
     if not child or child == src:
         return {"ok": False, "reason": "NO_CHILD_TO_VERIFY"}
 
-    # 若 relay 缺失、格式異常或指向不同子對話，改查完全吻合的 binding 紀錄；仍無有效正時間戳時於此直接 fail-closed，
-    # 嚴禁以子對話 transcript 時間戳把 0.0 偷升成有效交棒時間。
+    # 若 relay 缺失、格式異常或指向不同子對話，改以安全有界讀取查詢完全吻合的 binding 紀錄
     if relay_ts <= 0:
         ckey = session_key_for_cid(child)
-        binding_fp = os.path.join(anc_dir, ".bindings", f"binding-{ckey}.json")
-        if os.path.isfile(binding_fp):
-            try:
-                with open(binding_fp, "r", encoding="utf-8") as f:
-                    bnd = json.load(f)
-                if isinstance(bnd, dict):
-                    bnd_parent = str(bnd.get("parent_cid") or "").strip()
-                    bnd_spawned = str(bnd.get("spawned_cid") or "").strip()
-                    if bnd_parent == src and (not bnd_spawned or bnd_spawned == child):
-                        relay_ts = _finite_epoch(bnd.get("created_at"))
-            except (OSError, ValueError, RecursionError):
-                pass
+        bindings_dir = os.path.join(anc_dir, ".bindings")
+        binding_fp = os.path.join(bindings_dir, f"binding-{ckey}.json")
+        if os.path.isdir(bindings_dir) and not os.path.islink(bindings_dir):
+            bnd = rcb._read_bounded_regular_json(
+                binding_fp,
+                root_dir=anc_dir,
+                rel_parts=(".bindings", f"binding-{ckey}.json"),
+                real_root=os.path.realpath(anc_dir),
+            )
+            if isinstance(bnd, dict):
+                bnd_parent = rcb._as_valid_cid(bnd.get("parent_cid"))
+                raw_bnd_spawned = bnd.get("spawned_cid")
+                bnd_spawned_omitted = raw_bnd_spawned is None or (
+                    isinstance(raw_bnd_spawned, str) and not raw_bnd_spawned.strip()
+                )
+                bnd_spawned = "" if bnd_spawned_omitted else rcb._as_valid_cid(raw_bnd_spawned)
+                if bnd_parent == src and (bnd_spawned_omitted or bnd_spawned == child):
+                    relay_ts = _finite_epoch(bnd.get("created_at"))
 
     if relay_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
@@ -315,6 +334,8 @@ def archive_after_stop_worker(
     )
     if eff_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
+    if getattr(ts_info, "has_invalid_user_timestamp", False):
+        return {"ok": False, "reason": "INVALID_USER_TIMESTAMP"}
     if ts_info.last_user_epoch > (eff_ts + 10.0):
         return {"ok": False, "reason": "REACTIVATED_BY_USER"}
 
@@ -327,7 +348,7 @@ def archive_after_stop_worker(
             if isinstance(child_resp, dict)
             else {}
         )
-        if not isinstance(child_conv, dict) or not child_conv.get("id"):
+        if not isinstance(child_conv, dict) or child_conv.get("id") != child:
             return {"ok": False, "reason": "CHILD_NOT_FOUND"}
         # 存在但非 dict 的 annotations 無法確認子對話是否已封存，必須 fail-closed 不得繼續封存父對話。
         child_ann = _optional_dict(child_conv.get("annotations"))
@@ -415,9 +436,80 @@ class SessionAuditItem:
     running_idle_mins: int = 0
 
 
+def _dedupe_conversations_deterministic(
+    conversations: Sequence[Dict[str, Any]],
+    *,
+    max_epoch: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    對重複 CID 的對話清單做順序不變且 fail-closed 的決定性去重：
+    偏好仍在 RUNNING、狀態／annotations 畸形（含非字串 runState）、非 IDLE 狀態（如 WAITING）、未封存，
+    並排除超過 max_epoch 的偽造未來時間戳，再以最新 updateTime/createTime 取捨。
+    """
+    by_id: Dict[str, Dict[str, Any]] = {}
+    ranks: Dict[str, Tuple[int, int, int, int, int, float, float, str, str, str, str, str, str]] = {}
+    for conv in conversations:
+        if not isinstance(conv, dict):
+            continue
+        cid = rcb._as_valid_cid(conv.get("id"))
+        if not cid:
+            continue
+        meta = _as_dict(conv.get("metadata"))
+        ann_opt = _optional_dict(conv.get("annotations"))
+        state_opt = _optional_dict(conv.get("state"))
+        raw_rs = (state_opt or {}).get("runState")
+        rs_invalid = raw_rs is not None and not isinstance(raw_rs, str)
+        malformed = 1 if (ann_opt is None or state_opt is None or rs_invalid) else 0
+        run_state = raw_rs if isinstance(raw_rs, str) and raw_rs else "RUN_STATE_IDLE"
+        is_running = 1 if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
+        not_idle = 1 if (run_state != "RUN_STATE_IDLE") else 0
+        not_archived = 0 if (ann_opt is not None and ann_opt.get("archived")) else 1
+        c_ts = _finite_epoch(parse_iso_epoch(meta.get("createTime")))
+        u_ts = _finite_epoch(parse_iso_epoch((state_opt or {}).get("updateTime"))) or c_ts
+        if max_epoch is not None:
+            if c_ts > max_epoch:
+                c_ts = 0.0
+            if u_ts > max_epoch:
+                u_ts = 0.0
+        tags_key = "|".join(
+            sorted(_as_str_list(meta.get("tags")) + _as_str_list((ann_opt or {}).get("tags")))
+        )
+        parent_key = str(meta.get("parentConversationId") or "").strip()
+        # 同 rank 下優先保留頂層會話，再依 runState/projectId/title 與正規化 JSON 穩定打破平手，杜絕順序相依
+        is_top_level = 0 if parent_key else 1
+        proj_key = str(meta.get("projectId") or "")
+        title_key = str((ann_opt or {}).get("title") or "")
+        try:
+            canon_key = json.dumps(conv, sort_keys=True, ensure_ascii=True, default=str)
+        except (TypeError, ValueError, RecursionError):
+            canon_key = ""
+        rank = (
+            is_running,
+            malformed,
+            not_idle,
+            not_archived,
+            is_top_level,
+            u_ts,
+            c_ts,
+            tags_key,
+            parent_key,
+            run_state,
+            proj_key,
+            title_key,
+            canon_key,
+        )
+        prev = ranks.get(cid)
+        if prev is None or rank > prev:
+            ranks[cid] = rank
+            by_id[cid] = conv
+    return [by_id[k] for k in sorted(by_id.keys())]
+
+
 def _collect_tag_lineage_details(
     conversations: List[Dict[str, Any]],
     anchor_store: Optional[AnchorLineageStore] = None,
+    *,
+    allow_title_seq_fallback: bool = True,
 ) -> Tuple[
     Dict[str, float],
     Set[str],
@@ -434,7 +526,7 @@ def _collect_tag_lineage_details(
     for conv in conversations:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = rcb._as_valid_cid(conv.get("id"))
         if not cid:
             continue
         meta = _as_dict(conv.get("metadata"))
@@ -445,10 +537,12 @@ def _collect_tag_lineage_details(
         created_ts = _finite_epoch(parse_iso_epoch(meta.get("createTime")))
         updated_ts = _finite_epoch(parse_iso_epoch(state.get("updateTime"))) or created_ts
         is_running = 1 if str(state.get("runState") or "") in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
+        is_subagent = bool(str(meta.get("parentConversationId") or "").strip())
 
+        # 破壞性自動封存僅在有權威 anchor_store relay 佐證時允許簡繁標題序號回退，避免未掛接 relay 的 `· 續 #99` 劫持 tip
         inc = _as_dict(anchor_store.incoming_by_spawned.get(cid)) if anchor_store else {}
         seq = _parse_nonneg_int(inc.get("seq"))
-        if not seq:
+        if not seq and (allow_title_seq_fallback or bool(inc)):
             title_str = str(ann.get("title") or state.get("summary") or "")
             m_seq = re.search(r"·\s*(?:续|續)\s*#(\d+)\b", title_str)
             if m_seq:
@@ -457,9 +551,9 @@ def _collect_tag_lineage_details(
 
         for tag in tags:
             if tag.startswith(RESUMED_FROM_PREFIX):
-                parent_cid = tag[len(RESUMED_FROM_PREFIX) :].strip()
-                # 排除自指標籤，並保留真實子對話 cid 以便計算子對話最新使用者活動時間
-                if parent_cid and parent_cid != cid:
+                parent_cid = rcb._as_valid_cid(tag[len(RESUMED_FROM_PREFIX) :])
+                # 子代理不得透過 resumed-from: 淘汰父對話；同時排除自指標籤與非法 CID
+                if not is_subagent and parent_cid and parent_cid != cid:
                     edge_ts = created_ts or updated_ts
                     superseded_at[parent_cid] = max(superseded_at.get(parent_cid, 0.0), edge_ts)
                     if edge_ts > 0:
@@ -468,7 +562,7 @@ def _collect_tag_lineage_details(
                 lineage_id = tag.split(":", 1)[1].strip()
 
         # 已封存節點、畸形 annotations 與子代理不得競逐 lineage tip，避免把唯一仍活躍的主對話誤判為舊兄弟節點
-        if lineage_id and ann_opt is not None and not ann.get("archived") and not meta.get("parentConversationId"):
+        if lineage_id and ann_opt is not None and not ann.get("archived") and not is_subagent:
             lineage_members.setdefault(lineage_id, []).append(
                 (is_running, seq, created_ts, updated_ts, cid)
             )
@@ -525,17 +619,47 @@ def _build_supersession_edges(
     """整併原生標籤與 Compaction Guard relay 的有效出向交棒邊，過濾無效時間戳與自指循環。"""
     edges: Dict[str, List[Tuple[float, str]]] = {}
     for src_cid, edge_list in tag_edges.items():
+        clean_src = rcb._as_valid_cid(src_cid)
+        if not clean_src:
+            continue
         for ts, dst in edge_list:
+            clean_dst = rcb._as_valid_cid(dst)
             clean_ts = _finite_epoch(ts)
-            if dst and dst != src_cid and clean_ts > 0:
-                edges.setdefault(src_cid, []).append((clean_ts, dst))
+            if clean_dst and clean_dst != clean_src and clean_ts > 0:
+                edges.setdefault(clean_src, []).append((clean_ts, clean_dst))
     for src_cid, rel_list in anchor_store.outgoing_by_source.items():
+        clean_src = rcb._as_valid_cid(src_cid)
+        if not clean_src:
+            continue
         for rel in rel_list:
-            dst = str(rel.get("spawned_cid") or "").strip()
+            dst = rcb._as_valid_cid(rel.get("spawned_cid"))
             clean_ts = _finite_epoch(rel.get("created_at"))
-            if dst and dst != src_cid and clean_ts > 0:
-                edges.setdefault(src_cid, []).append((clean_ts, dst))
+            if dst and dst != clean_src and clean_ts > 0:
+                edges.setdefault(clean_src, []).append((clean_ts, dst))
     return edges
+
+
+def _can_reach_node(
+    start_cid: str,
+    target_cid: str,
+    edges: Dict[str, List[Tuple[float, str]]],
+) -> bool:
+    if not start_cid or not target_cid:
+        return False
+    seen: Set[str] = set()
+    stack = [start_cid]
+    while stack:
+        cur = stack.pop()
+        if cur == target_cid:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for _, nxt in edges.get(cur, ()):
+            if nxt not in seen:
+                stack.append(nxt)
+    return False
+
 
 
 def _best_supersession_target(
@@ -547,13 +671,14 @@ def _best_supersession_target(
     transcript_cache: Dict[str, TranscriptSummary],
     max_epoch: Optional[float] = None,
 ) -> Tuple[float, str]:
-    """在所有存在活躍接棒目標的出向邊中選出有效時間點最大的子對話（避免早期 relay 的較新子對話活動被後建邊覆蓋）。"""
+    """在所有存在活躍接棒目標的出向邊中選出最佳子對話：優先挑選非循環出口分支，其次依有效時間點取大。"""
+    best_rank: Tuple[int, float, float, str] = (-1, 0.0, 0.0, "")
     best_eff = 0.0
-    best_sup = 0.0
     best_dst = ""
     for sup_ts, dst in edges.get(src_cid, ()):
         if not _has_active_target(dst, active_cids, edges, source_cid=src_cid):
             continue
+        is_exit = 0 if _can_reach_node(dst, src_cid, edges) else 1
         eff = effective_supersession_epoch(
             brain_dir,
             sup_ts,
@@ -564,9 +689,13 @@ def _best_supersession_target(
             max_epoch=max_epoch,
             inspect_fn=inspect_transcript,
         )
-        if (eff, sup_ts, dst) > (best_eff, best_sup, best_dst):
+        # 拒絕超過 max_epoch 或無效的邊（eff <= 0），防止偽造未來出口時間戳遮蔽合法循環邊
+        if eff <= 0.0:
+            continue
+        rank = (is_exit, eff, sup_ts, dst)
+        if rank > best_rank:
+            best_rank = rank
             best_eff = eff
-            best_sup = sup_ts
             best_dst = dst
     return best_eff, best_dst
 
@@ -926,38 +1055,51 @@ def find_superseded_conversations(
         else os.getenv("ANTIGRAVITY_CONVERSATION_ID", "")
     ).strip()
     brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    clean_brain = brain_dir.rstrip(os.sep) or brain_dir
+    if os.path.islink(clean_brain):
+        # 拒絕 symlink brain_root，防止無法確認真人是否於交棒後重新發言而誤封存活躍對話
+        return []
+    brain_dir = clean_brain
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
 
-    convs = conversations if conversations is not None else list_recent_conversations(limit)
-    anchor_store = load_anchor_store(anc_dir)
-    _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
-        convs, anchor_store
-    )
-    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
-    # 畸形 annotations 無法確認是否已封存，排除於 active_cids 之外以免誤壓制或觸發父對話封存。
-    active_cids: Set[str] = set()
-    for conv in convs:
-        if not isinstance(conv, dict):
-            continue
-        conv_id = str(conv.get("id") or "").strip()
-        if not conv_id:
-            continue
-        conv_ann = _optional_dict(conv.get("annotations"))
-        if conv_ann is not None and not conv_ann.get("archived"):
-            active_cids.add(conv_id)
-    transcript_cache: Dict[str, TranscriptSummary] = {}
-    # 未指定時鐘覆寫時預設採用真實系統時間，確保正式路徑同樣執行未來時間戳防護；非有限值或 bool 直接 fail-closed。
+    # 先驗證 now_epoch 並計算 max_epoch 再去重，避免偽造未來時間戳覆寫合法狀態
     now = time.time() if now_epoch is None else now_epoch
     if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         return []
     max_epoch = now + 300.0
 
+    raw_convs = conversations if conversations is not None else list_recent_conversations(limit)
+    convs = _dedupe_conversations_deterministic(raw_convs, max_epoch=max_epoch)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
+    _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
+        convs, anchor_store, allow_title_seq_fallback=False
+    )
+    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+    # 畸形 annotations、非法 CID 或子代理排除於 active_cids 之外，以免誤壓制或觸發父對話封存。
+    active_cids: Set[str] = set()
+    for conv in convs:
+        if not isinstance(conv, dict):
+            continue
+        conv_id = rcb._as_valid_cid(conv.get("id"))
+        if not conv_id:
+            continue
+        conv_meta = _as_dict(conv.get("metadata"))
+        if str(conv_meta.get("parentConversationId") or "").strip():
+            continue
+        conv_ann = _optional_dict(conv.get("annotations"))
+        if conv_ann is not None and not conv_ann.get("archived"):
+            active_cids.add(conv_id)
+    transcript_cache: Dict[str, TranscriptSummary] = {}
+
     candidates: List[Dict[str, Any]] = []
     for conv in convs:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = rcb._as_valid_cid(conv.get("id"))
         if not cid or cid == caller:
+            continue
+        # 子代理絕不可作為封存候選對象，並統一以 .strip() 判定避免空白 parentConversationId 造成 split-brain
+        if str(_as_dict(conv.get("metadata")).get("parentConversationId") or "").strip():
             continue
         ann = _optional_dict(conv.get("annotations"))
         if ann is None or ann.get("archived"):
@@ -985,9 +1127,12 @@ def find_superseded_conversations(
                 max_epoch=max_epoch,
                 inspect_fn=inspect_transcript,
             )
-            # 若 tip 時間戳被判定為未來偏差（tip_ts > 0 但 eff_tip_ts == 0），一律 fail-closed 不得封存兄弟節點；
-            # 若使用者在終端葉節點之後又回到舊兄弟節點發言，同樣保留不封存。
-            if (eff_tip_ts > 0 or tip_ts <= 0) and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
+            # 要求 tip 必須有合法且有界之正時間戳，且父對話無無法排序的異常使用者時間戳，缺證據一律 fail-closed
+            if (
+                eff_tip_ts > 0
+                and not getattr(ts_info, "has_invalid_user_timestamp", False)
+                and ts_info.last_user_epoch <= (eff_tip_ts + 10.0)
+            ):
                 candidates.append(
                     {
                         "cid": cid,
@@ -1008,7 +1153,10 @@ def find_superseded_conversations(
         if eff_ts > 0 and dst:
             ts_info = transcript_cache.get(cid) or inspect_transcript(brain_dir, cid)
             transcript_cache[cid] = ts_info
-            if ts_info.last_user_epoch <= (eff_ts + 10.0):
+            if (
+                not getattr(ts_info, "has_invalid_user_timestamp", False)
+                and ts_info.last_user_epoch <= (eff_ts + 10.0)
+            ):
                 candidates.append(
                     {
                         "cid": cid,
@@ -1134,7 +1282,7 @@ def find_archivable_done_sessions(
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     convs = conversations if conversations is not None else list_recent_conversations(limit)
 
-    anchor_store = load_anchor_store(anc_dir)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
     _, _, tag_edges, _ = _collect_tag_lineage_details(convs, anchor_store)
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
 
@@ -1365,6 +1513,8 @@ def audit_sessions(
 ) -> Tuple[List[SessionAuditItem], Dict[str, int]]:
     eff_max_retries = rcb.validate_max_retries(max_retries)
     now = time.time() if now_epoch is None else now_epoch
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise ValueError("INVALID_NOW_EPOCH")
     caller = (
         caller_cid
         if caller_cid is not None
@@ -1374,22 +1524,25 @@ def audit_sessions(
     cfg_dir = os.path.expanduser(config_root or "~/.gemini/config")
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
 
-    convs = conversations if conversations is not None else list_recent_conversations(limit)
+    raw_convs = conversations if conversations is not None else list_recent_conversations(limit)
+    max_epoch = now + 300.0
+    convs = _dedupe_conversations_deterministic(raw_convs, max_epoch=max_epoch)
     projects_map = load_projects_map(cfg_dir)
-    anchor_store = load_anchor_store(anc_dir)
+    anchor_store = load_anchor_store(anc_dir, now_epoch=now)
     _, older_lineage_siblings, tag_edges, older_lineage_tips = _collect_tag_lineage_details(
-        convs, anchor_store
+        convs, anchor_store, allow_title_seq_fallback=True
     )
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+    # 與 find_superseded_conversations 對齊，排除子代理以免把執行中的子代理誤當成父對話的接棒目標
     active_cids = {
         rcb._as_valid_cid(conv.get("id"))
         for conv in convs
         if isinstance(conv, dict)
         and rcb._as_valid_cid(conv.get("id"))
+        and not str(_as_dict(conv.get("metadata")).get("parentConversationId") or "").strip()
         and not _as_dict(conv.get("annotations")).get("archived")
     }
     transcript_cache: Dict[str, TranscriptSummary] = {}
-    max_epoch = (now + 300.0) if math.isfinite(now) else None
 
     cutoff_epoch = (
         now - (max_age_hours * 3600.0)
@@ -1765,10 +1918,17 @@ def format_markdown_report(
 
 
 def _sanitize_mobile_text(text: str, max_len: int) -> str:
-    # 先壓平所有空白／控制字元／Unicode 行分隔符並截斷，最後才跳脫反斜線，避免截斷劈開 \\ 導致連結毀損
+    # 先壓平空白／控制字元／行分隔符、中和 HTML/autolink/Markdown 符號並截斷，最後才跳脫反斜線
     cleaned = _MOBILE_CONTROL_RE.sub(" ", text or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    cleaned = cleaned.replace("[", "(").replace("]", ")").replace("|", "/")
+    cleaned = (
+        cleaned.replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("`", "'")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("|", "/")
+    )
     if len(cleaned) > max_len:
         cleaned = cleaned[: max(1, max_len - 1)] + "…"
     return cleaned.replace("\\", "\\\\")
@@ -2129,19 +2289,30 @@ def select_targets(
     include_waiting: bool,
 ) -> List[SessionAuditItem]:
     if cid_filters:
-        prefixes = [c.strip().lower() for c in cid_filters if c.strip()]
+        raw_prefixes = [c.strip() for c in cid_filters if c.strip()]
         non_running = [it for it in items if it.category != "RUNNING"]
         selected: List[SessionAuditItem] = []
         seen: Set[str] = set()
-        for prefix in prefixes:
-            # 先嘗試完整 CID 精確匹配，否則前綴撞到多筆非執行中對話時必須 fail-closed
+        for raw_prefix in raw_prefixes:
+            prefix = raw_prefix.lower()
+            # 先於全部 items（含 RUNNING）檢查精確匹配：若精確命中的對話仍在 RUNNING，拒絕滑落誤選同前綴兄弟節點
+            all_exact_cs = [it for it in items if it.cid == raw_prefix]
+            all_exact = [it for it in items if it.cid.lower() == prefix]
+            if len(all_exact_cs) == 1 and all_exact_cs[0].category == "RUNNING":
+                continue
+            if len(all_exact_cs) == 0 and len(all_exact) == 1 and all_exact[0].category == "RUNNING":
+                continue
+            # 先區分大小寫精確比對，再退回不分大小寫精確／前綴；多筆撞名一律 fail-closed
+            exact_cs = [it for it in non_running if it.cid == raw_prefix]
             exact = [it for it in non_running if it.cid.lower() == prefix]
-            if len(exact) == 1:
+            if len(exact_cs) == 1:
+                matched = exact_cs
+            elif len(exact) == 1:
                 matched = exact
             else:
                 matched = [it for it in non_running if it.cid.lower().startswith(prefix)]
                 if len(matched) > 1:
-                    raise AmbiguousCidError(prefix, matched)
+                    raise AmbiguousCidError(raw_prefix, matched)
             for it in matched:
                 if it.cid not in seen:
                     seen.add(it.cid)

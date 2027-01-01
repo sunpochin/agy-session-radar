@@ -153,11 +153,11 @@ def annotate_worktree_conflicts(
             continue
         for it in group:
             cid = str(getattr(it, "cid", ""))
-            cid_low = cid.lower()
+            # 以大小寫區分的 CID 比對排除重複同 CID 紀錄，同時讓 abcd1234 vs ABCD1234 仍互相標記衝突
             peers = [
                 str(getattr(other, "cid", ""))
                 for other in group
-                if str(getattr(other, "cid", "")).lower() != cid_low
+                if str(getattr(other, "cid", "")) != cid
             ]
             if peers:
                 conflicts[cid] = peers

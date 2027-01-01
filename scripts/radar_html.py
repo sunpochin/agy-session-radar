@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import radar_circuit_breaker as rcb
 import radar_guardrails as rg
 
 DEFAULT_SCAN_LIMIT = 80
@@ -25,9 +26,27 @@ DEFAULT_MAX_RETRIES = 3
 
 # 嚴格白名單：必須以 ASCII 英數開頭（阻絕前導減號旗標注入），僅允許英數與 _ . : -，徹底隔絕 shell 元字元與換行
 _SAFE_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_CONTROL_OR_LINE_SEP_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
-# 濾除 C0 控制字元、DEL 與 Unicode 非字元，並將孤立 UTF-16 代理項替換掉以避免 UTF-8 寫檔拋出 UnicodeEncodeError
-_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+_UNICODE_NONCHARS = (
+    "\ufdd0-\ufdef\ufffe\uffff"
+    "\U0001fffe-\U0001ffff\U0002fffe-\U0002ffff\U0003fffe-\U0003ffff\U0004fffe-\U0004ffff"
+    "\U0005fffe-\U0005ffff\U0006fffe-\U0006ffff\U0007fffe-\U0007ffff\U0008fffe-\U0008ffff"
+    "\U0009fffe-\U0009ffff\U000afffe-\U000affff\U000bfffe-\U000bffff\U000cfffe-\U000cffff"
+    "\U000dfffe-\U000dffff\U000efffe-\U000effff\U000ffffe-\U000fffff\U0010fffe-\U0010ffff"
+)
+# 額外涵蓋零寬字元、軟連字號、填充符、變體選擇符與 Tag 區塊，與 JS 剪貼簿防護維持一致
+_EXTRA_CTRL_AND_INVIS = (
+    r"\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f"
+    r"\u200b-\u200f\u2060-\u2065\u2800\u3164\u00ad\ufeff\uffa0\ufe00-\ufe0f"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef"
+)
+# 涵蓋 C0/DEL/C1 控制字元、BiDi 排版／隔離符、隱形填充／Tag、行分隔符、孤立代理項與 Unicode 非字元
+_CONTROL_OR_LINE_SEP_RE = re.compile(
+    rf"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff{_EXTRA_CTRL_AND_INVIS}{_UNICODE_NONCHARS}]"
+)
+# 濾除 C0/DEL/C1、BiDi、隱形填充／Tag 與 Unicode 非字元（保留 \u2028/\u2029 交由 escape_html 與 escape_json_for_script 轉實體/逸出）
+_ILLEGAL_CTRL_RE = re.compile(
+    rf"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069{_EXTRA_CTRL_AND_INVIS}{_UNICODE_NONCHARS}]"
+)
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 # 補齊 CSP3 不會自動繼承 default-src 的 base-uri 與 form-action，阻絕基底網址劫持與表單外送
@@ -78,20 +97,36 @@ def escape_html(val: Any) -> str:
     return escaped.replace("\u2028", "&#x2028;").replace("\u2029", "&#x2029;")
 
 
-def _sanitize_for_json(obj: Any) -> Any:
-    """遞迴清理 JSON 結構中的非有限浮點數（NaN/Inf）與非法字元，防止 json.dumps(allow_nan=False) 失敗。"""
+def _sanitize_for_json(obj: Any, _seen: Optional[set] = None) -> Any:
+    """遞迴清理 JSON 結構中的非有限浮點數、循環參照、清理後鍵碰撞與非法字元，防止 json.dumps 失敗或靜默覆蓋鍵值。"""
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
-        return obj
+        # 避免 Python 3.11+ int_max_str_digits (4300) 在序列化超大整數時觸發 ValueError，同時保留奈秒時間戳與大位元組數
+        return max(-(10**100), min(10**100, obj))
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else 0.0
     if isinstance(obj, str):
         return clean_untrusted_text(obj)
-    if isinstance(obj, dict):
-        return {clean_untrusted_text(k): _sanitize_for_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_for_json(v) for v in obj]
+    if _seen is None:
+        _seen = set()
+    obj_id = id(obj)
+    if obj_id in _seen:
+        raise ValueError("Circular reference detected in JSON payload")
+    _seen.add(obj_id)
+    try:
+        if isinstance(obj, dict):
+            cleaned_dict: Dict[str, Any] = {}
+            for k, v in obj.items():
+                ck = clean_untrusted_text(k)
+                if ck in cleaned_dict:
+                    raise ValueError(f"Duplicate JSON key after sanitization: {ck!r}")
+                cleaned_dict[ck] = _sanitize_for_json(v, _seen)
+            return cleaned_dict
+        if isinstance(obj, (list, tuple)):
+            return [_sanitize_for_json(v, _seen) for v in obj]
+    finally:
+        _seen.discard(obj_id)
     return clean_untrusted_text(obj)
 
 
@@ -126,14 +161,28 @@ def _format_shell_path(
     use_realpath: bool = True,
 ) -> str:
     """跳脫腳本或執行檔路徑；位於家目錄下時保留未引號 ~/ 前綴以避免把本機個人家目錄絕對路徑寫入匯出檔。"""
-    if not use_realpath and os.sep not in raw_path and (not os.altsep or os.altsep not in raw_path):
-        return shlex.quote(raw_path)
+    if not isinstance(raw_path, str):
+        return ""
+    if _CONTROL_OR_LINE_SEP_RE.search(raw_path):
+        return ""
+    safe_raw = clean_untrusted_text(raw_path)
+    if not safe_raw:
+        return ""
+    if not use_realpath and os.sep not in safe_raw and (not os.altsep or os.altsep not in safe_raw):
+        return shlex.quote(safe_raw)
 
-    resolved_path = os.path.realpath(raw_path) if use_realpath else os.path.abspath(raw_path)
+    try:
+        resolved_path = os.path.realpath(safe_raw) if use_realpath else os.path.abspath(safe_raw)
+    except (OSError, ValueError):
+        return shlex.quote(safe_raw)
     raw_home = home_dir if home_dir is not None else os.environ.get("HOME", "")
-    if raw_home:
-        base_home = os.path.realpath(raw_home) if use_realpath else os.path.abspath(raw_home)
-        if os.path.isabs(base_home) and base_home != os.sep:
+    if raw_home and _CONTROL_OR_LINE_SEP_RE.search(raw_home) is None:
+        safe_home = clean_untrusted_text(raw_home)
+        try:
+            base_home = os.path.realpath(safe_home) if use_realpath else os.path.abspath(safe_home)
+        except (OSError, ValueError):
+            base_home = ""
+        if base_home and os.path.isabs(base_home) and base_home != os.sep:
             try:
                 if os.path.commonpath([base_home, resolved_path]) == base_home:
                     rel = os.path.relpath(resolved_path, base_home)
@@ -156,6 +205,8 @@ def resolve_default_script_cmd(
     target = script_path if script_path is not None else default_target
     py_tok = _format_shell_path(py, home_dir=home_dir, use_realpath=False)
     script_tok = _format_shell_path(target, home_dir=home_dir, use_realpath=True)
+    if not py_tok or not script_tok:
+        return ""
     return f"{py_tok} {script_tok}"
 
 
@@ -165,36 +216,97 @@ def _format_scope_args(
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> str:
-    """保留非預設的 --limit、--max-age-hours 與 --max-retries 掃描範圍，避免複製出的指令靜默改變目標集或重試門檻。"""
+    """保留非預設且合法有界的 --limit、--max-age-hours 與 --max-retries 掃描範圍，拒絕負數、-0.0 與超界值。"""
     parts: List[str] = []
-    lim_val = _safe_int(limit, DEFAULT_SCAN_LIMIT)
-    if lim_val != DEFAULT_SCAN_LIMIT:
-        lim_str = str(lim_val)
-        parts.append(f"--limit={shlex.quote(lim_str)}" if lim_val < 0 else f"--limit {shlex.quote(lim_str)}")
+    if not isinstance(limit, bool):
+        # 直接檢查 int 邊界避免超大整數（如 10**400）轉 float 拋出 OverflowError，同時保留 CLI 合法之大於 100000 上限
+        if isinstance(limit, int):
+            if 1 <= limit <= 10**18 and limit != DEFAULT_SCAN_LIMIT:
+                parts.append(f"--limit {shlex.quote(str(limit))}")
+        else:
+            lim_raw = _safe_float(limit, float(DEFAULT_SCAN_LIMIT))
+            if math.isfinite(lim_raw) and lim_raw.is_integer() and 1.0 <= lim_raw <= 1e15:
+                lim_val = int(lim_raw)
+                if lim_val != DEFAULT_SCAN_LIMIT:
+                    parts.append(f"--limit {shlex.quote(str(lim_val))}")
 
-    age_val = _safe_float(max_age_hours, DEFAULT_MAX_AGE_HOURS)
-    if age_val != DEFAULT_MAX_AGE_HOURS:
-        # 使用無損 str(age_val) 而非 :g，避免超過 6 位有效數字的浮點數（如 1000.004）被截斷縮短掃描視窗
-        age_str = str(int(age_val)) if age_val.is_integer() else str(age_val)
-        parts.append(
-            f"--max-age-hours={shlex.quote(age_str)}"
-            if age_val < 0
-            else f"--max-age-hours {shlex.quote(age_str)}"
-        )
+    if not isinstance(max_age_hours, bool):
+        age_val = _safe_float(max_age_hours, float(DEFAULT_MAX_AGE_HOURS))
+        is_neg_zero = age_val == 0.0 and math.copysign(1.0, age_val) < 0
+        if math.isfinite(age_val) and not is_neg_zero and age_val < 0.0:
+            # CLI 將任何 <= 0 的 --max-age-hours 視為停用時間窗；正規化為 0 避免漏掉旗標後退回預設 72h
+            parts.append("--max-age-hours 0")
+        elif math.isfinite(age_val) and not is_neg_zero and age_val >= 0.0:
+            if age_val != DEFAULT_MAX_AGE_HOURS:
+                # 使用無損 str(age_val) 而非 :g，避免超過 6 位有效數字的浮點數（如 1000.004）被截斷縮短掃描視窗
+                age_str = str(int(age_val)) if age_val.is_integer() else str(age_val)
+                parts.append(f"--max-age-hours {shlex.quote(age_str)}")
 
-    retries_val = _safe_int(max_retries, DEFAULT_MAX_RETRIES)
-    if retries_val != DEFAULT_MAX_RETRIES:
-        retries_str = str(retries_val)
-        parts.append(
-            f"--max-retries={shlex.quote(retries_str)}"
-            if retries_val < 0
-            else f"--max-retries {shlex.quote(retries_str)}"
-        )
+    if not isinstance(max_retries, bool):
+        try:
+            retries_val = rcb.validate_max_retries(max_retries)
+            if retries_val != DEFAULT_MAX_RETRIES:
+                parts.append(f"--max-retries {shlex.quote(str(retries_val))}")
+        except rcb.InvalidMaxRetriesError:
+            pass
     return (" " + " ".join(parts)) if parts else ""
 
 
-def _is_safe_script_cmd(script_cmd: str) -> bool:
-    return bool(script_cmd) and _CONTROL_OR_LINE_SEP_RE.search(script_cmd) is None
+_SHELL_META_OUTSIDE_QUOTE_RE = re.compile(r"[;&|`<>]")
+_RESUMABLE_OR_GATED_STATES = frozenset(
+    {
+        "PAUSED_UNSTARTED",
+        "PAUSED_INTERRUPTED",
+        "PAUSED_PENDING_RELAY",
+        "WAITING_USER",
+        "BLOCKED_GATE",
+    }
+)
+
+
+def _is_safe_script_cmd(script_cmd: Any) -> bool:
+    """嚴格驗證可複製執行腳本前綴：拒絕控制/隱形字元、空白、前導 '-'、尾端反斜線、# 註解、未閉合引號與引號外 shell 運算元。"""
+    if not isinstance(script_cmd, str) or not script_cmd.strip():
+        return False
+    if _CONTROL_OR_LINE_SEP_RE.search(script_cmd) is not None:
+        return False
+    stripped = script_cmd.strip()
+    if stripped.startswith("-") or stripped.endswith("\\"):
+        return False
+    # 引號外掃描 shell 控制元字元與 $()/註解 #，避免 "python3 r.py; id" 或 "python3 r.py #" 滲透剪貼簿指令
+    quote: Optional[str] = None
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            elif quote == '"' and ch in ("$", "`"):
+                # POSIX shell 在雙引號內仍會展開 $(...)、反引號與 $VAR，必須明確拒絕
+                return False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("#", "$", "`") or _SHELL_META_OUTSIDE_QUOTE_RE.search(ch):
+            return False
+        i += 1
+    if quote is not None:
+        return False
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return False
+    return bool(tokens) and not tokens[0].startswith("-")
 
 
 def build_bulk_resume_command(
@@ -223,10 +335,13 @@ def build_resume_command(
     stalled_loop: bool = False,
 ) -> str:
     """
-    依對話狀態與防禦性 CID 白名單產生可一鍵複製的 shell-safe `--resume --cid <cid>` 指令。
-    RUNNING / DONE 無須續跑回傳空字串；非法 CID 或含控制字元之 script_cmd 一律 fail-closed 回傳空字串。
+    依明確狀態白名單與防禦性 CID 白名單產生可一鍵複製的 shell-safe `--resume --cid <cid>` 指令。
+    僅放行 5 種已知可續跑／閘門狀態，未知或含隱形字元之狀態一律 fail-closed 回傳空字串。
     """
-    if category in {"RUNNING", "DONE"}:
+    if not isinstance(category, str) or _CONTROL_OR_LINE_SEP_RE.search(category) is not None:
+        return ""
+    cat = category.strip()
+    if cat not in _RESUMABLE_OR_GATED_STATES:
         return ""
     if not is_safe_cid(cid):
         return ""
@@ -238,9 +353,9 @@ def build_resume_command(
     quoted_cid = shlex.quote(str(cid))
     base_cmd = f"{resolved} --resume{scope_suffix} --cid {quoted_cid}"
 
-    if category == "WAITING_USER":
+    if cat == "WAITING_USER":
         return f'{base_cmd} --prompt "<decision>"'
-    if category == "BLOCKED_GATE":
+    if cat == "BLOCKED_GATE":
         return f'{base_cmd} --cross-vendor-review --prompt "Continue fixing"'
     if stalled_loop is True:
         return f'{base_cmd} --allow-stalled-loop --prompt "<after fixing root cause>"'
@@ -253,7 +368,7 @@ def _lineage_depth(item: Any) -> int:
     if isinstance(relay, dict):
         raw_seq = relay.get("seq")
         if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
-            return raw_seq
+            return min(raw_seq, 1_000_000)
     title = clean_untrusted_text(getattr(item, "title", ""))
     # 限制世代數字擷取長度上限（最多 6 位數），避免超長連續數字在 Python 3.11+ 觸發 int_max_str_digits ValueError
     m = re.search(r"·\s*(?:续|續)\s*#(\d{1,6})\b", title)
@@ -267,13 +382,16 @@ def _lineage_depth(item: Any) -> int:
     return 1
 
 
-def _safe_int(val: Any, default: int = 0) -> int:
+def _safe_int(val: Any, default: int = 0, *, max_abs: int = 1_000_000_000) -> int:
     if isinstance(val, bool):
         return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
+    if isinstance(val, float) and not math.isfinite(val):
         return default
+    try:
+        iv = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(-max_abs, min(max_abs, iv))
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -282,7 +400,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -897,8 +1015,9 @@ _DASHBOARD_JS = r"""
     }
   }
 
-  var sessions = Array.isArray(fleet.sessions) ? fleet.sessions : [];
-  var projects = Array.isArray(fleet.projects) ? fleet.projects : [];
+  var fleetObj = fleet && typeof fleet === "object" ? fleet : {};
+  var sessions = Array.isArray(fleetObj.sessions) ? fleetObj.sessions : [];
+  var projects = Array.isArray(fleetObj.projects) ? fleetObj.projects : [];
   var cards = Array.prototype.slice.call(document.querySelectorAll(".session-card"));
   var statePills = Array.prototype.slice.call(document.querySelectorAll("[data-state-pill]"));
   var projectPills = Array.prototype.slice.call(document.querySelectorAll("[data-project-idx]"));
@@ -997,7 +1116,7 @@ _DASHBOARD_JS = r"""
     var cat = session.category || "";
     if (filterKey === "ALL") return true;
     if (filterKey === "ACTIVE") return cat !== "DONE";
-    if (filterKey === "AUTO_RESUMABLE") return AUTO_RESUMABLE[cat] === true;
+    if (filterKey === "AUTO_RESUMABLE") return AUTO_RESUMABLE[cat] === true && session.stalled_loop !== true;
     if (filterKey === "CONFLICTS") return Boolean(session.has_conflicts);
     if (filterKey === "RUNNING_DONE") return cat === "RUNNING" || cat === "DONE";
     return cat === filterKey;
@@ -1005,15 +1124,20 @@ _DASHBOARD_JS = r"""
 
   function applyFilters() {
     var q = searchQuery.trim().toLowerCase();
-    var targetProject = activeProjectIdx === "__ALL__" ? null : projects[Number(activeProjectIdx)];
+    var targetProject = activeProjectIdx === "__ALL__"
+      ? null
+      : (/^\d+$/.test(activeProjectIdx) ? projects[Number(activeProjectIdx)] : undefined);
     var shown = 0;
 
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
-      var idx = Number(card.getAttribute("data-session-idx"));
-      var rec = sessions[idx];
+      var idxRaw = card.getAttribute("data-session-idx");
+      var idx = /^\d+$/.test(idxRaw || "") ? Number(idxRaw) : -1;
+      var rec = idx >= 0 ? sessions[idx] : undefined;
       var ok = true;
-      if (rec) {
+      if (!rec) {
+        ok = false;
+      } else {
         if (!matchesStateFilter(rec, activeState)) ok = false;
         if (ok && targetProject !== null && rec.project_name !== targetProject) ok = false;
         if (ok && q && (rec.search_blob || "").indexOf(q) === -1) ok = false;
@@ -1052,7 +1176,8 @@ _DASHBOARD_JS = r"""
     }
     var projBtn = ev.target.closest ? ev.target.closest("[data-project-idx]") : null;
     if (projBtn) {
-      activeProjectIdx = projBtn.getAttribute("data-project-idx") || "__ALL__";
+      var rawProjIdx = projBtn.getAttribute("data-project-idx");
+      activeProjectIdx = rawProjIdx === null ? "__ALL__" : rawProjIdx;
       applyFilters();
       return;
     }
@@ -1142,13 +1267,17 @@ _DASHBOARD_JS = r"""
   function handleCopyCommand(button, targetEl) {
     if (!button || button.disabled || !targetEl) return;
     var rawCid = button.getAttribute("data-cid");
-    // 複製前再次於客戶端驗證 CID 白名單，確保任何 DOM 篡改皆無法複製出未授權的目標識別碼
+    // 複製前再次於客戶端驗證 CID 白名單；非批次按鈕缺少 data-cid 時一律 fail-closed 拒絕
+    if (targetEl.id !== "bulk-resume-cmd" && (rawCid === null || !SAFE_CID_RE.test(rawCid))) {
+      reportCopy(button, false);
+      return;
+    }
     if (rawCid !== null && !SAFE_CID_RE.test(rawCid)) {
       reportCopy(button, false);
       return;
     }
     var text = (targetEl.textContent || "").trim();
-    if (!text || text.indexOf("\n") !== -1 || text.indexOf("\r") !== -1) {
+    if (!text || /[\x00-\x1f\x7f-\x9f\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\u2800\u3164\u00ad\ufdd0-\ufdef\ufeff\uffa0\ufffe\uffff\ufe00-\ufe0f\ud800-\udfff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/u.test(text)) {
       reportCopy(button, false);
       return;
     }
@@ -1164,7 +1293,7 @@ _DASHBOARD_JS = r"""
 
   if ("CommandEvent" in window) {
     document.addEventListener("command", function (ev) {
-      if (ev.command && ev.command.indexOf("--copy") === 0) {
+      if (ev.command === "--copy") {
         handleCopyCommand(ev.source, ev.target);
       }
     }, true);
@@ -1172,7 +1301,7 @@ _DASHBOARD_JS = r"""
     document.addEventListener("click", function (ev) {
       if (ev.defaultPrevented) return;
       var btn = ev.target.closest ? ev.target.closest('button[command^="--copy"]') : null;
-      if (!btn) return;
+      if (!btn || btn.getAttribute("command") !== "--copy") return;
       var targetId = btn.getAttribute("commandfor");
       var targetEl = targetId ? document.getElementById(targetId) : null;
       if (targetEl) handleCopyCommand(btn, targetEl);
@@ -1189,9 +1318,9 @@ class _SanitizedWorktreeItem:
 
     def __init__(self, item: Any) -> None:
         orig_cid = getattr(item, "cid", "")
-        self.cid = orig_cid if isinstance(orig_cid, str) else ("" if orig_cid is None else str(orig_cid))
+        self.cid = orig_cid if isinstance(orig_cid, str) else ""
         self.workspace_path = clean_untrusted_text(getattr(item, "workspace_path", ""))
-        self.category = clean_untrusted_text(getattr(item, "category", "DONE")) or "DONE"
+        self.category = clean_untrusted_text(getattr(item, "category", "DONE")).strip() or "DONE"
 
 
 def _assert_safe_export_target(abs_target: str) -> None:
@@ -1215,21 +1344,30 @@ def write_fleet_html_atomic(target_path: str, html_doc: str) -> str:
     2. 限制權限為 0o600，避免工作目錄路徑、會話標題、分支與 PR 資訊外洩給同機其他帳號。
     3. 確保渲染失敗或寫入中斷時絕不截斷既有目標檔案。
     """
-    if not isinstance(target_path, str) or not target_path.strip() or "\x00" in target_path:
+    if not isinstance(target_path, str) or not target_path.strip() or _CONTROL_OR_LINE_SEP_RE.search(target_path):
         raise ValueError("Invalid --export-html target path")
+    if not isinstance(html_doc, str):
+        raise ValueError("HTML document must be a str")
     if target_path.endswith(os.sep) or (os.altsep and target_path.endswith(os.altsep)):
         raise IsADirectoryError(f"Refusing to export HTML to directory path: {target_path}")
 
     abs_target = os.path.abspath(target_path)
     html_dir = os.path.dirname(abs_target) or "."
+    # 檢查父目錄鏈是否含非系統 symlink（放行 macOS /var、/tmp、/etc -> /private/* 系統別名）
+    cur = html_dir
+    while cur and cur != os.path.dirname(cur):
+        if os.path.islink(cur):
+            real_cur = os.path.realpath(cur)
+            if not (cur in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur}"):
+                raise ValueError(f"Refusing to export HTML through symlinked directory: {cur}")
+        cur = os.path.dirname(cur)
     os.makedirs(html_dir, exist_ok=True)
     if not os.path.isdir(html_dir):
         raise NotADirectoryError(f"Parent path is not a directory: {html_dir}")
 
     _assert_safe_export_target(abs_target)
 
-    payload_text = html_doc if isinstance(html_doc, str) else clean_untrusted_text(html_doc)
-    payload_bytes = _LONE_SURROGATE_RE.sub("\ufffd", payload_text).encode("utf-8")
+    payload_bytes = _LONE_SURROGATE_RE.sub("\ufffd", html_doc).encode("utf-8")
 
     fd, tmp_path = tempfile.mkstemp(prefix=".radar-fleet-", suffix=".html.tmp", dir=html_dir)
     closed = False
@@ -1260,14 +1398,29 @@ def write_fleet_html_atomic(target_path: str, html_doc: str) -> str:
 
 
 def _safe_annotate_conflicts(items: Sequence[Any]) -> Dict[str, List[str]]:
+    # 逐項過濾含 NUL 或異常 workspace_path 的資料，防止單筆髒路徑令整份艦隊衝突徽章歸零
+    proxies: List[_SanitizedWorktreeItem] = []
+    for it in items:
+        proxy = _SanitizedWorktreeItem(it)
+        raw_ws = getattr(it, "workspace_path", "")
+        if not isinstance(raw_ws, str) or "%00" in raw_ws or "\x00" in raw_ws:
+            continue
+        try:
+            _ = rg._collision_key(proxy.workspace_path)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        proxies.append(proxy)
     try:
-        proxies = [_SanitizedWorktreeItem(it) for it in items]
         return rg.annotate_worktree_conflicts(
             proxies,
             auto_resumable_states=rg.DEFAULT_AUTO_RESUMABLE_STATES,
         )
     except (OSError, UnicodeError, ValueError):
         return {}
+
+
+def _norm_category(item: Any) -> str:
+    return clean_untrusted_text(getattr(item, "category", "DONE")).strip() or "DONE"
 
 
 def render_fleet_html(
@@ -1296,23 +1449,37 @@ def render_fleet_html(
 
     counts: Dict[str, int] = {k: 0 for k, _, _, _ in _STATE_META}
     for it in items:
-        cat = clean_untrusted_text(getattr(it, "category", "DONE")) or "DONE"
+        cat = _norm_category(it)
         counts[cat] = counts.get(cat, 0) + 1
 
     # 依行動優先順序排列（卡住／暫停／待拍板／執行中優先於 DONE），同狀態內依最近更新時間倒序
     ordered_items = sorted(
         list(items),
         key=lambda it: (
-            _STATE_SORT_PRIORITY.get(clean_untrusted_text(getattr(it, "category", "DONE")), 6),
+            _STATE_SORT_PRIORITY.get(_norm_category(it), 6),
             -_safe_float(getattr(it, "update_epoch", 0.0), 0.0),
             clean_untrusted_text(getattr(it, "cid", "")),
         ),
     )
 
+    def _item_is_stalled(it: Any) -> bool:
+        try:
+            eff_retries = rcb.validate_max_retries(max_retries)
+            return rcb.is_stalled_loop(it, max_retries=eff_retries)
+        except rcb.InvalidMaxRetriesError:
+            # max_retries 越界（如 10**7）時，若 retry_depth > 0 保守 fail-closed 標示 STALLED_LOOP
+            return getattr(it, "stalled_loop", False) is True or _safe_int(getattr(it, "retry_depth", 0), 0) > 0
+
     listed = _safe_int(safe_stats.get("listed", len(ordered_items)), len(ordered_items))
     superseded = _safe_int(safe_stats.get("superseded_skipped", 0), 0)
-    resumable_cnt = sum(counts.get(k, 0) for k in rg.DEFAULT_AUTO_RESUMABLE_STATES)
-    active_cnt = sum(1 for it in ordered_items if clean_untrusted_text(getattr(it, "category", "DONE")) != "DONE")
+    # 批次續跑計數與 --resume 一致排除已觸發 STALLED_LOOP 的對話，避免使用者複製後誤以為會重試已卡死會話
+    resumable_cnt = sum(
+        1
+        for it in ordered_items
+        if _norm_category(it) in rg.DEFAULT_AUTO_RESUMABLE_STATES
+        and not _item_is_stalled(it)
+    )
+    active_cnt = sum(1 for it in ordered_items if _norm_category(it) != "DONE")
     done_cnt = counts.get("DONE", 0)
     running_cnt = counts.get("RUNNING", 0)
 
@@ -1328,26 +1495,35 @@ def render_fleet_html(
         orig_cid = getattr(it, "cid", "")
         # 先對未經清理與轉型的原始 cid 執行白名單驗證，阻絕控制字元被剝除或非字串轉型後偽造其他會話前綴
         cid_safe = is_safe_cid(orig_cid)
-        conflict_key = orig_cid if isinstance(orig_cid, str) else ("" if orig_cid is None else str(orig_cid))
+        conflict_key = orig_cid if isinstance(orig_cid, str) else ""
         raw_cid = clean_untrusted_text(orig_cid)
         cid_short = raw_cid[:8] if raw_cid else "unknown"
         title = clean_untrusted_text(getattr(it, "title", "")) or "(Untitled Session)"
         proj = clean_untrusted_text(getattr(it, "project_name", "")) or "global"
         ws_path = clean_untrusted_text(getattr(it, "workspace_path", ""))
-        cat = clean_untrusted_text(getattr(it, "category", "DONE")) or "DONE"
+        cat = _norm_category(it)
         reason = clean_untrusted_text(getattr(it, "reason", ""))
         model = clean_untrusted_text(getattr(it, "model", ""))
         steps = max(0, _safe_int(getattr(it, "step_count", 0), 0))
         depth = _lineage_depth(it)
 
         raw_conflicts = getattr(it, "worktree_conflicts", None)
-        if isinstance(raw_conflicts, list) and raw_conflicts:
+        if isinstance(raw_conflicts, (list, tuple)) and raw_conflicts:
             peer_list_src = raw_conflicts
-        elif conflict_key in computed_conflicts:
+        elif conflict_key and conflict_key in computed_conflicts:
             peer_list_src = computed_conflicts[conflict_key]
         else:
-            peer_list_src = computed_conflicts.get(raw_cid, [])
-        peers = [clean_untrusted_text(p) for p in (peer_list_src or []) if clean_untrusted_text(p)]
+            peer_list_src = []
+        if not isinstance(peer_list_src, (list, tuple)):
+            peer_list_src = []
+        seen_peers: set = set()
+        peers: List[str] = []
+        for p in peer_list_src:
+            cp = clean_untrusted_text(p)
+            if not cp or cp == raw_cid or cp in seen_peers:
+                continue
+            seen_peers.add(cp)
+            peers.append(cp)
         if peers:
             conflict_cnt += 1
 
@@ -1376,7 +1552,7 @@ def render_fleet_html(
             lineage_lbl,
         ]
 
-        is_stalled = getattr(it, "stalled_loop", False) is True
+        is_stalled = _item_is_stalled(it)
         retry_depth = max(0, _safe_int(getattr(it, "retry_depth", 0), 0))
         if is_stalled:
             stalled_lbl = f"STALLED_LOOP (retry#{retry_depth})" if retry_depth > 0 else "STALLED_LOOP"
@@ -1400,29 +1576,29 @@ def render_fleet_html(
         git_branch = clean_untrusted_text(enrich.get("git_branch", ""))
         git_head = clean_untrusted_text(enrich.get("git_head", ""))
         if git_branch:
-            dirty_mark = "*" if enrich.get("git_dirty") else ""
+            dirty_mark = "*" if enrich.get("git_dirty") is True else ""
             head_suffix = f"@{git_head[:7]}" if git_head else ""
             branch_lbl = f"git:{git_branch}{dirty_mark}{head_suffix}"
             search_tokens.append(branch_lbl)
             badge_parts.append(f'<span class="badge badge-enrich">{escape_html(branch_lbl)}</span>')
 
-        if enrich.get("branch_merged"):
+        if enrich.get("branch_merged") is True:
             search_tokens.append("MERGED")
             badge_parts.append('<span class="badge badge-ok">MERGED</span>')
 
-        if enrich.get("near_context_cliff"):
+        if enrich.get("near_context_cliff") is True:
             ctx_tok = _safe_int(enrich.get("last_ctx_tokens", 0), 0)
             ctx_lbl = f"CTX>=260K ({ctx_tok // 1000}K)" if ctx_tok > 0 else "CTX>=260K"
             search_tokens.append(ctx_lbl)
             badge_parts.append(f'<span class="badge badge-warn">{escape_html(ctx_lbl)}</span>')
 
-        if enrich.get("anchor_git_drift"):
+        if enrich.get("anchor_git_drift") is True:
             search_tokens.append("GIT_DRIFT")
             badge_parts.append('<span class="badge badge-warn">GIT_DRIFT</span>')
 
         pr_num = _safe_int(enrich.get("pr_number", 0), 0)
         if pr_num > 0:
-            pr_ready = bool(enrich.get("pr_ready"))
+            pr_ready = enrich.get("pr_ready") is True
             pr_lbl = f"PR#{pr_num} {'READY' if pr_ready else 'WAIT'}"
             pr_cls = "badge badge-ok" if pr_ready else "badge badge-warn"
             search_tokens.append(pr_lbl)
@@ -1480,7 +1656,7 @@ def render_fleet_html(
         reason_html = f'<p class="session-reason">{escape_html(reason)}</p>' if reason else ""
 
         card_html_parts.append(
-            f'<article class="session-card" data-session-idx="{idx}" style="--state-accent: {accent};">'
+            f'<article class="session-card" data-session-idx="{idx}" data-cat="{escape_html(cat)}" style="--state-accent: {accent};">'
             '<div class="session-head">'
             '<div class="session-title-wrap">'
             f'<span class="session-cid" title="{escape_html(raw_cid)}">{escape_html(cid_short)}</span>'
@@ -1502,6 +1678,8 @@ def render_fleet_html(
                 "category": cat,
                 "lineage_depth": depth,
                 "has_conflicts": bool(peers),
+                # 同步序列化斷路器狀態，讓前端 Auto-Resumable 篩選與頂端膠囊計數一致排除 STALLED_LOOP
+                "stalled_loop": bool(is_stalled),
                 "search_blob": " ".join(t for t in search_tokens if t).lower(),
             }
         )

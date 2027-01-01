@@ -588,7 +588,7 @@ def scan_local_events(
     """執行純本機零 RPC 偵測（不讀取 CSRF token、不啟動外部子行程）。"""
     t0 = time.perf_counter()
     max_age_sec = max_age_hours * 3600.0
-    anchor_store = load_anchor_store(anchor_dir)
+    anchor_store = load_anchor_store(anchor_dir, now_epoch=now_epoch)
     relay_edges = _build_relay_edges(anchor_store, now_epoch=now_epoch)
     active_cids: Set[str] = {
         c

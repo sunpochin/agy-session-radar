@@ -81,16 +81,131 @@ _COMMAND_FIELD_NAMES = frozenset(
 )
 _ARGS_FIELD_NAMES = frozenset({"args", "arguments", "argv", "flags", "params", "options"})
 
-# 額外封鎖常見視覺空白 / 偽裝字元，避免工具名或 session_id 遭 homoglyph / 隱形填充繞過策略比對
+# 額外封鎖常見視覺空白 / 隱形 Mn 組合記號 / 偽裝字元，避免工具名或 session_id 遭 homoglyph / 隱形填充繞過策略比對
 _EXTRA_INVISIBLE_CODEPOINTS = frozenset(
     {
+        0x034F,  # COMBINING GRAPHEME JOINER (Mn)
         0x115F,  # HANGUL CHOSEONG FILLER
         0x1160,  # HANGUL JUNGSEONG FILLER
+        0x17B4,  # KHMER VOWEL INHERENT AQ (Mn)
+        0x17B5,  # KHMER VOWEL INHERENT AA (Mn)
+        0x180B,  # MONGOLIAN FREE VARIATION SELECTOR ONE (Mn)
+        0x180C,  # MONGOLIAN FREE VARIATION SELECTOR TWO (Mn)
+        0x180D,  # MONGOLIAN FREE VARIATION SELECTOR THREE (Mn)
+        0x180E,  # MONGOLIAN VOWEL SEPARATOR (Cf in older Unicode, Mn/Zs edge)
+        0x180F,  # MONGOLIAN FREE VARIATION SELECTOR FOUR (Mn, Unicode 14.0)
         0x2800,  # BRAILLE PATTERN BLANK
         0x3164,  # HANGUL FILLER
         0xFFA0,  # HALFWIDTH HANGUL FILLER
     }
 )
+
+# 常見西里爾、希臘、亞美尼亞與拉丁無點視覺同形字映射至 ASCII，用於 denylist 與比對副本（絕不用於 allowlist 放行）
+_CONFUSABLE_ASCII_MAP = str.maketrans(
+    {
+        "\u0410": "A", "\u0430": "a",  # Cyrillic A / a
+        "\u0412": "B",                  # Cyrillic Ve
+        "\u0421": "C", "\u0441": "c",  # Cyrillic Es / es
+        "\u0415": "E", "\u0435": "e",  # Cyrillic Ie / ie
+        "\u041d": "H",                  # Cyrillic En
+        "\u0406": "I", "\u0456": "i",  # Cyrillic I / i
+        "\u041a": "K", "\u043a": "k",  # Cyrillic Ka / ka
+        "\u041c": "M",                  # Cyrillic Em
+        "\u041e": "O", "\u043e": "o",  # Cyrillic O / o
+        "\u0420": "P", "\u0440": "p",  # Cyrillic Er / er
+        "\u0405": "S", "\u0455": "s",  # Cyrillic Dze / dze
+        "\u0422": "T",                  # Cyrillic Te
+        "\u0425": "X", "\u0445": "x",  # Cyrillic Ha / ha
+        "\u0423": "Y", "\u0443": "y",  # Cyrillic U / u
+        "\u04bb": "h", "\u04ba": "H",  # Cyrillic shha
+        "\u0501": "d", "\u0500": "D",  # Cyrillic komi de
+        "\u04cf": "l", "\u04c0": "I",  # Cyrillic palochka
+        "\u0570": "h", "\u0578": "n", "\u0585": "o", "\u057d": "u",  # Armenian confusables
+        "\u0131": "i", "\u0261": "g",  # Latin dotless i / script g
+        "\u0391": "A", "\u03b1": "a",  # Greek Alpha
+        "\u0392": "B",                  # Greek Beta
+        "\u0395": "E",                  # Greek Epsilon
+        "\u0397": "H",                  # Greek Eta
+        "\u0399": "I", "\u03b9": "i",  # Greek Iota
+        "\u039a": "K",                  # Greek Kappa
+        "\u039c": "M",                  # Greek Mu
+        "\u039d": "N",                  # Greek Nu
+        "\u039f": "O", "\u03bf": "o",  # Greek Omicron
+        "\u03a1": "P",                  # Greek Rho
+        "\u03a4": "T",                  # Greek Tau
+        "\u03a7": "X",                  # Greek Chi
+    }
+)
+
+# 7-bit/8-bit CSI 參數範圍不含 \x9b，單趟正則即可線性匹配；OSC/DCS 改由線性掃描函數剝離以防未閉合序列二次方回溯
+_ANSI_CSI_ONLY_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_TERM_RE = re.compile(r"[\x07\x1b\x9c]")
+_ANSI_DCS_TERM_RE = re.compile(r"[\x1b\x9c]")
+
+
+def _strip_ansi_sequences(text: str) -> str:
+    """線性掃描並剝離 OSC、DCS/SOS/PM/APC 與 CSI 終端控制序列，防止未閉合 C1 開啟符引發二次方回溯。"""
+    if "\x1b" not in text and not any(ch in text for ch in ("\x9d", "\x90", "\x98", "\x9e", "\x9f", "\x9b")):
+        return text
+    n = len(text)
+    i = 0
+    osc_no_term_before = -1
+    dcs_no_term_before = -1
+    out: List[str] = []
+    while i < n:
+        ch = text[i]
+        is_osc = (ch == "\x9d") or (ch == "\x1b" and i + 1 < n and text[i + 1] == "]")
+        if is_osc:
+            if i >= osc_no_term_before:
+                opener_len = 1 if ch == "\x9d" else 2
+                m = _ANSI_OSC_TERM_RE.search(text, i + opener_len)
+                if m is None:
+                    osc_no_term_before = n
+                else:
+                    j = m.start()
+                    term = text[j]
+                    if term in ("\x07", "\x9c"):
+                        i = j + 1
+                        continue
+                    if term == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        continue
+                    osc_no_term_before = j
+            out.append(ch)
+            i += 1
+            continue
+        is_dcs = (ch in ("\x90", "\x98", "\x9e", "\x9f")) or (
+            ch == "\x1b" and i + 1 < n and text[i + 1] in ("P", "X", "^")
+        )
+        if is_dcs:
+            if i >= dcs_no_term_before:
+                opener_len = 1 if ch != "\x1b" else 2
+                m = _ANSI_DCS_TERM_RE.search(text, i + opener_len)
+                if m is None:
+                    dcs_no_term_before = n
+                else:
+                    j = m.start()
+                    if text[j] == "\x9c":
+                        i = j + 1
+                        continue
+                    if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        continue
+                    dcs_no_term_before = j
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return _ANSI_CSI_ONLY_RE.sub("", "".join(out))
+_ANSI_C_QUOTE_RE = re.compile(r"\$'((?:\\.|[^'\\])*)'")
+_IFS_VAR_RE = re.compile(r"\$\{IFS(?::[^}]*)?\}|\$IFS(?![A-Za-z0-9_])")
+_SQL_LINE_COMMENT_RE = re.compile(r"(?:--[^\r\n]*|#[^\r\n]*)")
+_MAX_CMD_ARG_COMBOS = 32
+_MAX_REGEX_REPEATING_BRANCH_PATHS = 4
+_MAX_REGEX_REPEATING_TRAILING_NULLABLE = 1
+_MAX_JSON_INT_DIGITS = 100
+_ACTION_STRICTNESS_RANK = {"allow": 0, "noop": 1, "ask": 2, "deny": 3}
 
 
 class HookAdapterError(ValueError):
@@ -102,7 +217,11 @@ class UnsupportedHostError(HookAdapterError):
 
 
 class PayloadTooLargeError(HookAdapterError):
-    """輸入位元組超過 MAX_PAYLOAD_BYTES 上限時拋出。"""
+    """輸入位元組超過 MAX_PAYLOAD_BYTES 上限時拋出；保留有界前綴樣本供 PreToolUse fail-closed 判定。"""
+
+    def __init__(self, message: str, *, sample: bytes = b"") -> None:
+        super().__init__(message)
+        self.sample = sample
 
 
 class MalformedPayloadError(HookAdapterError):
@@ -305,24 +424,37 @@ def read_bounded_bytes(stream: BinaryIO, max_bytes: int = MAX_PAYLOAD_BYTES) -> 
         chunks.append(chunk)
         total += len(chunk)
         if total > max_bytes:
-            raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
+            raise PayloadTooLargeError(
+                f"Hook payload exceeds {max_bytes} bytes limit",
+                sample=b"".join(chunks)[:max_bytes],
+            )
     return b"".join(chunks)
 
 
+def _contains_lone_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _assert_bounded_json_depth(obj: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
-    """顯式檢查解析後 JSON 結構深度，避免不同 Python 版本的 _json C 堆疊行為不一致。"""
-    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    """顯式檢查解析後 JSON 結構深度（根物件算 depth=1），並拒絕任何鍵或字串中的孤立 UTF-16 surrogate。"""
+    stack: List[Tuple[Any, int]] = [(obj, 1)]
     while stack:
         current, depth = stack.pop()
+        if isinstance(current, str):
+            if _contains_lone_surrogate(current):
+                raise MalformedPayloadError("Lone UTF-16 surrogate rejected in JSON string")
+            continue
         if depth > max_depth:
             raise MalformedPayloadError(f"JSON nesting exceeds max depth ({max_depth})")
         if isinstance(current, dict):
-            for value in current.values():
-                if isinstance(value, (dict, list)):
+            for key, value in current.items():
+                if isinstance(key, str) and _contains_lone_surrogate(key):
+                    raise MalformedPayloadError("Lone UTF-16 surrogate rejected in JSON key")
+                if isinstance(value, (dict, list, str)):
                     stack.append((value, depth + 1))
         elif isinstance(current, list):
             for item in current:
-                if isinstance(item, (dict, list)):
+                if isinstance(item, (dict, list, str)):
                     stack.append((item, depth + 1))
 
 
@@ -342,7 +474,12 @@ def parse_strict_json_object(
         except UnicodeDecodeError as exc:
             raise MalformedPayloadError(f"Invalid UTF-8 payload: {exc}") from exc
     elif isinstance(raw, str):
-        if len(raw.encode("utf-8")) > max_bytes:
+        try:
+            encoded_len = len(raw.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            # 阻擋含孤立 surrogate 之 Python str，避免逃逸 HookAdapterError 造成未捕捉例外
+            raise MalformedPayloadError(f"Invalid Unicode surrogate in payload: {exc}") from exc
+        if encoded_len > max_bytes:
             raise PayloadTooLargeError(f"Hook payload exceeds {max_bytes} bytes limit")
         text = raw
     else:
@@ -351,12 +488,21 @@ def parse_strict_json_object(
     if not text.strip():
         raise MalformedPayloadError("Empty hook payload")
 
+    def _parse_bounded_int(raw_int: str) -> int:
+        stripped_digits = raw_int.lstrip("-")
+        if len(stripped_digits) > _MAX_JSON_INT_DIGITS:
+            raise MalformedPayloadError(
+                f"Integer literal exceeds max safe digits ({_MAX_JSON_INT_DIGITS})"
+            )
+        return int(raw_int)
+
     try:
         parsed = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_float,
+            parse_int=_parse_bounded_int,
         )
     except DuplicateKeyError:
         raise
@@ -899,7 +1045,10 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             "total_mask": 0,
             # 累積單一分支內展開的選擇路徑乘積與同層分支總和，攔截無 * / + 但展開為 2^k 的 (a|aa)^k 與 a?^k a^k
             "branch_paths": 1,
+            "branch_group_count": 0,
             "group_paths_sum": 0,
+            "branch_has_non_zw": False,
+            "has_empty_branch": False,
             "has_quantifier": False,
             "has_repeating": False,
             "has_alternation": False,
@@ -912,9 +1061,18 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
     def _multiply_branch_paths(frame: Dict[str, Any], factor: int) -> None:
         if factor > 1:
             frame["branch_paths"] *= factor
+            frame["branch_group_count"] += 1
             if frame["branch_paths"] > MAX_REGEX_BRANCH_PATHS:
                 raise PolicyEvaluationError(
                     f"Regex branching complexity exceeds max path budget ({MAX_REGEX_BRANCH_PATHS})"
+                )
+            # 僅當重複量詞鏈中或已串聯多組分支（避免誤傷尾端 \s+-f 前的單組平鋪 alternation）才套用較嚴上限
+            if (
+                (frame["trailing_repeating_mask"] != 0 or (frame["has_repeating"] and frame["branch_group_count"] >= 2))
+                and frame["branch_paths"] > _MAX_REGEX_REPEATING_BRANCH_PATHS
+            ):
+                raise PolicyEvaluationError(
+                    f"Excessive regex branching combined with repeating quantifier (> {_MAX_REGEX_REPEATING_BRANCH_PATHS})"
                 )
 
     def _flush_pending(frame: Dict[str, Any]) -> None:
@@ -930,11 +1088,25 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             if closed_grp is not None and closed_grp["has_repeating"]:
                 frame["trailing_repeating_mask"] |= closed_grp["total_mask"]
         elif closed_grp is not None:
+            frame["branch_has_non_zw"] = True
             frame["trailing_repeating_mask"] = closed_grp["out_trailing_mask"]
             frame["trailing_nullable_mask"] = closed_grp["out_nullable_mask"]
-            frame["trailing_nullable_count"] = closed_grp["out_nullable_count"]
+            if closed_grp.get("is_nullable"):
+                # 含空分支群組（如 (?:a|)）雖無 ?/* 仍屬可空，必須計入連續可空上限
+                frame["trailing_nullable_count"] += 1
+                frame["trailing_nullable_mask"] |= closed_grp["total_mask"]
+            else:
+                frame["trailing_nullable_count"] = closed_grp["out_nullable_count"]
+            if frame["trailing_nullable_count"] > MAX_REGEX_TRAILING_NULLABLE or (
+                frame["has_repeating"]
+                and frame["trailing_nullable_count"] > _MAX_REGEX_REPEATING_TRAILING_NULLABLE
+            ):
+                raise PolicyEvaluationError(
+                    "Excessive unseparated nullable regex groups are disallowed for ReDoS safety"
+                )
             frame["total_mask"] |= closed_grp["total_mask"]
         else:
+            frame["branch_has_non_zw"] = True
             atom_mask = frame["pending_atom_mask"]
             frame["total_mask"] |= atom_mask
             if (
@@ -1121,10 +1293,16 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             closed_is_zw = closed["is_zero_width"] or (closed["total_mask"] == 0)
             parent["pending_atom"] = True
             parent["pending_is_zero_width"] = closed_is_zw
+            if not closed["branch_has_non_zw"]:
+                closed["has_empty_branch"] = True
+            closed_is_nullable = closed["has_empty_branch"] or (
+                closed["out_nullable_count"] > closed["entry_nullable_count"]
+            )
             parent["pending_closed_group"] = {
                 "has_quantifier": closed["has_quantifier"],
                 "has_repeating": closed["has_repeating"],
                 "has_alternation": closed["has_alternation"],
+                "is_nullable": closed_is_nullable,
                 "group_paths": closed_group_paths,
                 "out_trailing_mask": (
                     parent["trailing_repeating_mask"]
@@ -1148,6 +1326,9 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
 
         if ch == "|":
             _flush_pending(top)
+            if not top["branch_has_non_zw"]:
+                top["has_empty_branch"] = True
+            top["branch_has_non_zw"] = False
             top["out_trailing_mask"] |= top["trailing_repeating_mask"]
             top["trailing_repeating_mask"] = top["entry_trailing_mask"]
             top["out_nullable_mask"] |= top["trailing_nullable_mask"]
@@ -1234,11 +1415,23 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
             _multiply_branch_paths(top, quant_paths)
 
             top["total_mask"] |= atom_mask
+            if not is_zero_count_quant:
+                top["branch_has_non_zw"] = True
             if is_repeating_quant:
                 # 若前序重複量詞尚未被完全互斥的必填字元隔開（如 a*a*b、a*aa*b、.*x.*、\w+a\w+），一律拒絕
                 if top["trailing_repeating_mask"] != 0:
                     raise PolicyEvaluationError(
                         "Overlapping or adjacent repeating regex quantifiers are disallowed for ReDoS safety"
+                    )
+                # 反向順序（多組分支或可空群組在重複量詞之前，如 (?:a|aa){7}a+Z、(a?){4}a+Z）亦須即時收緊上限；
+                # 保留單一平鋪 alternation（如 (?:rm|...|gdisk)\s+-f）之既有相容契約
+                if top["branch_group_count"] >= 2 and top["branch_paths"] > _MAX_REGEX_REPEATING_BRANCH_PATHS:
+                    raise PolicyEvaluationError(
+                        f"Excessive regex branching combined with repeating quantifier (> {_MAX_REGEX_REPEATING_BRANCH_PATHS})"
+                    )
+                if top["trailing_nullable_count"] > _MAX_REGEX_REPEATING_TRAILING_NULLABLE:
+                    raise PolicyEvaluationError(
+                        "Excessive unseparated nullable regex quantifiers before repeating quantifier"
                     )
                 top["has_repeating"] = True
                 top["trailing_repeating_mask"] = atom_mask
@@ -1261,11 +1454,14 @@ def _validate_safe_regex(pattern: str) -> Pattern[str]:
                         top["trailing_nullable_mask"] = 0
                         top["trailing_nullable_count"] = 0
 
-            # 追蹤連續可空量詞（如 a?a?a?...），避免指數級回溯（2^n）繞過 * / + 檢查
+            # 追蹤連續可空量詞（如 a?a?a?...），避免指數級回溯（2^n）或與重複量詞組合繞過檢查
             if is_nullable_quant:
                 top["trailing_nullable_count"] += 1
                 top["trailing_nullable_mask"] |= atom_mask
-                if top["trailing_nullable_count"] > MAX_REGEX_TRAILING_NULLABLE:
+                if top["trailing_nullable_count"] > MAX_REGEX_TRAILING_NULLABLE or (
+                    top["has_repeating"]
+                    and top["trailing_nullable_count"] > _MAX_REGEX_REPEATING_TRAILING_NULLABLE
+                ):
                     raise PolicyEvaluationError(
                         f"Excessive unseparated nullable regex quantifiers (> {MAX_REGEX_TRAILING_NULLABLE}) are disallowed for ReDoS safety"
                     )
@@ -1413,12 +1609,22 @@ BUILTIN_POLICY_PRESETS: Dict[str, HookPolicy] = {
     "destructive-guard": HookPolicy(
         default_pre_tool_action="noop",
         denied_input_patterns=(
-            # 第一段字元類排除分隔字元 'r'/'f'，保持完全等價匹配語意並消除 16 KiB 長旗標下的 O(n^2) 回溯
-            r"\brm\s+-[A-Za-qs-z]*r[A-Za-z]*f\b",
-            r"\brm\s+-[A-Za-eg-z]*f[A-Za-z]*r\b",
+            # 第一段字元類排除分隔字元 'r'/'f'，搭配 matcher 空白壓平以單一 \s 隔開重複量詞，維持線性比對不觸發 ReDoS
+            r"\brm\s+-[A-Za-qs-z]*r[A-Za-eg-z]*f[A-Za-z]*\b",
+            r"\brm\s+-[A-Za-eg-z]*f[A-Za-qs-z]*r[A-Za-z]*\b",
+            r"\brm\s+-[A-Za-qs-z]*r[A-Za-eg-z]*\s-[A-Za-eg-z]*f[A-Za-z]*\b",
+            r"\brm\s+-[A-Za-eg-z]*f[A-Za-qs-z]*\s-[A-Za-qs-z]*r[A-Za-z]*\b",
+            r"\brm\s+--recursive\s+--force\b",
+            r"\brm\s+--force\s+--recursive\b",
+            r"\brm\s+--recursive\s+-[A-Za-eg-z]*f[A-Za-z]*\b",
+            r"\brm\s+--force\s+-[A-Za-qs-z]*r[A-Za-z]*\b",
+            r"\brm\s+-[A-Za-qs-z]*r[A-Za-eg-z]*\s--force\b",
+            r"\brm\s+-[A-Za-eg-z]*f[A-Za-qs-z]*\s--recursive\b",
             r"\bgit\s+reset\s+--hard\b",
+            r"\bgit\s+-C\s\S+\sreset\s+--hard\b",
             r"\bgit\s+clean\s+-[A-Za-z]*f",
-            r"(?i)\b(?:drop|truncate)\s+table\b",
+            r"\bgit\s+-C\s\S+\sclean\s+-[A-Za-z]*f",
+            r"(?i)(?<!-)\b(?:drop|truncate)\s+table\b",
             r"\bsupabase\s+db\s+(?:reset|push)\b",
             r"\bvercel\s+deploy\s+--prod\b",
         ),
@@ -1512,7 +1718,9 @@ def merge_hook_policies(base: HookPolicy, override_fields: Mapping[str, Any]) ->
         merged_kwargs[seq_key] = _dedupe_tuple(base_seq)
 
     for scalar_key in _POLICY_SCALAR_FIELDS:
-        if scalar_key in override_fields and override_fields[scalar_key] is not None:
+        if scalar_key in override_fields:
+            if override_fields[scalar_key] is None:
+                raise PolicyEvaluationError(f"Policy scalar field '{scalar_key}' must not be null")
             merged_kwargs[scalar_key] = override_fields[scalar_key]
         else:
             merged_kwargs[scalar_key] = getattr(valid_base, scalar_key)
@@ -1536,6 +1744,16 @@ def load_policy_file(
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise PolicyEvaluationError("Policy file path must be a non-empty string")
     _validate_safe_path(raw_path, field_name="policy_file")
+
+    # 檢查父目錄鏈是否含非系統 symlink（放行 macOS /var、/tmp、/etc -> /private/* 系統別名），防止跨目錄掉包策略檔
+    abs_parent = os.path.dirname(os.path.abspath(raw_path))
+    cur = abs_parent
+    while cur and cur != os.path.dirname(cur):
+        if os.path.islink(cur):
+            real_cur = os.path.realpath(cur)
+            if not (cur in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur}"):
+                raise PolicyEvaluationError("Symlinked policy parent directory rejected for security")
+        cur = os.path.dirname(cur)
 
     try:
         lstat_res = os.lstat(raw_path)
@@ -1593,11 +1811,18 @@ def load_policy_file(
         if base_policy is None:
             effective_base = file_preset
         else:
-            # 僅當策略檔顯式指定 preset 時才覆寫基底純量欄位，避免未指定 preset 的檔案洗掉 CLI --preset 設定
+            # 策略檔顯式指定 preset 時，預設動作取較嚴格者且不清空基底補救提示，避免 observe-only 靜默降級 read-only-audit
+            base_rank = _ACTION_STRICTNESS_RANK.get(effective_base.default_pre_tool_action, 3)
+            file_rank = _ACTION_STRICTNESS_RANK.get(file_preset.default_pre_tool_action, 3)
+            stricter_default = (
+                effective_base.default_pre_tool_action
+                if base_rank >= file_rank
+                else file_preset.default_pre_tool_action
+            )
             effective_base = merge_hook_policies(
                 effective_base,
                 {
-                    "default_pre_tool_action": file_preset.default_pre_tool_action,
+                    "default_pre_tool_action": stricter_default,
                     "denied_tools": file_preset.denied_tools,
                     "ask_tools": file_preset.ask_tools,
                     "allowed_tools": file_preset.allowed_tools,
@@ -1606,26 +1831,186 @@ def load_policy_file(
                     "stop_action": file_preset.stop_action,
                     "post_tool_action": file_preset.post_tool_action,
                     "session_start_action": file_preset.session_start_action,
-                    "remediation_hint": file_preset.remediation_hint,
+                    "remediation_hint": file_preset.remediation_hint or effective_base.remediation_hint,
                 },
             )
 
     return merge_hook_policies(effective_base, file_fields)
 
 
+def _decode_ansi_c_quotes_for_matching(text: str) -> str:
+    """線性解碼 Bash $'...' ANSI-C 字串（含 \\xHH / \\uHHHH / \\UHHHHHHHH / 八進位跳脫），僅供 matcher 副本使用。"""
+    def _decode_match(m: re.Match[str]) -> str:
+        raw = m.group(1)
+        out: List[str] = []
+        idx = 0
+        ln = len(raw)
+        hex_digits = "0123456789abcdefABCDEF"
+        while idx < ln:
+            if raw[idx] == "\\" and idx + 1 < ln:
+                nxt = raw[idx + 1]
+                # Bash/Zsh ANSI-C 跳脫支援變長十六進位（\x 1..2、\u 1..4、\U 1..8），避免 \u72\u6d 或 \x9 繞過
+                if nxt in ("x", "u", "U"):
+                    max_hex = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                    j = idx + 2
+                    while j < ln and j < idx + 2 + max_hex and raw[j] in hex_digits:
+                        j += 1
+                    if j > idx + 2:
+                        cp = int(raw[idx + 2:j], 16)
+                        if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                            out.append(chr(cp))
+                        idx = j
+                        continue
+                elif nxt in "01234567":
+                    j = idx + 1
+                    while j < ln and j < idx + 4 and raw[j] in "01234567":
+                        j += 1
+                    val = int(raw[idx + 1:j], 8)
+                    out.append(chr(val) if val <= 0x10FFFF else "")
+                    idx = j
+                    continue
+                out.append({"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b"}.get(nxt, nxt))
+                idx += 2
+                continue
+            out.append(raw[idx])
+            idx += 1
+        return "".join(out)
+
+    return _ANSI_C_QUOTE_RE.sub(_decode_match, text)
+
+
 def _strip_invisible_for_matching(text: str) -> str:
-    """移除零寬與雙向隱形字元產出比對副本，防止攻擊者在危險指令中插入 ZWSP 繞過正則檢查。"""
-    return "".join(
-        ch
-        for ch in text
-        if ord(ch) not in _EXTRA_INVISIBLE_CODEPOINTS
-        and not _is_variation_selector(ord(ch))
-        and unicodedata.category(ch) != "Cf"
-    )
+    """移除 ANSI 終端序列、零寬／雙向／隱形控制字元並摺疊退格鍵 (\x08)，將垂直與 Unicode 空白轉為一般空白。"""
+    no_ansi = _strip_ansi_sequences(text)
+    out: List[str] = []
+    for ch in no_ansi:
+        if ch == "\x08":
+            if out:
+                out.pop()
+            continue
+        if ch in ("\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
+            out.append(" ")
+            continue
+        cp = ord(ch)
+        if cp in _EXTRA_INVISIBLE_CODEPOINTS or _is_variation_selector(cp):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+            if ch in ("\n", "\r", "\t"):
+                out.append(ch)
+            continue
+        if cat == "Zs":
+            out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _unwrap_mysql_conditional_comments(text: str) -> str:
+    """單次線性掃描展開 MySQL 條件註解（含無版號 /*!TABLE*/），防堵未閉合 /*!1 重複回溯至 EOF 的 O(N^2) ReDoS。"""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        pos = text.find("/*!", i)
+        if pos == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        j = pos + 3
+        while j < n and "0" <= text[j] <= "9":
+            j += 1
+        end = text.find("*/", j)
+        if end == -1:
+            # 未閉合條件註解僅會延伸至 EOF，直接以單次線性取代移除後續 /*! 開頭並結束，杜絕重複 find("*/") 退化為 O(N^2)
+            out.append(" ")
+            out.append(re.sub(r"/\*!\d*", " ", text[j:]))
+            break
+        out.append(" ")
+        out.append(text[j:end])
+        out.append(" ")
+        i = end + 2
+    return "".join(out)
+
+
+def _strip_posix_line_continuations(text: str) -> str:
+    """僅在單引號外移除 POSIX 反斜線接行（\\\r?\\n），避免 r\\\nm 或 \"r\\\nm\" 繞過命令語意檢查。"""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+        elif quote is None and ch in ("'", '"'):
+            quote = ch
+        elif ch == quote:
+            quote = None
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_shell_quotes_for_matching(text: str) -> str:
+    """僅展開 ${IFS}、移除單引號外接行與 shell 引號／反斜線跳脫，保留 CLI 長旗標 `--hard` 等字樣以免被 SQL 註解規則誤刪。"""
+    expanded = _IFS_VAR_RE.sub(" ", _strip_posix_line_continuations(text))
+    parts = [ch for ch in expanded if ch not in ("'", '"', "\\")]
+    return " ".join("".join(parts).split())
+
+
+def _normalize_shell_and_sql_for_matching(text: str) -> str:
+    """以線性掃描將 SQL 註解與 ${IFS} 轉空白（先移除 SQL 行註解再摺疊 shell 續行，同時防堵註解吞噬與 DR\\nOP/**/TABLE 繞過），僅供 matcher 副本使用。"""
+    expanded = _IFS_VAR_RE.sub(" ", text)
+    expanded = _SQL_LINE_COMMENT_RE.sub(" ", expanded)
+    expanded = _strip_posix_line_continuations(expanded)
+    parts: List[str] = []
+    i = 0
+    n = len(expanded)
+    while i < n:
+        if expanded[i] == "/" and i + 1 < n and expanded[i + 1] == "*":
+            end = expanded.find("*/", i + 2)
+            if end != -1:
+                parts.append(" ")
+                i = end + 2
+                continue
+        ch = expanded[i]
+        if ch not in ("'", '"', "\\"):
+            parts.append(ch)
+        i += 1
+    return " ".join("".join(parts).split())
+
+
+def _fold_denylist_text(text: str) -> str:
+    """將文字做 NFD 去組合音標（Mn/Me）、NFKC 與同形字摺疊，僅用於 deny/ask 比對（絕不用於 allowlist）。"""
+    nfd = unicodedata.normalize("NFD", text)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Me"))
+    return unicodedata.normalize("NFKC", no_marks).translate(_CONFUSABLE_ASCII_MAP)
+
+
+def _fold_identifier_for_denylist(name: str) -> str:
+    """將工具名稱做去音標、NFKC、同形字摺疊與 casefold，僅用於 deny/ask 清單比對。"""
+    return _fold_denylist_text(name).casefold()
 
 
 def _append_candidate_string(results: List[str], value: str) -> None:
-    """將候選字串（及去隱形字元副本）加入比對清單；超長字串一律 fail-closed 拒絕，絕不靜默截斷。"""
+    """將候選字串（含去隱形字元、ANSI-C 解碼、同形字摺疊與 MySQL/SQL 註解副本）加入比對清單；超長一律 fail-closed。"""
     if not value:
         return
     if len(value) > MAX_JOINED_STRING_LEN:
@@ -1636,6 +2021,494 @@ def _append_candidate_string(results: List[str], value: str) -> None:
     stripped = _strip_invisible_for_matching(value)
     if stripped != value:
         results.append(stripped)
+    # 針對以非 ASCII 空白（如 U+2000）切開單字（如 r\u2000m）的混淆，額外產生移除版本供黑名單比對
+    if any(ch != " " and unicodedata.category(ch) == "Zs" for ch in value):
+        zs_removed = "".join(
+            ch for ch in value if ch == " " or unicodedata.category(ch) != "Zs"
+        )
+        zs_stripped = _strip_invisible_for_matching(zs_removed)
+        if zs_stripped and zs_stripped not in results:
+            results.append(zs_stripped)
+        zs_shell_norm = _normalize_shell_quotes_for_matching(zs_stripped)
+        if zs_shell_norm and zs_shell_norm not in results:
+            results.append(zs_shell_norm)
+    nfkc = unicodedata.normalize("NFKC", stripped)
+    if nfkc != stripped and nfkc != value:
+        results.append(nfkc)
+    # 額外保留 MySQL /*!50000...*/ 與無版號 /*!TABLE*/ 條件註解內文副本，避免 /*...*/ 轉空白誤刪 SQL 關鍵字
+    if "/*!" in nfkc:
+        mysql_unwrapped = _unwrap_mysql_conditional_comments(nfkc)
+        if mysql_unwrapped not in results:
+            results.append(mysql_unwrapped)
+        mysql_norm = _normalize_shell_and_sql_for_matching(mysql_unwrapped)
+        if mysql_norm and mysql_norm not in results:
+            results.append(mysql_norm)
+    if "$'" in nfkc:
+        ansi_decoded = _decode_ansi_c_quotes_for_matching(nfkc)
+        # 解碼後的 ANSI-C 字串仍須完整執行隱形字元／ANSI／退格與同形字摺疊，防堵 $'r\u200bm' 與 git $'\u0441lean'
+        ansi_stripped = _strip_invisible_for_matching(ansi_decoded)
+        ansi_nfkc = unicodedata.normalize("NFKC", ansi_stripped)
+        ansi_variants = [ansi_decoded, ansi_stripped, ansi_nfkc]
+        if any(ch != " " and unicodedata.category(ch) == "Zs" for ch in ansi_decoded):
+            ansi_zs_rm = "".join(
+                ch for ch in ansi_decoded if ch == " " or unicodedata.category(ch) != "Zs"
+            )
+            ansi_variants.append(_strip_invisible_for_matching(ansi_zs_rm))
+        ansi_folded = _fold_denylist_text(ansi_nfkc)
+        if ansi_folded != ansi_nfkc:
+            ansi_variants.append(ansi_folded)
+        if "\u04cf" in ansi_nfkc:
+            ansi_variants.append(_fold_denylist_text(ansi_nfkc.replace("\u04cf", "i")))
+        for av in ansi_variants:
+            if not av:
+                continue
+            if av not in results:
+                results.append(av)
+            av_shell = _normalize_shell_quotes_for_matching(av)
+            if av_shell and av_shell not in results:
+                results.append(av_shell)
+            av_norm = _normalize_shell_and_sql_for_matching(av)
+            if av_norm and av_norm not in results:
+                results.append(av_norm)
+    shell_norm = _normalize_shell_quotes_for_matching(nfkc)
+    if shell_norm and shell_norm not in results:
+        results.append(shell_norm)
+    dequoted = _normalize_shell_and_sql_for_matching(nfkc)
+    if dequoted and dequoted not in results:
+        results.append(dequoted)
+    folded = _fold_denylist_text(nfkc)
+    if folded != nfkc:
+        if folded not in results:
+            results.append(folded)
+        folded_norm = _normalize_shell_and_sql_for_matching(folded)
+        if folded_norm and folded_norm not in results:
+            results.append(folded_norm)
+        folded_shell = _normalize_shell_quotes_for_matching(folded)
+        if folded_shell and folded_shell not in results:
+            results.append(folded_shell)
+    if "\u04cf" in nfkc:
+        # Cyrillic palochka（ӏ）在無襯線字體同時近似 l 與 i，額外產生 i 映射副本防堵 wrӏte_file 繞過
+        palochka_i = _fold_denylist_text(nfkc.replace("\u04cf", "i"))
+        if palochka_i and palochka_i not in results:
+            results.append(palochka_i)
+
+
+def _split_shell_segments_with_sep_linear(cmd: str) -> List[Tuple[str, List[str]]]:
+    """以簡單引號感知線性切分 shell 管線／串接段落並保留前導分隔符，避免把 `;` 或 `&&` 誤判為 pipe `|`。"""
+    segments: List[Tuple[str, List[str]]] = []
+    cur_tokens: List[str] = []
+    buf: List[str] = []
+    quote: Optional[str] = None
+    prev_sep = ""
+    i = 0
+    n = len(cmd)
+
+    def _flush_tok() -> None:
+        if buf:
+            cur_tokens.append("".join(buf))
+            buf.clear()
+
+    def _flush_seg(next_sep: str) -> None:
+        nonlocal prev_sep
+        _flush_tok()
+        if cur_tokens:
+            segments.append((prev_sep, cur_tokens.copy()))
+            cur_tokens.clear()
+            prev_sep = next_sep
+        elif not (next_sep == "\n" and prev_sep in ("|", "|&")):
+            # 多行管線（如 `base64 -d | #c\nsh`）遇空段換行不可洗掉前導管線狀態
+            prev_sep = next_sep
+
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < n:
+                if cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                i += 3
+                continue
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        # 未加引號的 `#` 註解僅於行首或空白後生效，直接跳至換行避免遮蔽或覆寫管線狀態
+        if ch == "#" and not buf:
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if ch in ("(", ")"):
+            _flush_seg(ch)
+            i += 1
+            continue
+        if ch in (";", "\n", "|"):
+            if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
+                _flush_seg("||")
+                i += 2
+                continue
+            if ch == "|" and i + 1 < n and cmd[i + 1] == "&":
+                _flush_seg("|&")
+                i += 2
+                continue
+            _flush_seg(ch)
+            i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                _flush_seg("&&")
+                i += 2
+                continue
+            prev_is_redir = bool(buf) and buf[-1] in (">", "<")
+            next_is_redir = i + 1 < n and cmd[i + 1] == ">"
+            if not prev_is_redir and not next_is_redir:
+                _flush_seg("&")
+                i += 1
+                continue
+        if ch.isspace():
+            _flush_tok()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    _flush_seg("")
+    return segments
+
+
+def _split_shell_segments_linear(cmd: str) -> List[List[str]]:
+    """保留既有純段落切分介面，內部委派含分隔符版本避免重複邏輯。"""
+    return [tokens for _, tokens in _split_shell_segments_with_sep_linear(cmd)]
+
+
+def _enabled_destructive_families(patterns: Sequence[str]) -> frozenset[str]:
+    """僅比對內建 destructive-guard 精確樣式來啟用語意檢查家族，避免自訂正則（如 cache clean -f）被誤放寬為 git clean -f。"""
+    dg_pats = set(BUILTIN_POLICY_PRESETS["destructive-guard"].denied_input_patterns)
+    pat_set = set(patterns)
+    matched = pat_set & dg_pats
+    if not matched:
+        return frozenset()
+    enabled: set[str] = set()
+    for pat in matched:
+        if pat.startswith(r"\brm\s+"):
+            enabled.add("rm")
+        elif "reset\\s+--hard" in pat:
+            enabled.add("git_reset")
+        elif "clean\\s+-" in pat:
+            enabled.add("git_clean")
+        elif pat == r"\bsupabase\s+db\s+(?:reset|push)\b":
+            enabled.add("supabase")
+        elif pat == r"\bvercel\s+deploy\s+--prod\b":
+            enabled.add("vercel")
+    # 內建 destructive-guard 同時含完整五大破壞性樣式時一併啟用 base64|sh 管線語意防護
+    if {"rm", "git_reset", "git_clean", "supabase", "vercel"}.issubset(enabled):
+        enabled.add("pipe_shell")
+    return frozenset(enabled)
+
+
+def _extract_command_substitutions(text: str) -> List[str]:
+    """有界線性且外層與內層皆引號感知地擷取 $(...) 與反引號子命令，避免單引號內字面 '$(' 吞沒後續命令。"""
+    subs: List[str] = []
+    i = 0
+    n = len(text)
+    outer_q: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if outer_q == "'":
+            if ch == "'":
+                outer_q = None
+            i += 1
+            continue
+        if outer_q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                outer_q = None
+                i += 1
+                continue
+        else:
+            # 略過未加引號的 shell 註解，避免註解內的撇號（如 `# don't`）誤開單引號吞沒後續命令替換
+            if ch == "#" and (i == 0 or text[i - 1] in " \t\r\n;|&("):
+                nl = text.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                outer_q = ch
+                i += 1
+                continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            sub_q: Optional[str] = None
+            while j < n and depth > 0:
+                cj = text[j]
+                if sub_q is not None:
+                    if cj == sub_q:
+                        sub_q = None
+                    elif cj == "\\" and sub_q == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                elif cj in ("'", '"'):
+                    sub_q = cj
+                elif cj == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                elif cj == "(":
+                    depth += 1
+                elif cj == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0 and j - 1 > i + 2:
+                subs.append(text[i + 2:j - 1])
+            i = j
+            continue
+        if ch == "`":
+            end = text.find("`", i + 1)
+            if end != -1 and end > i + 1:
+                subs.append(text[i + 1:end])
+                i = end + 1
+                continue
+        i += 1
+    return subs
+
+
+def _matches_destructive_shell_semantics(
+    candidates: Sequence[str],
+    enabled_families: Optional[frozenset[str]] = None,
+    _depth: int = 0,
+) -> bool:
+    """線性檢查 destructive-guard 旗標語意（依家族門控，支援 env/sudo 帶值旗標、git -C/path、$(...) 與 sh -c）。"""
+    if _depth > 4:
+        return False
+    families = (
+        enabled_families
+        if enabled_families is not None
+        else frozenset({"rm", "git_reset", "git_clean", "supabase", "vercel", "pipe_shell"})
+    )
+    if not families:
+        return False
+    sudo_value_flags = frozenset({"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t"})
+    env_value_flags = frozenset({"-u", "-C", "-S"})
+    for cand in candidates:
+        for sub_cmd in _extract_command_substitutions(cand):
+            if _matches_destructive_shell_semantics([sub_cmd], families, _depth + 1):
+                return True
+        segments = _split_shell_segments_with_sep_linear(cand)
+        prev_was_decoder = False
+        for prev_sep, tokens in segments:
+            # 管線 `|` 與 `|&` 皆會將解碼輸出導向 shell；其餘分隔符必須重置解碼狀態
+            if prev_sep not in ("|", "|&"):
+                prev_was_decoder = False
+            if not tokens:
+                prev_was_decoder = False
+                continue
+            # 略過 `{` 群組開頭、env VAR=val、sudo -u root 與 command/builtin/exec/nohup 包裝
+            idx = 0
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok == "{":
+                    idx += 1
+                    continue
+                base_tok = os.path.basename(tok)
+                if base_tok == "env":
+                    idx += 1
+                    while idx < len(tokens):
+                        et = tokens[idx]
+                        if et in env_value_flags:
+                            idx += 2
+                        elif et.startswith("-"):
+                            idx += 1
+                        elif "=" in et and not et.startswith("="):
+                            idx += 1
+                        else:
+                            break
+                    continue
+                if base_tok == "sudo":
+                    idx += 1
+                    while idx < len(tokens):
+                        st = tokens[idx]
+                        if st in sudo_value_flags:
+                            idx += 2
+                        elif st.startswith("-"):
+                            idx += 1
+                        else:
+                            break
+                    continue
+                if base_tok in ("command", "builtin", "exec", "nohup"):
+                    idx += 1
+                    while idx < len(tokens) and tokens[idx].startswith("-"):
+                        idx += 1
+                    continue
+                break
+            if idx >= len(tokens):
+                prev_was_decoder = False
+                continue
+            cmd = os.path.basename(tokens[idx])
+            args = tokens[idx + 1:]
+
+            if "pipe_shell" in families and prev_was_decoder and cmd in ("sh", "bash", "zsh", "dash"):
+                return True
+            prev_was_decoder = cmd in ("base64", "xxd")
+
+            # 遞迴檢查 eval（含 eval --）與 sh/bash/zsh/dash -c '<body>' 內層指令
+            if cmd == "eval" and args:
+                eval_args = args[1:] if args[0] == "--" else args
+                if eval_args and _matches_destructive_shell_semantics([" ".join(eval_args)], families, _depth + 1):
+                    return True
+            elif cmd in ("sh", "bash", "zsh", "dash"):
+                for ai, at in enumerate(args):
+                    if at == "-c" and ai + 1 < len(args):
+                        if _matches_destructive_shell_semantics([args[ai + 1]], families, _depth + 1):
+                            return True
+                        break
+                    if at.startswith("-") and not at.startswith("--") and "c" in at[1:] and ai + 1 < len(args):
+                        if _matches_destructive_shell_semantics([args[ai + 1]], families, _depth + 1):
+                            return True
+                        break
+
+            if cmd == "rm" and "rm" in families:
+                has_r = False
+                has_f = False
+                for tok in args:
+                    if tok == "--":
+                        break
+                    if tok == "--recursive":
+                        has_r = True
+                    elif tok == "--force":
+                        has_f = True
+                    elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                        flags = tok[1:]
+                        if "r" in flags or "R" in flags:
+                            has_r = True
+                        if "f" in flags:
+                            has_f = True
+                if has_r and has_f:
+                    return True
+            elif cmd == "git" and ("git_reset" in families or "git_clean" in families):
+                j = 0
+                while j < len(args):
+                    a = args[j]
+                    if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+                        j += 2
+                        continue
+                    if (
+                        (a.startswith("-C") and len(a) > 2)
+                        or (a.startswith("-c") and len(a) > 2)
+                        or a.startswith(
+                            (
+                                "--git-dir=",
+                                "--work-tree=",
+                                "--namespace=",
+                                "--no-pager",
+                                "--paginate",
+                                "--no-optional-locks",
+                                "--bare",
+                                "-P",
+                                "-p",
+                            )
+                        )
+                    ):
+                        j += 1
+                        continue
+                    break
+                if j < len(args):
+                    sub = args[j]
+                    sub_args = args[j + 1:]
+                    if sub == "reset" and "git_reset" in families and "--hard" in sub_args:
+                        return True
+                    if sub == "clean" and "git_clean" in families:
+                        for sa in sub_args:
+                            if sa == "--":
+                                break
+                            if sa == "--force" or (sa.startswith("-") and not sa.startswith("--") and "f" in sa[1:]):
+                                return True
+            elif cmd == "supabase" and "supabase" in families:
+                j = 0
+                while j < len(args):
+                    a = args[j]
+                    if a in ("--project-ref", "--workdir", "--db-url"):
+                        j += 2
+                        continue
+                    if a.startswith("-"):
+                        j += 1
+                        continue
+                    break
+                if j + 1 < len(args) and args[j] == "db" and args[j + 1] in ("reset", "push"):
+                    return True
+            elif cmd == "vercel" and "vercel" in families:
+                j = 0
+                while j < len(args):
+                    a = args[j]
+                    if a in ("--scope", "--token", "--cwd"):
+                        j += 2
+                        continue
+                    if a.startswith("-"):
+                        j += 1
+                        continue
+                    break
+                if j < len(args) and args[j] == "deploy":
+                    d_args = args[j + 1:]
+                    for di, da in enumerate(d_args):
+                        if da in ("--prod", "--target=production") or (
+                            da == "--target" and di + 1 < len(d_args) and d_args[di + 1] == "production"
+                        ):
+                            return True
+    return False
+
+
+def _collect_string_leaves(
+    node: Any,
+    *,
+    max_depth: int,
+    max_nodes: int,
+) -> List[str]:
+    """在深度與節點上限內遞迴收集子結構中的字串葉節點，忽略數字／布林／null 等混型雜訊。"""
+    leaves: List[str] = []
+    stack: List[Tuple[Any, int]] = [(node, 0)]
+    visited = 0
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PolicyEvaluationError(f"tool_input nesting exceeds max depth ({max_depth})")
+        visited += 1
+        if visited > max_nodes:
+            raise PolicyEvaluationError(f"tool_input node count exceeds max limit ({max_nodes})")
+        if isinstance(current, str):
+            if current:
+                leaves.append(current)
+        elif isinstance(current, dict):
+            for v in reversed(list(current.values())):
+                stack.append((v, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in reversed(current):
+                stack.append((item, depth + 1))
+    return leaves
 
 
 def _extract_input_strings(
@@ -1671,39 +2544,75 @@ def _extract_input_strings(
                         f"tool_input combined leaf length exceeds max inspection length ({MAX_JOINED_STRING_LEN})"
                     )
         elif isinstance(current, dict):
-            # 針對 {"cmd": "rm", "args": ["-rf", "/"]} 等結構合成指令視圖（不受 JSON 鍵順序影響）
-            cmd_parts: List[str] = []
-            arg_parts: List[str] = []
+            # 針對 {"cmd": "rm", "args": ["-rf", "/", 0]} 或巢狀 args 鍵合成有界 cmd × args 視圖；超過預算一律 fail-closed
+            cmd_views: List[List[str]] = []
+            arg_views: List[List[str]] = []
+            has_cmd_key = any(isinstance(k, str) and k.lower() in _COMMAND_FIELD_NAMES for k in current.keys())
             for k, v in current.items():
                 if not isinstance(k, str):
                     continue
                 k_lower = k.lower()
                 if k_lower in _COMMAND_FIELD_NAMES:
-                    if isinstance(v, str):
-                        cmd_parts.append(v)
-                    elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
-                        cmd_parts.extend(v)
+                    leaves = _collect_string_leaves(v, max_depth=max_depth, max_nodes=max_nodes)
+                    if leaves:
+                        cmd_views.append(leaves)
                 elif k_lower in _ARGS_FIELD_NAMES:
-                    if isinstance(v, str):
-                        arg_parts.append(v)
-                    elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
-                        arg_parts.extend(v)
-            if cmd_parts and arg_parts:
-                combined = cmd_parts + arg_parts
-                _append_candidate_string(results, " ".join(combined))
-                _append_candidate_string(results, shlex.join(combined))
+                    leaves = _collect_string_leaves(v, max_depth=max_depth, max_nodes=max_nodes)
+                    if leaves:
+                        arg_views.append(leaves)
+                elif has_cmd_key and isinstance(v, (dict, list, tuple)):
+                    # 僅當兄弟層確實存在命令鍵時才蒐集巢狀子物件內的 args 欄位，超深分支採 continue 避免跳過同層後續兄弟
+                    sub_stack: List[Tuple[Any, int]] = [(v, depth + 1)]
+                    sub_seen = 0
+                    while sub_stack:
+                        sn, sd = sub_stack.pop()
+                        if sd > max_depth:
+                            continue
+                        sub_seen += 1
+                        if sub_seen > max_nodes:
+                            break
+                        if isinstance(sn, dict):
+                            for sk, sv in sn.items():
+                                if isinstance(sk, str) and sk.lower() in _ARGS_FIELD_NAMES:
+                                    sub_leaves = _collect_string_leaves(sv, max_depth=max_depth, max_nodes=max_nodes)
+                                    if sub_leaves:
+                                        arg_views.append(sub_leaves)
+                                elif isinstance(sv, (dict, list, tuple)):
+                                    sub_stack.append((sv, sd + 1))
+                        elif isinstance(sn, (list, tuple)):
+                            for si in sn:
+                                if isinstance(si, (dict, list, tuple)):
+                                    sub_stack.append((si, sd + 1))
+            if cmd_views and arg_views:
+                if len(cmd_views) * len(arg_views) > _MAX_CMD_ARG_COMBOS:
+                    raise PolicyEvaluationError(
+                        f"cmd/args combination count exceeds safe inspection budget ({_MAX_CMD_ARG_COMBOS})"
+                    )
+                for c_parts in cmd_views:
+                    for a_parts in arg_views:
+                        combined = c_parts + a_parts
+                        _append_candidate_string(results, " ".join(combined))
+                        _append_candidate_string(results, shlex.join(combined))
 
-            # 反序壓棧以維持原始插入順序遍歷
+            # 反序壓棧以維持原始插入順序遍歷，同時為 {"rm": "-rf /tmp"} 合成 key + value 檢視副本
             items = list(current.items())
             for k, v in reversed(items):
+                if isinstance(k, str) and isinstance(v, str) and k and v:
+                    _append_candidate_string(results, f"{k} {v}")
                 stack.append((v, depth + 1))
                 if isinstance(k, str):
                     _append_candidate_string(results, k)
         elif isinstance(current, (list, tuple)):
-            # 針對 {"command": ["rm", "-rf", "/"]} 合成空白串接與 shlex.join 視圖
-            if current and all(isinstance(item, str) for item in current):
-                _append_candidate_string(results, " ".join(current))
-                _append_candidate_string(results, shlex.join(current))
+            # 針對混型或巢狀陣列（如 ["rm", {"x": "noise"}, "-rf", "/"]）同時合成純字串過濾視圖與遞迴葉視圖
+            if current:
+                str_only = [item for item in current if isinstance(item, str) and item]
+                if str_only:
+                    _append_candidate_string(results, " ".join(str_only))
+                    _append_candidate_string(results, shlex.join(str_only))
+                if any(isinstance(item, (dict, list, tuple)) for item in current):
+                    rec_leaves = _collect_string_leaves(current, max_depth=max_depth, max_nodes=max_nodes)
+                    if rec_leaves:
+                        _append_candidate_string(results, " ".join(rec_leaves))
             for item in reversed(current):
                 stack.append((item, depth + 1))
 
@@ -1763,8 +2672,15 @@ def evaluate_policy_decision(
 
     if valid_event.event == "PreToolUse":
         tool_name = valid_event.tool_name or ""
+        folded_tool_name = _fold_identifier_for_denylist(tool_name)
+        folded_tool_candidates = {folded_tool_name}
+        if "\u04cf" in tool_name:
+            # Cyrillic palochka（ӏ）在無襯線字體兼似 l 與 i，黑名單識別同時檢查兩種摺疊結果
+            folded_tool_candidates.add(_fold_identifier_for_denylist(tool_name.replace("\u04cf", "i")))
+        denied_folded = {_fold_identifier_for_denylist(t) for t in valid_policy.denied_tools}
+        ask_folded = {_fold_identifier_for_denylist(t) for t in valid_policy.ask_tools}
         # 優先順序：deny 工具 > deny 輸入樣式 > ask 工具 > ask 輸入樣式 > allowlist > 預設動作（預設 noop）
-        if tool_name in valid_policy.denied_tools:
+        if tool_name in valid_policy.denied_tools or (folded_tool_candidates & denied_folded):
             return HookDecision(
                 action="deny",
                 reason=f"Tool '{tool_name}' is denied by policy.",
@@ -1790,7 +2706,17 @@ def evaluate_policy_decision(
                     rule_id="policy_denied_input_pattern",
                 )
 
-        if tool_name in valid_policy.ask_tools:
+        # 僅依策略實際宣告之樣式家族啟用線性語意檢查，避免自訂單一規則誤攔無關指令
+        enabled_families = _enabled_destructive_families(valid_policy.denied_input_patterns)
+        if enabled_families and _matches_destructive_shell_semantics(input_strings, enabled_families):
+            return HookDecision(
+                action="deny",
+                reason=f"Tool '{tool_name}' input matched destructive shell guard.",
+                remediation=hint or "Remove restricted arguments or obtain explicit manual approval.",
+                rule_id="policy_denied_input_pattern",
+            )
+
+        if tool_name in valid_policy.ask_tools or (folded_tool_candidates & ask_folded):
             return HookDecision(
                 action="ask",
                 reason=f"Tool '{tool_name}' requires user confirmation.",
@@ -2003,7 +2929,7 @@ def render_host_response(
             # Codex CLI SessionStart 可用性視版本而定且不可靠阻斷；採安全 noop 降級，強制規則應掛載於 PreToolUse
             return (0, {})
         if canonical_event == "PostToolUse":
-            if action == "deny":
+            if action in ("deny", "stop"):
                 return (0, {"decision": "block", "reason": msg or "PostToolUse flagged by policy."})
             return (0, {})
         # PreToolUse
@@ -2092,6 +3018,68 @@ def resolve_fallback_event(host: str, event_arg: Optional[str]) -> str:
     raise UnknownEventError(f"Invalid fallback event {event_arg!r} for host {validated_host!r}")
 
 
+_PEEK_EVENT_PAIR_RE = re.compile(
+    r'"((?:\\u[0-9a-fA-F]{4}|[^"\r\n\\]){1,128})"\s*:\s*"((?:\\u[0-9a-fA-F]{4}|[^"\r\n\\]){1,128})"'
+)
+
+
+def _peek_is_pre_tool_use(
+    validated_host: str,
+    raw_data: Union[bytes, bytearray, str],
+    *,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> bool:
+    """在解析或策略載入失敗時探測（支援 RFC 8259 \\uXXXX 跳脫與完整上限視窗）是否為 PreToolUse/BeforeTool，防止被 fallback_event 降級放行。"""
+    if isinstance(raw_data, (bytes, bytearray)):
+        scan_limit = max(max_bytes, MAX_PAYLOAD_BYTES)
+        if len(raw_data) > scan_limit:
+            sample = (
+                bytes(raw_data[:scan_limit]).decode("utf-8", errors="ignore")
+                + "\n"
+                + bytes(raw_data[-65536:]).decode("utf-8", errors="ignore")
+            )
+        else:
+            sample = bytes(raw_data).decode("utf-8", errors="ignore")
+    elif isinstance(raw_data, str):
+        scan_limit = max(max_bytes, MAX_PAYLOAD_BYTES)
+        sample = (raw_data[:scan_limit] + "\n" + raw_data[-65536:]) if len(raw_data) > scan_limit else raw_data
+    else:
+        return False
+    host_map = HOST_EVENT_TO_CANONICAL.get(validated_host, {})
+    for m in _PEEK_EVENT_PAIR_RE.finditer(sample):
+        raw_k, raw_v = m.group(1), m.group(2)
+        try:
+            key = json.loads(f'"{raw_k}"') if "\\u" in raw_k else raw_k
+            if key not in ("hook_event_name", "hookEventName", "event"):
+                continue
+            ev_name = json.loads(f'"{raw_v}"') if "\\u" in raw_v else raw_v
+        except ValueError:
+            continue
+        if ev_name == "PreToolUse" or host_map.get(ev_name) == "PreToolUse":
+            return True
+    return False
+
+
+def _resolve_pinned_policy_error_event(
+    validated_host: str,
+    raw_bytes: bytes,
+    safe_fallback: str,
+    *,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
+) -> str:
+    """策略載入失敗且 CLI 已釘選 --event 時，若 JSON 可嚴格解析則僅讀頂層事件欄，避免巢狀 tool_input.event 誤轉為 PreToolUse。"""
+    try:
+        parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
+    except HookAdapterError:
+        return "PreToolUse" if _peek_is_pre_tool_use(validated_host, raw_bytes, max_bytes=max_bytes) else safe_fallback
+    host_map = HOST_EVENT_TO_CANONICAL.get(validated_host, {})
+    for ev_key in ("hook_event_name", "hookEventName", "event"):
+        ev_val = parsed.get(ev_key)
+        if isinstance(ev_val, str) and (ev_val == "PreToolUse" or host_map.get(ev_val) == "PreToolUse"):
+            return "PreToolUse"
+    return safe_fallback
+
+
 def process_hook_bytes(
     host: str,
     raw_bytes: bytes,
@@ -2115,20 +3103,41 @@ def process_hook_bytes(
 
     effective_policy: Union[HookPolicy, Mapping[str, Any]] = HookPolicy() if policy is None else policy
 
+    parsed: Optional[Dict[str, Any]] = None
     try:
         parsed = parse_strict_json_object(raw_bytes, max_bytes=max_bytes)
         normalized = normalize_event(validated_host, parsed)
     except HookAdapterError as exc:
+        # 解析已成功時優先直接讀解碼後的 event 欄位，避免 \uXXXX 或位移超過 64 KiB 遭 fallback_event 降級放行
+        is_pre = False
+        if isinstance(parsed, dict):
+            host_map = HOST_EVENT_TO_CANONICAL[validated_host]
+            for ev_key in ("hook_event_name", "hookEventName", "event"):
+                ev_val = parsed.get(ev_key)
+                if isinstance(ev_val, str) and (ev_val == "PreToolUse" or host_map.get(ev_val) == "PreToolUse"):
+                    is_pre = True
+                    break
+        if not is_pre:
+            is_pre = _peek_is_pre_tool_use(validated_host, raw_bytes, max_bytes=max_bytes)
+        err_event = "PreToolUse" if is_pre else safe_fallback
         decision = _fail_closed_decision(
-            safe_fallback,
+            err_event,
             f"Hook payload rejected fail-closed: {exc}",
             rule_id="fail_closed_payload_error",
         )
-        code, payload = render_host_response(validated_host, safe_fallback, decision)
+        code, payload = render_host_response(validated_host, err_event, decision)
         return (code, payload, decision)
 
     decision = evaluate_policy_decision(normalized, effective_policy)
-    code, payload = render_host_response(validated_host, normalized, decision)
+    # PreToolUse 失敗絕不可因外部釘選 fallback_event="SessionStart" 而降級為 noop；
+    # 僅在非 PreToolUse 且顯式釘選 fallback_event 時才鎖回 safe_fallback（保留既有 PreToolUse 釘選保護）。
+    if decision.fail_closed and normalized.event == "PreToolUse":
+        response_event: Union[NormalizedHookEvent, str] = normalized
+    elif fallback_event is not None and decision.fail_closed:
+        response_event = safe_fallback
+    else:
+        response_event = normalized
+    code, payload = render_host_response(validated_host, response_event, decision)
     return (code, payload, decision)
 
 
@@ -2146,16 +3155,15 @@ def _get_value_taking_cli_flags() -> frozenset[str]:
             if action.nargs != 0
             for opt in action.option_strings
         }
-        _CACHED_VALUE_TAKING_CLI_FLAGS = frozenset(
-            parser_flags | {"--hint", "--remediation-hint"}
-        )
+        _CACHED_VALUE_TAKING_CLI_FLAGS = frozenset(parser_flags)
     return _CACHED_VALUE_TAKING_CLI_FLAGS
 
 
 def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
-    """在 argparse 失敗時安全掃描原始參數：遇到 `--` 立即停止、跳過帶值旗標消耗的參數、--host 取最後值、--event 衝突則拒絕。"""
+    """在 argparse 失敗時安全掃描原始參數：遇到 `--` 立即停止、跳過帶值旗標消耗的參數、遇前置未知旗標拒絕 --event。"""
     value_flags = _get_value_taking_cli_flags()
     seen_values: List[str] = []
+    saw_unknown_option = False
     idx = 0
     n = len(argv)
     while idx < n:
@@ -2168,7 +3176,11 @@ def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
             break
         if token.startswith("--") and "=" in token:
             opt_name, opt_val = token.split("=", 1)
-            if opt_name == flag:
+            if opt_name not in value_flags:
+                saw_unknown_option = True
+            elif opt_name == flag:
+                if flag == "--event" and saw_unknown_option:
+                    return None
                 seen_values.append(opt_val)
             idx += 1
             continue
@@ -2180,15 +3192,20 @@ def _extract_raw_argv_option(argv: Sequence[str], flag: str) -> Optional[str]:
                 break
             next_val = argv[idx + 1]
             if token == flag:
+                # 未知旗標若出現在 --event 之前（可能為會吞參數的旗標），保守回傳 None 退回 PreToolUse
+                if flag == "--event" and saw_unknown_option:
+                    return None
                 seen_values.append(next_val if isinstance(next_val, str) else "")
             idx += 2
             continue
+        if token.startswith("-") and token != "-":
+            saw_unknown_option = True
         idx += 1
 
     if not seen_values:
         return None
     if flag == "--event":
-        # 多次傳入相異 --event 時拒絕採信並回傳 None，由呼叫端回退最高風險 PreToolUse
+        # 多次傳入相異 --event 時拒絕採信並回傳 None，由呼叫端回退最高風險 PreToolUse；--host 維持既有 last-wins 契約
         if len(set(seen_values)) > 1:
             return None
         return seen_values[0]
@@ -2241,6 +3258,22 @@ def _emit_cli_fallback_on_error(
     return code
 
 
+class _RejectConflictingOptionAction(argparse.Action):
+    """拒絕同一純量 CLI 旗標重複傳入相異值，防止覆寫繞過（例如 --preset read-only-audit --preset observe-only）。"""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        current = getattr(namespace, self.dest, None)
+        if current is not None and current != values:
+            parser.error(f"Conflicting values for {option_string or self.dest}: {current!r} vs {values!r}")
+        setattr(namespace, self.dest, values)
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     # 停用前綴縮寫（如 --ev -> --event），確保正式解析與錯誤回退掃描器對未知縮寫一致 fail-closed
     parser = argparse.ArgumentParser(
@@ -2251,27 +3284,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host",
         required=True,
+        action=_RejectConflictingOptionAction,
         help="Target host wire protocol (antigravity, claude, codex, gemini).",
     )
     parser.add_argument(
         "--event",
         default=None,
+        action=_RejectConflictingOptionAction,
         help="Fallback canonical or host-native event used when stdin is malformed/oversized.",
     )
     parser.add_argument(
         "--preset",
         default=None,
+        action=_RejectConflictingOptionAction,
         choices=tuple(sorted(BUILTIN_POLICY_PRESETS)),
         help="Built-in HookPolicy preset (observe-only, destructive-guard, read-only-audit).",
     )
     parser.add_argument(
         "--policy-file",
         default=None,
+        action=_RejectConflictingOptionAction,
         help=f"Path to strict JSON HookPolicy file (<= {MAX_POLICY_FILE_BYTES} bytes; symlinks & world-writable files rejected).",
     )
     parser.add_argument(
         "--default-pre-tool",
         default=None,
+        action=_RejectConflictingOptionAction,
         choices=("noop", "allow", "deny", "ask"),
         help="Override default PreToolUse decision when no explicit rule matches (default: preset/file value or noop).",
     )
@@ -2308,7 +3346,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-bytes",
         type=int,
-        default=MAX_PAYLOAD_BYTES,
+        default=None,
+        action=_RejectConflictingOptionAction,
         help=f"Maximum stdin payload bytes (1..{MAX_PAYLOAD_BYTES}, default: {MAX_PAYLOAD_BYTES}).",
     )
     return parser
@@ -2348,7 +3387,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stderr.write(_format_decision_message(decision) + "\n")
             return code
 
-        if args.max_bytes <= 0 or args.max_bytes > MAX_PAYLOAD_BYTES:
+        effective_max_bytes = MAX_PAYLOAD_BYTES if args.max_bytes is None else args.max_bytes
+        if effective_max_bytes <= 0 or effective_max_bytes > MAX_PAYLOAD_BYTES:
             decision = _fail_closed_decision(
                 safe_fallback,
                 f"--max-bytes must be between 1 and {MAX_PAYLOAD_BYTES}.",
@@ -2360,14 +3400,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return code
 
         try:
-            raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=args.max_bytes)
+            raw_bytes = read_bounded_bytes(sys.stdin.buffer, max_bytes=effective_max_bytes)
         except HookAdapterError as exc:
+            sample = exc.sample if isinstance(exc, PayloadTooLargeError) else b""
+            err_event = (
+                "PreToolUse"
+                if _peek_is_pre_tool_use(args.host, sample, max_bytes=effective_max_bytes)
+                else safe_fallback
+            )
             decision = _fail_closed_decision(
-                safe_fallback,
+                err_event,
                 f"Hook stdin rejected fail-closed: {exc}",
                 rule_id="fail_closed_bounded_read",
             )
-            code, payload = render_host_response(args.host, safe_fallback, decision)
+            code, payload = render_host_response(args.host, err_event, decision)
             _emit_wire_json(payload)
             if code != 0 or decision.fail_closed:
                 sys.stderr.write(_format_decision_message(decision) + "\n")
@@ -2396,16 +3442,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.host,
                     raw_bytes,
                     safe_fallback,
-                    max_bytes=args.max_bytes,
+                    max_bytes=effective_max_bytes,
                 )
                 if args.event is None
-                else safe_fallback
+                else _resolve_pinned_policy_error_event(
+                    args.host,
+                    raw_bytes,
+                    safe_fallback,
+                    max_bytes=effective_max_bytes,
+                )
             )
-            decision = _fail_closed_decision(
-                error_event,
-                f"Hook policy load failed closed: {exc}",
-                rule_id="fail_closed_policy_load",
-            )
+            # 策略檔載入失敗屬於明確設定錯誤，Claude SessionStart 以 continue:false fail-closed（其他宿主仍安全降級）
+            if error_event == "SessionStart":
+                decision = HookDecision(
+                    action="stop",
+                    reason=_sanitize_text(f"Hook policy load failed closed: {exc}"),
+                    remediation="Fix missing or invalid --policy-file before starting the session.",
+                    rule_id="fail_closed_policy_load",
+                    fail_closed=True,
+                )
+            else:
+                decision = _fail_closed_decision(
+                    error_event,
+                    f"Hook policy load failed closed: {exc}",
+                    rule_id="fail_closed_policy_load",
+                )
             code, payload = render_host_response(args.host, error_event, decision)
             _emit_wire_json(payload)
             if code != 0 or decision.fail_closed:
@@ -2417,7 +3478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw_bytes,
             policy=policy,
             fallback_event=safe_fallback,
-            max_bytes=args.max_bytes,
+            max_bytes=effective_max_bytes,
         )
         _emit_wire_json(payload)
         if code != 0 or decision.fail_closed:

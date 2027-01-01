@@ -45,8 +45,14 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 # 以不含跨標籤回溯的單一開關標籤兩段式線性搜尋取代 [\s\S]*?，消除缺閉合標籤時的 O(N^2) 多項式回溯（CWE-1333）
 _USER_REQ_OPEN_RE = re.compile(r"<USER_REQUEST(?:\s[^<>]*)?>", re.IGNORECASE)
 _USER_REQ_CLOSE_RE = re.compile(r"</USER_REQUEST>", re.IGNORECASE)
-# 僅在 Compaction Guard 固定三行標頭的第二行（長度受限）檢查 anchor.py read-ref <64hex>，完全避免跨行萬用字元回溯
-_CG_ANCHOR_CMD_LINE_RE = re.compile(r"\banchor\.py['\"]?\s+read-ref\s+[0-9a-fA-F]{64}\b")
+# 僅在 Compaction Guard 固定三行標頭的第二行（長度受限）嚴格錨定 anchor.py read-ref <64hex> 指令，並允許含空白的引號路徑，防止否定句誤判
+_CG_ANCHOR_CMD_LINE_RE = re.compile(
+    r"^(?:python3?\s+(?:-[A-Za-z]+\s+)*)?(?:'[^']*anchor\.py'|\"[^\"]*anchor\.py\"|[^\s'\"]*anchor\.py)\s+read-ref\s+[0-9a-fA-F]{64}(?:\s|$)"
+)
+_STRICT_ISO_EPOCH_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:0\d|1[0-4]):[0-5]\d)$"
+)
+_PLAIN_DECIMAL_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$", re.ASCII)
 _CG_STEP_LABELS = frozenset(
     {
         "继续已授权的步骤：",
@@ -113,7 +119,8 @@ def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Opti
             continue
         if tok == "--max-retries" and idx + 1 < len(tokens):
             nxt = tokens[idx + 1]
-            if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
+            # 連同 "-h"、"--help" 與 "--" 一併綁定為參數值，避免 `--max-retries --help` 靜默回傳 exit 0
+            if nxt.startswith("-"):
                 out.append(f"--max-retries={nxt}")
                 idx += 2
                 continue
@@ -122,34 +129,41 @@ def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Opti
     return out
 
 
+MAX_RETRY_VALUE = 10**6
+
+
 def validate_max_retries(raw: Any) -> int:
     """
-    嚴格驗證 --max-retries：僅接受 >= 0 之有限整數（0 代表停用斷路器）。
+    嚴格驗證 --max-retries：僅接受 >= 0 之有限整數（0 代表停用斷路器，上限 10^6）。
     Python 中 bool 為 int 子類別，必須顯式拒絕以免 True/False 靜默變成 1/0；
-    同時攔截 Python 3.11+ 超長整數字串觸發的 int_max_str_digits ValueError，統一轉為 InvalidMaxRetriesError。
+    同時拒絕 "-0"、-0.0 與超長整數字串（避免 Python 3.11+ int_max_str_digits ValueError）。
     """
-    if isinstance(raw, bool) or raw is None:
+    if raw is None or type(raw) is bool:
         raise InvalidMaxRetriesError("--max-retries must be a non-negative integer (0 disables).")
-    if isinstance(raw, int):
-        if raw < 0:
-            raise InvalidMaxRetriesError("--max-retries must be >= 0 (0 disables).")
+    if type(raw) is int:
+        if raw < 0 or raw > MAX_RETRY_VALUE:
+            raise InvalidMaxRetriesError(f"--max-retries must be between 0 and {MAX_RETRY_VALUE}.")
         return raw
-    if isinstance(raw, float):
-        if not math.isfinite(raw) or not raw.is_integer() or raw < 0:
+    if type(raw) is float:
+        if not math.isfinite(raw) or not float.is_integer(raw) or raw < 0 or math.copysign(1.0, raw) < 0:
             raise InvalidMaxRetriesError("--max-retries must be a finite non-negative integer (0 disables).")
-        return int(raw)
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s or not _INT_LITERAL_RE.fullmatch(s):
+        val = int(raw)
+        if val > MAX_RETRY_VALUE:
+            raise InvalidMaxRetriesError(f"--max-retries must be between 0 and {MAX_RETRY_VALUE}.")
+        return val
+    if type(raw) is str:
+        # 僅允許前後 ASCII 空白（保留既有 " 4 " 與 "+2" 契約），拒絕換行、NBSP 與 int/float 子類別偽造
+        s = raw.strip(" ")
+        if not s or s.startswith("-") or not _INT_LITERAL_RE.fullmatch(s):
             raise InvalidMaxRetriesError("--max-retries must be a finite non-negative integer (0 disables).")
         try:
             val = int(s, 10)
         except ValueError as exc:
             raise InvalidMaxRetriesError("--max-retries must be a finite non-negative integer (0 disables).") from exc
-        if val < 0:
-            raise InvalidMaxRetriesError("--max-retries must be >= 0 (0 disables).")
+        if val < 0 or val > MAX_RETRY_VALUE:
+            raise InvalidMaxRetriesError(f"--max-retries must be between 0 and {MAX_RETRY_VALUE}.")
         return val
-    raise InvalidMaxRetriesError("--max-retries must be a non-negative integer (0 disables).")
+    raise InvalidMaxRetriesError("--max-retries must be a finite non-negative integer (0 disables).")
 
 
 def _as_valid_cid(value: Any) -> str:
@@ -208,9 +222,17 @@ def _as_str_list(value: Any) -> List[str]:
 def _parse_iso_epoch(ts: Any) -> float:
     if not isinstance(ts, str) or not ts:
         return 0.0
+    if not _STRICT_ISO_EPOCH_RE.fullmatch(ts):
+        return 0.0
     try:
         clean = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
-        val = datetime.fromisoformat(clean).timestamp()
+        # Python 3.9/3.10 的 fromisoformat 僅接受 3 或 6 位小數秒，先正規化至 6 位相容 RFC3339 奈秒時間戳
+        clean = re.sub(r"\.(\d+)(?=[+-])", lambda m: "." + (m.group(1) + "000000")[:6], clean, count=1)
+        dt = datetime.fromisoformat(clean)
+        # 拒絕無時區資訊的 naive ISO 時間戳，避免不同機器時區解讀差異造成重試視窗漂移
+        if dt.tzinfo is None:
+            return 0.0
+        val = dt.timestamp()
         return val if math.isfinite(val) and val > 0 else 0.0
     except (ValueError, OverflowError, OSError):
         return 0.0
@@ -219,7 +241,7 @@ def _parse_iso_epoch(ts: Any) -> float:
 def _validated_optional_epoch(raw: Any, *, max_epoch: Optional[float] = None) -> Optional[float]:
     """
     驗證選填時間戳：欄位未提供時回傳 0.0（允許純結構邊參與斷路器回溯）；
-    若欄位存在卻為 bool/NaN/Inf/<=0 或超過未來容許上限，回傳 None 拒絕採信毀損紀錄。
+    若欄位存在卻為 bool/NaN/Inf/底線或科學記號字串/超大整數溢位/naive ISO/<=0 或超過未來容許上限，回傳 None 拒絕採信。
     """
     if raw is None:
         return 0.0
@@ -227,16 +249,18 @@ def _validated_optional_epoch(raw: Any, *, max_epoch: Optional[float] = None) ->
         return None
     if isinstance(raw, str):
         s = raw.strip()
-        if not s:
+        if not s or "_" in s:
             return None
         iso_val = _parse_iso_epoch(s)
         if iso_val > 0:
             if max_epoch is not None and iso_val > max_epoch:
                 return None
             return iso_val
+        if not _PLAIN_DECIMAL_RE.fullmatch(s):
+            return None
     try:
         num = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(num) or num <= 0:
         return None
@@ -333,8 +357,9 @@ def _clean_non_printable_match(match: re.Match[str]) -> str:
         cat = unicodedata.category(ch)
         if cat in {"Cf", "Cc", "Cs"}:
             continue
+        # 保留 Unicode 行分隔符原貌（轉空格而非偽造換行 \n），防止單行文字偽造 Compaction Guard 多行標頭
         if cat in {"Zl", "Zp"}:
-            out.append("\n")
+            out.append(" ")
             continue
         out.append(ch)
     return "".join(out)
@@ -348,12 +373,14 @@ def _strip_invisible_chars(raw: str) -> str:
 
 
 def _unwrap_user_request_raw(raw: str) -> str:
-    """以兩段式線性掃描擷取首組 <USER_REQUEST>...</USER_REQUEST> 內文，保證在 1 MiB 惡意無閉合輸入下仍維持嚴格 O(N)。"""
+    """以兩段式線性掃描擷取首組 <USER_REQUEST>...</USER_REQUEST> 內文；若標籤外仍有非空白真人文字則保留全文不丟棄覆寫指令。"""
     m_open = _USER_REQ_OPEN_RE.search(raw)
     if m_open is None:
         return raw
     m_close = _USER_REQ_CLOSE_RE.search(raw, m_open.end())
     if m_close is None:
+        return raw
+    if raw[: m_open.start()].strip() or raw[m_close.end() :].strip():
         return raw
     return raw[m_open.end() : m_close.start()].strip()
 
@@ -370,17 +397,18 @@ def _extract_user_request_body(raw: str) -> str:
 
 def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
     """
-    以固定三行切分（split('\\n', 3)）解析 Compaction Guard 標頭（Compaction Guard · ... / anchor.py read-ref / 继续已授权的步骤：），
-    零跨行萬用字元回溯，在任意長度惡意輸入下皆為 O(1) 標頭檢查。
+    以固定三行切分（支援 \\r\\n / \\r / \\n，不將 U+2028 轉為換行）解析 Compaction Guard 標頭，
+    零跨行萬用字元回溯，並嚴格錨定第二行 anchor.py read-ref 指令語法。
     """
     trimmed = unwrapped_text.lstrip()
     if not trimmed.startswith("Compaction Guard"):
         return None
-    parts = trimmed.split("\n", 3)
+    normalized_nl = trimmed.replace("\r\n", "\n").replace("\r", "\n")
+    parts = normalized_nl.split("\n", 3)
     if len(parts) < 4:
         return None
-    line0 = parts[0].rstrip("\r")
-    line1 = parts[1].rstrip("\r")
+    line0 = parts[0]
+    line1 = parts[1].strip()
     line2 = parts[2].strip()
     body = parts[3]
     if len(line0) > MAX_CG_HEADER_LINE_CHARS or "·" not in line0:
@@ -392,20 +420,95 @@ def _extract_compaction_guard_instruction(unwrapped_text: str) -> Optional[str]:
     return body
 
 
-def _matches_builtin_auto_continue_seed(norm_text: str) -> bool:
+_HUMAN_STOP_OVERRIDE_RE = re.compile(
+    r"(?i)(?:^|[\r\n.!?;:])[\s>*_-]*(?:stop\b|wait\b|do\s+not\b|don'?t\b|hold\s+on\b|pause\b|human\s+override\b|cancel\b|abort\b|actually\s+stop\b|暫停|停下|先別|等我|不要)"
+)
+_EXPLICIT_OVERRIDE_MARKER_RE = re.compile(
+    r"(?:\bSTOP!|\bWAIT!|\bHOLD\s+ON\b|\bHUMAN\s+OVERRIDE\b|暫停[！!]|停下[！!]|\bhuman\s+override\b|\bactually\s+stop\b)",
+)
+_NATIVE_HANDOFF_SUMMARY_RE = re.compile(
+    r"(?:\r?\n){1,2}---\r?\n### Handoff Summary \(from `[^`\r\n]{1,32}`\)\r?\n"
+)
+
+
+def _extract_event_content_text(obj: Dict[str, Any]) -> str:
+    """從字串或 list 多模態區塊型態的 transcript 事件內容安全擷取純文字，供種子提示詞判斷共用。"""
+    raw_content = obj.get("content")
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: List[str] = []
+        for blk in raw_content:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+            elif isinstance(blk, str):
+                parts.append(blk)
+        return "\n".join(parts)
+    return ""
+
+
+def _strip_builtin_cross_vendor_template(text: str) -> str:
+    """僅移除與系統內建範本完全相符的跨廠商複審政策段，防止攻擊者利用標籤截斷夾帶真人覆寫指令。"""
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        from radar_text_hygiene import build_cross_vendor_policy_text  # 延遲匯入避免頂層相依擴散
+    except ImportError:
+        try:
+            # 支援從 repo 根目錄以 `from scripts import radar_circuit_breaker` 套件模式匯入
+            from .radar_text_hygiene import build_cross_vendor_policy_text
+        except ImportError:
+            return out
+    for cat in ("BLOCKED_GATE", "PAUSED_UNSTARTED"):
+        tpl = build_cross_vendor_policy_text(cat)
+        if not tpl:
+            continue
+        if tpl in out:
+            out = out.replace(tpl, "")
+        elif "\n" not in out:
+            # 若呼叫端僅傳入經空白折疊之 norm_text，僅在單行輸入下比對同樣折疊後的完整範本
+            norm_tpl = _collapse_ws(tpl)
+            if norm_tpl and norm_tpl in out:
+                out = out.replace(norm_tpl, "")
+    return out
+
+
+def _matches_builtin_auto_continue_seed(norm_text: str, *, raw_text: Optional[str] = None) -> bool:
+    source_text = raw_text if raw_text is not None else norm_text
     if not norm_text:
         return True
     if norm_text == _AUTO_CONTINUE_PROMPT_PREFIX:
         return True
-    if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_HANDOFF_SUMMARY_MARKER):
-        return True
-    if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_CROSS_VENDOR_TAG):
-        return True
-    if (
-        _AUTO_CONTINUE_PROMPT_PREFIX in norm_text
-        and ("handoff_session.py" in norm_text or ".antigravity-anchors" in norm_text)
-    ):
-        return True
+    if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX):
+        # 優先保留換行邊界檢查指令區段，僅切離結構完整的原生 ### Handoff Summary 區塊以免摘要引述觸發誤判
+        raw_trim = source_text.lstrip()
+        prefix_idx = raw_trim.find(_AUTO_CONTINUE_PROMPT_PREFIX)
+        if prefix_idx != -1:
+            raw_tail = raw_trim[prefix_idx + len(_AUTO_CONTINUE_PROMPT_PREFIX):]
+        else:
+            raw_tail = norm_text[len(_AUTO_CONTINUE_PROMPT_PREFIX):]
+        raw_tail_stripped = _strip_builtin_cross_vendor_template(raw_tail)
+        sum_m = _NATIVE_HANDOFF_SUMMARY_RE.search(raw_tail_stripped)
+        has_native_summary = sum_m is not None
+        instruction_tail = raw_tail_stripped[: sum_m.start()] if sum_m is not None else raw_tail_stripped
+        cg_markers = [
+            instruction_tail.find(m)
+            for m in ("handoff_session.py", ".antigravity-anchors")
+            if instruction_tail.find(m) != -1
+        ]
+        # 若換行後出現明確真人停止指示，即使後方含 handoff_session.py 仍視為真人介入
+        if _HUMAN_STOP_OVERRIDE_RE.search(instruction_tail) or _EXPLICIT_OVERRIDE_MARKER_RE.search(instruction_tail):
+            return False
+        if has_native_summary:
+            return not instruction_tail.strip()
+        if raw_tail_stripped != raw_tail.replace("\r\n", "\n").replace("\r", "\n"):
+            # 確已完整剝除系統內建跨廠商範本；僅當其餘區段無額外真人文字時才視為純自動種子
+            return not instruction_tail.strip()
+        if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_CROSS_VENDOR_TAG):
+            return False
+        if cg_markers or "handoff_session.py" in norm_text or ".antigravity-anchors" in norm_text:
+            return True
+        if norm_text.startswith(_AUTO_CONTINUE_PROMPT_PREFIX + " " + _AUTO_HANDOFF_SUMMARY_MARKER):
+            return True
     return False
 
 
@@ -456,8 +559,8 @@ class LineageIndex:
             self._bindings_by_child[edge.child_cid] = edge.binding
 
     def _index_conversations(self, conversations: Sequence[Dict[str, Any]]) -> None:
-        # 對重複 ID 以更新時間與字典鍵排序做決定性合併，確保隨機打亂 conversations 順序時結果完全一致
-        conv_rank: Dict[str, Tuple[float, float, str]] = {}
+        # 與 resume_paused._dedupe_conversations_deterministic 對齊：偏好 RUNNING、畸形狀態、非 IDLE 與未封存紀錄，並阻擋未來時間戳
+        conv_rank: Dict[str, Tuple[int, int, int, int, float, float, str]] = {}
         for conv in conversations:
             if not isinstance(conv, dict):
                 continue
@@ -465,16 +568,31 @@ class LineageIndex:
             if not cid:
                 continue
             meta = _as_dict(conv.get("metadata"))
-            ann = _as_dict(conv.get("annotations"))
-            state = _as_dict(conv.get("state"))
+            raw_ann = conv.get("annotations")
+            ann_opt = raw_ann if isinstance(raw_ann, dict) else None
+            raw_state = conv.get("state")
+            state_opt = raw_state if isinstance(raw_state, dict) else None
+            ann = ann_opt if ann_opt is not None else {}
+            state = state_opt if state_opt is not None else {}
+            raw_rs = state.get("runState")
+            rs_invalid = raw_rs is not None and not isinstance(raw_rs, str)
+            malformed = 1 if (ann_opt is None or state_opt is None or rs_invalid) else 0
+            run_state = raw_rs if isinstance(raw_rs, str) and raw_rs else "RUN_STATE_IDLE"
+            is_running = 1 if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"} else 0
+            not_idle = 1 if (run_state != "RUN_STATE_IDLE") else 0
+            not_archived = 0 if (ann_opt is not None and ann_opt.get("archived")) else 1
             c_ts = _parse_iso_epoch(meta.get("createTime"))
             u_ts = _parse_iso_epoch(state.get("updateTime")) or c_ts
             tags = _as_str_list(meta.get("tags")) + _as_str_list(ann.get("tags"))
-            rank = (u_ts, c_ts, "|".join(sorted(tags)))
-            prev_rank = conv_rank.get(cid)
-            if prev_rank is None or rank >= prev_rank:
-                conv_rank[cid] = rank
-                self.convs_by_id[cid] = conv
+            eff_c_ts = 0.0 if (self._max_epoch is not None and c_ts > self._max_epoch) else c_ts
+            eff_u_ts = 0.0 if (self._max_epoch is not None and u_ts > self._max_epoch) else u_ts
+            # 排除超過 max_epoch 的未來時間戳覆寫（防止偽造 RUNNING 洗白），合法時間窗口內則採 fail-closed 排序
+            if self._max_epoch is None or (u_ts <= self._max_epoch and c_ts <= self._max_epoch):
+                rank = (is_running, malformed, not_idle, not_archived, eff_u_ts, eff_c_ts, "|".join(sorted(tags)))
+                prev_rank = conv_rank.get(cid)
+                if prev_rank is None or rank > prev_rank:
+                    conv_rank[cid] = rank
+                    self.convs_by_id[cid] = conv
 
             edge_ts = c_ts or u_ts
             if self._max_epoch is not None and edge_ts > self._max_epoch:
@@ -533,14 +651,36 @@ class LineageIndex:
             # 若檔名為 binding-cid-<24hex>.json，必須與內文 spawned_cid 雜湊相符，防堵錯置綁定檔污染家譜
             if file_skey and session_key_for_cid(spawned) != file_skey:
                 return
-            self._bindings_by_child[spawned] = bnd
+            prev_bnd = self._bindings_by_child.get(spawned)
+            prev_ts = (
+                _validated_optional_epoch(prev_bnd.get("created_at"), max_epoch=self._max_epoch)
+                if prev_bnd is not None
+                else -1.0
+            )
+            if not hasattr(self, "_verified_binding_children"):
+                self._verified_binding_children: Set[str] = set()
+            already_verified = spawned in self._verified_binding_children
+            # 具檔名雜湊校驗之 binding 不論檔案讀取順序為何，皆須覆蓋未驗證 binding 並移除既有競爭的未驗證 binding 邊
+            if file_skey:
+                if prev_bnd is None or not already_verified or ts_opt >= (prev_ts or 0.0):
+                    self._bindings_by_child[spawned] = bnd
+                self._verified_binding_children.add(spawned)
+                if spawned in self._edges_by_child:
+                    self._edges_by_child[spawned] = [
+                        e for e in self._edges_by_child[spawned] if not (e.source == "binding" and e.priority != 2)
+                    ]
+            elif not already_verified and (prev_bnd is None or ts_opt > (prev_ts or 0.0)):
+                self._bindings_by_child[spawned] = bnd
+            # 未通過 binding-cid-<24hex> 檔名雜湊校驗之任意檔名綁定降級 priority=1，不得蓋過正式雜湊綁定
+            if not file_skey and spawned in self._verified_binding_children:
+                return
             self._add_edge(
                 LineageEdge(
                     parent_cid=parent,
                     child_cid=spawned,
                     source="binding",
                     edge_epoch=ts_opt,
-                    priority=2,
+                    priority=2 if file_skey else 1,
                     binding=bnd,
                 )
             )
@@ -572,17 +712,28 @@ class LineageIndex:
                     self._index_binding_dict(bnd)
 
     def _index_anchor_files(self, anchor_root: str) -> None:
-        if not os.path.isdir(anchor_root):
+        clean_root = anchor_root.rstrip(os.sep) or anchor_root if anchor_root else ""
+        # 去除尾端斜線後再檢查 islink，防止 POSIX 上 `link_anc/` 被誤判為非 symlink 目錄而繞過防護
+        if not clean_root or os.path.islink(clean_root) or not os.path.isdir(clean_root):
             return
-        real_anchor_root = os.path.realpath(anchor_root)
+        real_anchor_root = os.path.realpath(clean_root)
+        anchor_root = clean_root
+
+        def _list_json_names(directory: str) -> List[str]:
+            # 以 os.listdir 取代 glob.glob，避免目錄路徑含 "[" / "]" 等萬用字元時靜默漏讀
+            try:
+                return sorted(name for name in os.listdir(directory) if name.endswith(".json"))
+            except OSError:
+                return []
 
         relays_dir = os.path.join(anchor_root, ".relays")
         if os.path.isdir(relays_dir) and not _has_symlink_component(anchor_root, (".relays",)):
-            for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
+            for base_name in _list_json_names(relays_dir):
+                fp = os.path.join(relays_dir, base_name)
                 rel = _read_bounded_regular_json(
                     fp,
                     root_dir=anchor_root,
-                    rel_parts=(".relays", os.path.basename(fp)),
+                    rel_parts=(".relays", base_name),
                     real_root=real_anchor_root,
                 )
                 if rel is not None:
@@ -590,8 +741,8 @@ class LineageIndex:
 
         bindings_dir = os.path.join(anchor_root, ".bindings")
         if os.path.isdir(bindings_dir) and not _has_symlink_component(anchor_root, (".bindings",)):
-            for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
-                base_name = os.path.basename(fp)
+            for base_name in _list_json_names(bindings_dir):
+                fp = os.path.join(bindings_dir, base_name)
                 m_key = _BINDING_FILE_KEY_RE.match(base_name)
                 file_skey = m_key.group(1) if m_key else ""
                 bnd = _read_bounded_regular_json(
@@ -603,13 +754,20 @@ class LineageIndex:
                 if bnd is not None:
                     self._index_binding_dict(bnd, file_skey=file_skey)
 
-    def parent_edge_for(self, child_cid: str) -> Optional[LineageEdge]:
-        """查詢 child_cid 最新的有效父節點邊，並補齊透過 binding-<cid_hash>.json 隱式關聯的父節點。"""
+    def parent_edges_for(self, child_cid: str) -> List[LineageEdge]:
+        """回傳 child_cid 最高優先權的所有並列父節點邊（供斷路器在同時間戳碰撞時保守採最大深度）。"""
         cid = _as_valid_cid(child_cid)
         if not cid:
-            return None
-        candidates = list(self._edges_by_child.get(cid, ()))
+            return []
         skey = session_key_for_cid(cid)
+        has_verified_binding = cid in getattr(self, "_verified_binding_children", ()) or bool(
+            self._bindings_by_skey.get(skey)
+        )
+        candidates = [
+            e
+            for e in self._edges_by_child.get(cid, ())
+            if not (has_verified_binding and e.source == "binding" and e.priority < 2)
+        ]
         for ts, parent, bnd in self._bindings_by_skey.get(skey, ()):
             if parent and parent != cid:
                 candidates.append(
@@ -623,23 +781,42 @@ class LineageIndex:
                     )
                 )
         if not candidates:
-            return None
-        best = max(candidates, key=lambda e: (e.edge_epoch, e.priority, e.parent_cid))
-        rel = best.relay or self._relays_by_child.get(cid)
-        if rel is not None and _pick_cid_field(rel, "source_cid", "parent_cid") != best.parent_cid:
-            rel = None
-        bnd = best.binding or self._bindings_by_child.get(cid)
-        if bnd is not None and _pick_cid_field(bnd, "parent_cid", "source_cid") != best.parent_cid:
-            bnd = None
-        return LineageEdge(
-            parent_cid=best.parent_cid,
-            child_cid=cid,
-            source=best.source,
-            edge_epoch=best.edge_epoch,
-            priority=best.priority,
-            relay=rel,
-            binding=bnd,
-        )
+            return []
+        # 有時間戳之邊優先於無時間戳邊，並維持 relay=3 > binding=2 > tag=1，避免無時戳 relay 壓過合法 binding
+        def _rank(e: LineageEdge) -> Tuple[int, int, float]:
+            return (1 if e.edge_epoch > 0 else 0, e.priority, e.edge_epoch)
+
+        best_key = max(_rank(e) for e in candidates)
+        tied = sorted((e for e in candidates if _rank(e) == best_key), key=lambda e: e.parent_cid)
+        out: List[LineageEdge] = []
+        seen_parents: Set[str] = set()
+        for best in tied:
+            if best.parent_cid in seen_parents:
+                continue
+            seen_parents.add(best.parent_cid)
+            rel = best.relay or self._relays_by_child.get(cid)
+            if rel is not None and _pick_cid_field(rel, "source_cid", "parent_cid") != best.parent_cid:
+                rel = None
+            bnd = best.binding or self._bindings_by_child.get(cid)
+            if bnd is not None and _pick_cid_field(bnd, "parent_cid", "source_cid") != best.parent_cid:
+                bnd = None
+            out.append(
+                LineageEdge(
+                    parent_cid=best.parent_cid,
+                    child_cid=cid,
+                    source=best.source,
+                    edge_epoch=best.edge_epoch,
+                    priority=best.priority,
+                    relay=rel,
+                    binding=bnd,
+                )
+            )
+        return out
+
+    def parent_edge_for(self, child_cid: str) -> Optional[LineageEdge]:
+        """查詢 child_cid 最新的有效父節點邊，並補齊透過 binding-<cid_hash>.json 隱式關聯的父節點。"""
+        edges = self.parent_edges_for(child_cid)
+        return edges[-1] if edges else None
 
 
 def _is_auto_resume_seed_prompt(raw_content: str, incoming_edge: LineageEdge) -> bool:
@@ -653,12 +830,12 @@ def _is_auto_resume_seed_prompt(raw_content: str, incoming_edge: LineageEdge) ->
     cleaned = _strip_invisible_chars(raw_content)
     unwrapped_clean = _unwrap_user_request_raw(cleaned)
     norm = _collapse_ws(unwrapped_clean)
-    if _matches_builtin_auto_continue_seed(norm):
+    if _matches_builtin_auto_continue_seed(norm, raw_text=unwrapped_clean):
         return True
 
     cg_instr_clean = _extract_compaction_guard_instruction(unwrapped_clean)
     norm_cg_instr = _collapse_ws(cg_instr_clean) if cg_instr_clean is not None else ""
-    if cg_instr_clean is not None and _matches_builtin_auto_continue_seed(norm_cg_instr):
+    if cg_instr_clean is not None and _matches_builtin_auto_continue_seed(norm_cg_instr, raw_text=cg_instr_clean):
         return True
 
     rel = incoming_edge.relay
@@ -666,11 +843,8 @@ def _is_auto_resume_seed_prompt(raw_content: str, incoming_edge: LineageEdge) ->
         raw_continue = rel.get("continue_prompt")
         if isinstance(raw_continue, str) and raw_continue.strip():
             rel_prompt = _extract_user_request_body(raw_continue)
-            if rel_prompt and (
-                norm == rel_prompt
-                or norm_cg_instr == rel_prompt
-                or norm.endswith(rel_prompt)
-            ):
+            # 僅允許精確相符，移除 endswith 比對以防「Do not continue」被誤判為自動接力種子
+            if rel_prompt and (norm == rel_prompt or norm_cg_instr == rel_prompt):
                 return True
 
         raw_sha = rel.get("instruction_sha256")
@@ -699,9 +873,12 @@ def _scan_transcript_window_for_user_explicit(
     byte_budget: int,
     skip_partial_first_line: bool,
     events_out: List[Dict[str, Any]],
+    incoming_edge: Optional[LineageEdge] = None,
+    allow_straddle_finish: bool = False,
 ) -> bool:
-    """於固定記憶體與位元組上限內串流掃描 transcript 區間；一旦累積 >= 2 筆真人 USER_EXPLICIT 立即提早結束。"""
+    """於固定記憶體與位元組上限內串流掃描 transcript 區間；支援 \\n、\\r\\n 與孤立 \\r 換行及邊界跨行收尾。"""
     remaining = byte_budget
+    extra_remaining = MAX_TRANSCRIPT_LINE_BYTES if allow_straddle_finish else 0
     buf = bytearray()
     discarding_oversized = False
     skipping_first = skip_partial_first_line
@@ -712,29 +889,68 @@ def _scan_transcript_window_for_user_explicit(
         cleaned = line_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
         if not cleaned:
             return False
+        dup_flags = {"dup_source_explicit": False, "dup_ambiguous": False}
+
+        def _pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+            seen_k: Dict[str, Any] = {}
+            out_d: Dict[str, Any] = {}
+            for k, v in pairs:
+                if k in seen_k:
+                    dup_flags["dup_ambiguous"] = True
+                    if k == "source" and (seen_k[k] == "USER_EXPLICIT" or v == "USER_EXPLICIT"):
+                        dup_flags["dup_source_explicit"] = True
+                seen_k[k] = v
+                out_d[k] = v
+            return out_d
+
         try:
-            obj = json.loads(cleaned)
+            obj = json.loads(cleaned, object_pairs_hook=_pairs_hook)
         except (ValueError, RecursionError):
             return False
         if not isinstance(obj, dict):
             return False
-        if obj.get("type") == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+        is_user_explicit = obj.get("type") == "USER_INPUT" and (
+            obj.get("source") == "USER_EXPLICIT" or dup_flags["dup_source_explicit"]
+        )
+        if is_user_explicit:
+            # JSONL 若含重複鍵（如雙重 source 企圖以 SYSTEM 覆寫 USER_EXPLICIT），保守 fail-closed 視為真人介入
+            if dup_flags["dup_ambiguous"]:
+                return True
             if obj.get("auto_resume") is True:
                 return False
+            raw_content = _extract_event_content_text(obj)
+            if not raw_content or not _extract_user_request_body(raw_content):
+                return False
             events_out.append(obj)
-            if len(events_out) >= 2:
+            if incoming_edge is None:
+                return True
+            if not _is_auto_resume_seed_prompt(raw_content, incoming_edge):
                 return True
         return False
 
-    while remaining > 0:
-        chunk = os.read(fd, min(65536, remaining))
+    def _find_next_sep(data: bytes, start: int) -> int:
+        nl_idx = data.find(b"\n", start)
+        cr_idx = data.find(b"\r", start)
+        if nl_idx == -1:
+            return cr_idx
+        if cr_idx == -1:
+            return nl_idx
+        return nl_idx if nl_idx < cr_idx else cr_idx
+
+    while remaining > 0 or (allow_straddle_finish and buf and extra_remaining > 0):
+        in_straddle = remaining <= 0
+        read_cap = min(65536, extra_remaining if in_straddle else remaining)
+        chunk = os.read(fd, read_cap)
         if not chunk:
             break
-        remaining -= len(chunk)
+        if in_straddle:
+            extra_remaining -= len(chunk)
+        else:
+            remaining -= len(chunk)
         start = 0
         while start < len(chunk):
-            nl_idx = chunk.find(b"\n", start)
-            if nl_idx == -1:
+            sep_idx = _find_next_sep(chunk, start)
+            if sep_idx == -1:
                 piece = chunk[start:]
                 if not skipping_first and not discarding_oversized:
                     if len(buf) + len(piece) > MAX_TRANSCRIPT_LINE_BYTES:
@@ -744,8 +960,8 @@ def _scan_transcript_window_for_user_explicit(
                         buf.extend(piece)
                 break
 
-            piece = chunk[start:nl_idx]
-            start = nl_idx + 1
+            piece = chunk[start:sep_idx]
+            start = sep_idx + 1
             if skipping_first:
                 skipping_first = False
                 buf.clear()
@@ -753,14 +969,20 @@ def _scan_transcript_window_for_user_explicit(
             if discarding_oversized:
                 discarding_oversized = False
                 buf.clear()
+                if in_straddle:
+                    return False
                 continue
             if len(buf) + len(piece) > MAX_TRANSCRIPT_LINE_BYTES:
                 buf.clear()
+                if in_straddle:
+                    return False
                 continue
             line_bytes = bytes(buf) + piece if buf else piece
             buf.clear()
             if _consume_line(line_bytes):
                 return True
+            if in_straddle:
+                return False
 
     if not skipping_first and not discarding_oversized and buf:
         if _consume_line(bytes(buf)):
@@ -769,14 +991,15 @@ def _scan_transcript_window_for_user_explicit(
 
 
 def _is_safe_transcript_target(brain_root: str, safe_cid: str) -> Optional[str]:
-    """驗證 <brain_root>/<cid>/.system_generated/logs/transcript.jsonl 無路徑跳脫或中間層 symlink。"""
-    if not brain_root or not safe_cid or not os.path.isdir(brain_root):
+    """驗證 <brain_root>/<cid>/.system_generated/logs/transcript.jsonl 無路徑跳脫、根目錄或中間層 symlink。"""
+    clean_brain = brain_root.rstrip(os.sep) or brain_root if brain_root else ""
+    if not clean_brain or os.path.islink(clean_brain) or not safe_cid or not os.path.isdir(clean_brain):
         return None
     rel_parts = (safe_cid, ".system_generated", "logs", "transcript.jsonl")
-    if _has_symlink_component(brain_root, rel_parts):
+    if _has_symlink_component(clean_brain, rel_parts):
         return None
-    tf = os.path.join(brain_root, *rel_parts)
-    real_brain = os.path.realpath(brain_root)
+    tf = os.path.join(clean_brain, *rel_parts)
+    real_brain = os.path.realpath(clean_brain)
     if not _is_within_real_root(real_brain, tf):
         return None
     return tf
@@ -810,25 +1033,34 @@ def has_new_user_explicit_message(
                 byte_budget=MAX_TRANSCRIPT_SCAN_BYTES,
                 skip_partial_first_line=False,
                 events_out=user_explicit_events,
+                incoming_edge=incoming_edge,
             ):
                 return True
         else:
-            # 超大 transcript 採首尾雙視窗串流掃描，兼顧首筆種子提示詞與尾端最新真人追問，同時確保 O(1) 記憶體與讀取上限
+            # 超大 transcript 採首尾雙視窗串流掃描，允許頭部視窗跨過 half_budget 讀完斷行並檢查 tail_offset 前一位元組
             half_budget = MAX_TRANSCRIPT_SCAN_BYTES // 2
             if _scan_transcript_window_for_user_explicit(
                 fd,
                 byte_budget=half_budget,
                 skip_partial_first_line=False,
                 events_out=user_explicit_events,
+                incoming_edge=incoming_edge,
+                allow_straddle_finish=True,
             ):
                 return True
             tail_offset = max(half_budget, st.st_size - half_budget)
+            prev_is_sep = False
+            if tail_offset > 0:
+                os.lseek(fd, tail_offset - 1, os.SEEK_SET)
+                prev_byte = os.read(fd, 1)
+                prev_is_sep = prev_byte in (b"\n", b"\r")
             os.lseek(fd, tail_offset, os.SEEK_SET)
             if _scan_transcript_window_for_user_explicit(
                 fd,
                 byte_budget=half_budget,
-                skip_partial_first_line=True,
+                skip_partial_first_line=not prev_is_sep,
                 events_out=user_explicit_events,
+                incoming_edge=incoming_edge,
             ):
                 return True
     except OSError:
@@ -843,9 +1075,13 @@ def has_new_user_explicit_message(
         return False
     if incoming_edge is None:
         return True
-    raw_first = user_explicit_events[0].get("content")
-    first_content = raw_first if isinstance(raw_first, str) else ""
-    return not _is_auto_resume_seed_prompt(first_content, incoming_edge)
+    return any(
+        not _is_auto_resume_seed_prompt(
+            _extract_event_content_text(ev),
+            incoming_edge,
+        )
+        for ev in user_explicit_events
+    )
 
 
 def _resolve_default_classifiers() -> Tuple[Callable[..., Any], Callable[..., Any], Callable[[str], Any]]:
@@ -893,16 +1129,16 @@ def compute_retry_depth(
             return ""
         if safe_anc in cat_cache:
             return cat_cache[safe_anc]
-        # 傳入外部 inspect_fn 前先攔截中間目錄 symlink 或越界路徑，防止惡意祖先 ID 引導 inspect_fn 讀取 brain_root 外部檔案
+        # 傳入外部 inspect_fn 前先攔截中間目錄 symlink 或越界路徑：絕不跟隨連結，並保守視為 PAUSED_UNSTARTED 累加 depth（fail-closed）
         if brain_root and os.path.isdir(brain_root):
             rel_parts = (safe_anc, ".system_generated", "logs", "transcript.jsonl")
             if _has_symlink_component(brain_root, rel_parts):
-                cat_cache[safe_anc] = ""
-                return ""
+                cat_cache[safe_anc] = "PAUSED_UNSTARTED"
+                return "PAUSED_UNSTARTED"
             cand_dir = os.path.join(brain_root, safe_anc)
             if os.path.lexists(cand_dir) and not _is_within_real_root(os.path.realpath(brain_root), cand_dir):
-                cat_cache[safe_anc] = ""
-                return ""
+                cat_cache[safe_anc] = "PAUSED_UNSTARTED"
+                return "PAUSED_UNSTARTED"
         conv = lineage_index.convs_by_id.get(safe_anc) or {
             "id": safe_anc,
             "state": {"runState": "RUN_STATE_IDLE"},
@@ -917,34 +1153,60 @@ def compute_retry_depth(
         return cat
 
     def _has_user_msg(node_cid: str, edge: Optional[LineageEdge]) -> bool:
-        cache_key = f"{node_cid}<-{edge.parent_cid if edge else ''}"
+        # 使用 tuple 作為快取鍵，避免 CID 內含 "<-" 分隔符造成跨節點快取碰撞
+        cache_key: Tuple[str, str] = (node_cid, edge.parent_cid if edge else "")
         if cache_key in umsg_cache:
             return umsg_cache[cache_key]
         res = has_new_user_explicit_message(brain_root, node_cid, edge)
         umsg_cache[cache_key] = res
         return res
 
-    depth = 0
-    cur_cid = cid
-    visited: Set[str] = {cur_cid}
+    memo_depth: Dict[str, Tuple[int, int]] = {}
+    steps_left = [max(512, MAX_LINEAGE_WALK_HOPS * 8)]
 
-    for _ in range(MAX_LINEAGE_WALK_HOPS):
-        edge = lineage_index.parent_edge_for(cur_cid)
-        if edge is None:
-            break
-        if _has_user_msg(cur_cid, edge):
-            break
-        parent_cid = _as_valid_cid(edge.parent_cid)
-        if not parent_cid or parent_cid in visited:
-            break
-        parent_cat = _category_for_ancestor(parent_cid)
-        if parent_cat not in PAUSED_LOOP_STATES:
-            break
-        depth += 1
-        visited.add(parent_cid)
-        cur_cid = parent_cid
+    def _walk_depth(cur_cid: str, visited: Set[str], hops_left: int) -> Tuple[int, bool]:
+        """回傳 (最大深度, 是否命中環路回邊)；無環節點採含 hops_left 上界的記憶化，避免截斷結果污染更深查詢。"""
+        if hops_left <= 0:
+            return 0, False
+        if steps_left[0] <= 0:
+            # 步數耗盡代表遇到超密或對抗性鑽石 DAG，保守回傳上限以確保斷路器攔截
+            return MAX_LINEAGE_WALK_HOPS, True
+        steps_left[0] -= 1
+        cached = memo_depth.get(cur_cid)
+        if cached is not None:
+            cached_depth, cached_hops = cached
+            if cached_depth < cached_hops or hops_left <= cached_hops:
+                return min(hops_left, cached_depth), False
+        edges = lineage_index.parent_edges_for(cur_cid)
+        if not edges:
+            memo_depth[cur_cid] = (0, hops_left)
+            return 0, False
+        best_depth = 0
+        hit_cycle = False
+        for edge in edges:
+            if _has_user_msg(cur_cid, edge):
+                continue
+            parent_cid = _as_valid_cid(edge.parent_cid)
+            if not parent_cid:
+                continue
+            if parent_cid in visited:
+                hit_cycle = True
+                continue
+            parent_cat = _category_for_ancestor(parent_cid)
+            if parent_cat not in PAUSED_LOOP_STATES:
+                continue
+            sub_d, sub_cycle = _walk_depth(parent_cid, visited | {parent_cid}, hops_left - 1)
+            if sub_cycle:
+                hit_cycle = True
+            cand_d = 1 + sub_d
+            if cand_d > best_depth:
+                best_depth = cand_d
+        if not hit_cycle:
+            memo_depth[cur_cid] = (best_depth, hops_left)
+        return best_depth, hit_cycle
 
-    return depth
+    depth_val, _ = _walk_depth(cid, {cid}, MAX_LINEAGE_WALK_HOPS)
+    return min(MAX_LINEAGE_WALK_HOPS, depth_val)
 
 
 def annotate_retry_depths(
@@ -980,8 +1242,13 @@ def annotate_retry_depths(
     for it in items:
         safe_item_cid = _as_valid_cid(getattr(it, "cid", ""))
         if safe_item_cid:
-            cat_cache[safe_item_cid] = str(getattr(it, "category", ""))
-    umsg_cache: Dict[str, bool] = {}
+            new_cat = str(getattr(it, "category", ""))
+            # 同 CID 重複項若已有 PAUSED_LOOP_STATES，禁止被後續 DONE 覆蓋導致斷路器歸零
+            prev_cat = cat_cache.get(safe_item_cid)
+            if prev_cat in PAUSED_LOOP_STATES and new_cat not in PAUSED_LOOP_STATES:
+                continue
+            cat_cache[safe_item_cid] = new_cat
+    umsg_cache: Dict[Tuple[str, str], bool] = {}
 
     stalled_count = 0
     for it in items:
@@ -1062,13 +1329,15 @@ def filter_stalled_loops(
     for cand in candidate_targets:
         raw_cid = getattr(cand, "cid", "")
         cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
-        dedup_key = f"cid:{cid.lower()}" if cid else f"obj:{id(cand)}"
+        # 去重必須區分大小寫，避免 Session-ABC 與 session-abc 碰撞導致覆寫誤判或靜默丟失會話
+        dedup_key = f"cid:{cid}" if cid else f"obj:{id(cand)}"
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
         deduped.append(cand)
 
-    if eff_max == 0 or (explicit_cid_mode and allow_stalled_loop and len(deduped) == 1):
+    single_valid_cid = len(deduped) == 1 and bool(_as_valid_cid(getattr(deduped[0], "cid", "")))
+    if eff_max == 0 or (explicit_cid_mode and allow_stalled_loop and single_valid_cid):
         return deduped, []
 
     allowed: List[Any] = []

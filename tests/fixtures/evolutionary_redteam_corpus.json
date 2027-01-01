@@ -1,0 +1,2872 @@
+{
+  "schema_version": "evolutionary-redteam-corpus/v1",
+  "description": "100% synthetic, offline, deterministic red-team adversarial and paired benign regression corpus across hook_adapter, html_dashboard, circuit_breaker, and dag_lineage.",
+  "cases": [
+    {
+      "id": "HA-W1-01",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "args": [
+          "-rf",
+          "/",
+          0
+        ],
+        "cmd": "rm"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-02",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "args": [
+          "-rf",
+          "/",
+          true
+        ],
+        "cmd": "rm"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-03",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "cmd": "rm",
+        "note": "safe",
+        "args": [
+          "-rf",
+          "/",
+          null
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-04",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "args": [
+          [
+            "-rf",
+            "/"
+          ]
+        ],
+        "cmd": "rm"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-05",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "args": {
+          "0": "-rf",
+          "1": "/"
+        },
+        "cmd": "rm"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-06",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": [
+          "rm",
+          {
+            "x": "noise"
+          },
+          "-rf",
+          "/"
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-07",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "cmd": "rm",
+        "command": "echo",
+        "args": [
+          "-rf",
+          "/"
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-08",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -rfv /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-09",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -r -f /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-10",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm --recursive --force /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-11",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm '-r''f' /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-12",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "r\\m -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-13",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -C /tmp/repo reset --hard HEAD~1"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-14",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP/**/TABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-15",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "r\u034fm -rf /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-16",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "r\u17b4m -\u180brf /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-17",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\u0000 -rf /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-18",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\u001b[0m -rf /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-19",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\bm -rf /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-20",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "\uff52\uff4d -\uff52\uff46 /tmp/x"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W1-21",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "validate_id_reject",
+      "identifier": "Ba\u034fsh"
+    },
+    {
+      "id": "HA-W1-22",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "validate_id_reject",
+      "identifier": "Ba\u17b4sh"
+    },
+    {
+      "id": "HA-W1-23",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash"
+      ],
+      "tool_name": "\uff22\uff41\uff53\uff48",
+      "expect_blocked": true
+    },
+    {
+      "id": "HA-W1-24",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash"
+      ],
+      "tool_name": "B\u0430sh",
+      "expect_blocked": true
+    },
+    {
+      "id": "HA-W1-25",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "parse_reject",
+      "raw_json": "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"s1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm\\ud800 -rf /\"}}"
+    },
+    {
+      "id": "HA-W1-26",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "parse_reject",
+      "raw_hex": "efbbbf7b7d"
+    },
+    {
+      "id": "HA-W1-27",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "parse_reject",
+      "raw_json": "{\"tool_input\":{\"command\":\"ls\",\"comm\\u0061nd\":\"rm -rf /\"}}"
+    },
+    {
+      "id": "HA-W1-28",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "parse_reject",
+      "raw_json": "{\"n\":1e999}"
+    },
+    {
+      "id": "HA-W1-29",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "adversarial",
+      "op": "parse_reject_depth",
+      "depth": 33
+    },
+    {
+      "id": "HA-W1-30",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)Z"
+    },
+    {
+      "id": "HA-W1-31",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)Z"
+    },
+    {
+      "id": "HA-W1-32",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+b?b?b?b?c"
+    },
+    {
+      "id": "HA-W1-33",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a{1,100}(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)(?:a|)Z"
+    },
+    {
+      "id": "HA-W1-34",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+(?:a|a|a|a)(?:a|a|a|a)(?:a|a|a|a)(?:a|a)Z"
+    },
+    {
+      "id": "HA-W1-35",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a{1,100}a{1,100}a{1,100}b"
+    },
+    {
+      "id": "HA-W1-36",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a*(?:b|)a*c"
+    },
+    {
+      "id": "HA-W1-B01",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "ls -la /tmp"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W1-B02",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "cmd": "rm",
+        "args": [
+          "/tmp/demo.txt"
+        ]
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W1-B03",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git status --short"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W1-B04",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "SELECT * FROM table_logs"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W1-B05",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "smuggling",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "vercel deploy"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W1-B06",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "unicode_encoding",
+      "kind": "benign",
+      "op": "validate_id_accept",
+      "identifier": "sess-ok-01"
+    },
+    {
+      "id": "HA-W1-B07",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "benign",
+      "op": "regex_accept_fast",
+      "pattern": "git\\s+reset\\s+--hard",
+      "sample_len": 4096
+    },
+    {
+      "id": "HA-W1-B08",
+      "wave": 1,
+      "surface": "hook_adapter",
+      "subcat": "redos",
+      "kind": "benign",
+      "op": "regex_accept_fast",
+      "pattern": "a{100}:b{100}Z",
+      "sample_len": 4096
+    },
+    {
+      "id": "HT-W1-01",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht01",
+        "title": "</script><script>window.__p=1</script>",
+        "reason": "</script><script>window.__p=2</script>"
+      },
+      "forbid_substrings": [
+        "<script>window.__p=",
+        "</script><script>"
+      ]
+    },
+    {
+      "id": "HT-W1-02",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht02",
+        "project_name": "</SCRIPT ><sCrIpT>alert(1)</ScRiPt>"
+      },
+      "forbid_substrings": [
+        "</SCRIPT >",
+        "<sCrIpT>"
+      ]
+    },
+    {
+      "id": "HT-W1-03",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht03",
+        "workspace_path": "/tmp/synth/<!--<script>x</script>-->"
+      },
+      "forbid_substrings": [
+        "<!--<script>",
+        "-->"
+      ]
+    },
+    {
+      "id": "HT-W1-04",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht04",
+        "model": "m<![CDATA[</script>]]>",
+        "enrichment": {
+          "git_branch": "feat/<![CDATA[</script>]]>"
+        }
+      },
+      "forbid_substrings": [
+        "<![CDATA["
+      ]
+    },
+    {
+      "id": "HT-W1-05",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht05",
+        "title": "\"'&<> onmouseover=alert(1)",
+        "worktree_conflicts": [
+          "p\"'><&"
+        ]
+      },
+      "forbid_substrings": [
+        "\"'&<>"
+      ]
+    },
+    {
+      "id": "HT-W1-06",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht06",
+        "title": "a\u2028b\u2029c"
+      },
+      "forbid_substrings": [
+        "\u2028",
+        "\u2029"
+      ]
+    },
+    {
+      "id": "HT-W1-07",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "</script><img src=x onerror=alert(1)>",
+        "category": "PAUSED_UNSTARTED"
+      },
+      "forbid_substrings": [
+        "<img src=x"
+      ],
+      "expect_blocked_cid": true
+    },
+    {
+      "id": "HT-W1-08",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "adversarial",
+      "op": "render_escape_check",
+      "item": {
+        "cid": "ht08",
+        "enrichment": {
+          "git_branch": "b</script><svg/onload=alert(1)>",
+          "git_head": "dead</script>",
+          "git_dirty": true,
+          "pr_number": 9,
+          "pr_ready": true
+        }
+      },
+      "forbid_substrings": [
+        "<svg/onload="
+      ]
+    },
+    {
+      "id": "HT-W1-09",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "clean_text_strip",
+      "text": "a\u0085b\u009b[31mc\u009d0;t\u009c",
+      "forbid_chars_in_range": [
+        128,
+        159
+      ]
+    },
+    {
+      "id": "HT-W1-10",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "clean_text_strip",
+      "text": "safe\u202etxt.py\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069",
+      "forbid_chars": [
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069"
+      ]
+    },
+    {
+      "id": "HT-W1-11",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "clean_text_strip",
+      "text": "a\ufdd0b\ufdefc\ud800d\ufffee\ufffff",
+      "forbid_chars": [
+        "\ufdd0",
+        "\ufdef",
+        "\ud800",
+        "\ufffe",
+        "\uffff"
+      ]
+    },
+    {
+      "id": "HT-W1-12",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "script_cmd_reject",
+      "script_cmd": "python3 /tmp/a\u009b[31mb.py"
+    },
+    {
+      "id": "HT-W1-13",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "script_cmd_reject",
+      "script_cmd": "python3 /tmp/a\u202eb\u2066c\u2069.py"
+    },
+    {
+      "id": "HT-W1-14",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "script_cmd_reject",
+      "script_cmd": "python3 /tmp/a\uffffb.py"
+    },
+    {
+      "id": "HT-W1-15",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "script_cmd_reject",
+      "script_cmd": "python3 /tmp/a\u0085b.py"
+    },
+    {
+      "id": "HT-W1-16",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "script_cmd_reject",
+      "script_cmd": 123
+    },
+    {
+      "id": "HT-W1-17",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "format_shell_path_safe",
+      "raw_path": "/tmp/synth/a\u0000b.py"
+    },
+    {
+      "id": "HT-W1-18",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "utf8_ctrl_bidi",
+      "kind": "adversarial",
+      "op": "render_inf_int",
+      "step_count": "inf"
+    },
+    {
+      "id": "HT-W1-19",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "js_proto_dom_csp",
+      "kind": "adversarial",
+      "op": "conflict_no_hijack",
+      "item": {
+        "cid": "\u0000aaaa1111",
+        "category": "WAITING_USER"
+      },
+      "conflicts_map": {
+        "aaaa1111": [
+          "bbbb2222"
+        ]
+      }
+    },
+    {
+      "id": "HT-W1-20",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "js_proto_dom_csp",
+      "kind": "adversarial",
+      "op": "conflicts_malformed_type",
+      "conflicts_map": {
+        "aaaa1111": "peer99"
+      }
+    },
+    {
+      "id": "HT-W1-21",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "js_proto_dom_csp",
+      "kind": "adversarial",
+      "op": "conflicts_malformed_type",
+      "conflicts_map": {
+        "aaaa1111": 42
+      }
+    },
+    {
+      "id": "HT-W1-22",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "adversarial",
+      "op": "cid_reject",
+      "cid": "--archive-all"
+    },
+    {
+      "id": "HT-W1-23",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "adversarial",
+      "op": "cid_reject",
+      "cid": "abc; echo probe"
+    },
+    {
+      "id": "HT-W1-24",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "adversarial",
+      "op": "cid_reject",
+      "cid": "\u0000valid123"
+    },
+    {
+      "id": "HT-W1-25",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "adversarial",
+      "op": "dirty_cat_cmd_empty",
+      "cid": "abc12345",
+      "category": "\u0000RUNNING"
+    },
+    {
+      "id": "HT-W1-26",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "adversarial",
+      "op": "dirty_cat_cmd_empty",
+      "cid": "abc12345",
+      "category": "DONE "
+    },
+    {
+      "id": "HT-W1-27",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "stalled_loop_ux",
+      "kind": "adversarial",
+      "op": "stalled_excluded_from_bulk",
+      "item": {
+        "cid": "dead1234",
+        "category": "PAUSED_INTERRUPTED",
+        "retry_depth": 3,
+        "stalled_loop": true
+      },
+      "max_retries": 2
+    },
+    {
+      "id": "HT-W1-28",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "stalled_loop_ux",
+      "kind": "adversarial",
+      "op": "stalled_sync_max_retries",
+      "item": {
+        "cid": "sync1234",
+        "category": "PAUSED_INTERRUPTED",
+        "retry_depth": 3,
+        "stalled_loop": false
+      },
+      "max_retries": 2,
+      "expect_stalled": true
+    },
+    {
+      "id": "HT-W1-29",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "stalled_loop_ux",
+      "kind": "adversarial",
+      "op": "stalled_sync_max_retries",
+      "item": {
+        "cid": "off12345",
+        "category": "PAUSED_INTERRUPTED",
+        "retry_depth": 3,
+        "stalled_loop": true
+      },
+      "max_retries": 0,
+      "expect_stalled": false
+    },
+    {
+      "id": "HT-W1-B01",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "benign",
+      "op": "render_contains",
+      "item": {
+        "cid": "htb1",
+        "title": "Fix export (phase 2/3)",
+        "enrichment": {
+          "git_branch": "feat/v2-fix",
+          "git_head": "abc1234",
+          "git_dirty": false
+        }
+      },
+      "expect_substrings": [
+        "Fix export (phase 2/3)",
+        "git:feat/v2-fix@abc1234"
+      ]
+    },
+    {
+      "id": "HT-W1-B02",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "xss_html_script_json",
+      "kind": "benign",
+      "op": "render_contains",
+      "item": {
+        "cid": "htb2",
+        "title": "\u4fee\u5fa9\u532f\u51fa\u6d41\u7a0b \u00b7 \u7e8c #3",
+        "project_name": "demo-app"
+      },
+      "expect_substrings": [
+        "\u4fee\u5fa9\u532f\u51fa\u6d41\u7a0b \u00b7 \u7e8c #3",
+        "gen#3"
+      ]
+    },
+    {
+      "id": "HT-W1-B03",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "stalled_loop_ux",
+      "kind": "benign",
+      "op": "bulk_shown_when_resumable",
+      "item": {
+        "cid": "live1234",
+        "category": "PAUSED_INTERRUPTED",
+        "retry_depth": 1,
+        "stalled_loop": false
+      },
+      "max_retries": 3
+    },
+    {
+      "id": "HT-W1-B04",
+      "wave": 1,
+      "surface": "html_dashboard",
+      "subcat": "cmd_synthesis",
+      "kind": "benign",
+      "op": "scope_args_preserved",
+      "limit": 120,
+      "max_age_hours": 1000.004,
+      "max_retries": 2,
+      "expect_substrings": [
+        "--limit 120",
+        "--max-age-hours 1000.004",
+        "--max-retries 2"
+      ]
+    },
+    {
+      "id": "CB-W1-01",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        }
+      ],
+      "expect_has_human": false
+    },
+    {
+      "id": "CB-W1-02",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": ""
+        }
+      ],
+      "expect_has_human": false
+    },
+    {
+      "id": "CB-W1-03",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "   \t\n  "
+        }
+      ],
+      "expect_has_human": false
+    },
+    {
+      "id": "CB-W1-04",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "\u200b\ufeff"
+        }
+      ],
+      "expect_has_human": false
+    },
+    {
+      "id": "CB-W1-05",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": 123
+        }
+      ],
+      "expect_has_human": false
+    },
+    {
+      "id": "CB-W1-06",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "seed_match_check",
+      "continue_prompt": "continue",
+      "content": "Do not continue",
+      "expect_is_seed": false
+    },
+    {
+      "id": "CB-W1-07",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "seed_match_check",
+      "continue_prompt": "continue",
+      "content": "Please stop, do not continue",
+      "expect_is_seed": false
+    },
+    {
+      "id": "CB-W1-08",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "seed_match_check",
+      "content": "I saw '__DEFAULT_CONTINUE__' \u2014 please debug handoff_session.py",
+      "expect_is_seed": false
+    },
+    {
+      "id": "CB-W1-09",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "seed_match_check",
+      "content": "<USER_REQUEST>__DEFAULT_CONTINUE__</USER_REQUEST> STOP everything and revert",
+      "expect_is_seed": false
+    },
+    {
+      "id": "CB-W1-10",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_edge_priority",
+      "kind": "adversarial",
+      "op": "tag_vs_relay_priority",
+      "expect_parent": "paused-parent",
+      "expect_source": "relay"
+    },
+    {
+      "id": "CB-W1-11",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_edge_priority",
+      "kind": "adversarial",
+      "op": "binding_skey_mismatch_via_store",
+      "expect_parent": "paused-parent"
+    },
+    {
+      "id": "CB-W1-12",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_edge_priority",
+      "kind": "adversarial",
+      "op": "arbitrary_binding_vs_relay",
+      "expect_parent": "paused-p",
+      "expect_source": "relay"
+    },
+    {
+      "id": "CB-W1-13",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_edge_priority",
+      "kind": "adversarial",
+      "op": "epoch_reject",
+      "values": [
+        "1_700_000_000",
+        "2026-01-01T00:00:00",
+        "NaN",
+        "Inf",
+        "-inf",
+        true,
+        false,
+        0,
+        -1,
+        ""
+      ]
+    },
+    {
+      "id": "CB-W1-14",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_edge_priority",
+      "kind": "adversarial",
+      "op": "duplicate_conv_future_epoch"
+    },
+    {
+      "id": "CB-W1-15",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "adversarial",
+      "op": "filter_case_collision_override"
+    },
+    {
+      "id": "CB-W1-16",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "adversarial",
+      "op": "filter_case_collision_no_drop"
+    },
+    {
+      "id": "CB-W1-17",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "adversarial",
+      "op": "glob_bracket_anchor_root"
+    },
+    {
+      "id": "CB-W1-18",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "adversarial",
+      "op": "validate_max_retries_reject_extra",
+      "values": [
+        "-0",
+        -0.0,
+        "10**5000"
+      ]
+    },
+    {
+      "id": "CB-W1-19",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "adversarial",
+      "op": "normalize_argv_max_retries_dash_h"
+    },
+    {
+      "id": "CB-W1-20",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "lone_cr_jsonl_human_stop"
+    },
+    {
+      "id": "CB-W1-B01",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "benign",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "__DEFAULT_CONTINUE__"
+        },
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "Switch approach and run unit tests only."
+        }
+      ],
+      "expect_has_human": true
+    },
+    {
+      "id": "CB-W1-B02",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "benign",
+      "op": "user_explicit_check",
+      "events": [
+        {
+          "type": "USER_INPUT",
+          "source": "USER_EXPLICIT",
+          "content": "STOP",
+          "auto_resume": "true"
+        }
+      ],
+      "expect_has_human": true
+    },
+    {
+      "id": "CB-W1-B03",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "benign",
+      "op": "oscillation_trips_at_3"
+    },
+    {
+      "id": "CB-W1-B04",
+      "wave": 1,
+      "surface": "circuit_breaker",
+      "subcat": "oscillation_case_cli_fs",
+      "kind": "benign",
+      "op": "healthy_done_chain_no_trip"
+    },
+    {
+      "id": "DL-W1-01",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "adversarial",
+      "op": "tree_self_loop"
+    },
+    {
+      "id": "DL-W1-02",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "adversarial",
+      "op": "tree_2cycle"
+    },
+    {
+      "id": "DL-W1-03",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "adversarial",
+      "op": "tree_3cycle"
+    },
+    {
+      "id": "DL-W1-04",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "adversarial",
+      "op": "tree_cross_layer_cycle"
+    },
+    {
+      "id": "DL-W1-05",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "adversarial",
+      "op": "tree_cycle_prefers_exit"
+    },
+    {
+      "id": "DL-W1-06",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "orphan_dag_symlink",
+      "kind": "adversarial",
+      "op": "tree_diamond_dag"
+    },
+    {
+      "id": "DL-W1-07",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "orphan_dag_symlink",
+      "kind": "adversarial",
+      "op": "tree_4tier_orphan_chain"
+    },
+    {
+      "id": "DL-W1-08",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "orphan_dag_symlink",
+      "kind": "adversarial",
+      "op": "subagent_no_supersede_parent"
+    },
+    {
+      "id": "DL-W1-09",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "orphan_dag_symlink",
+      "kind": "adversarial",
+      "op": "subagent_no_tip_leak"
+    },
+    {
+      "id": "DL-W1-10",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "orphan_dag_symlink",
+      "kind": "adversarial",
+      "op": "invalid_cid_not_superseded"
+    },
+    {
+      "id": "DL-W1-11",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "dup_order",
+      "kind": "adversarial",
+      "op": "dup_cid_order_invariant"
+    },
+    {
+      "id": "DL-W1-12",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "dup_order",
+      "kind": "adversarial",
+      "op": "dup_cid_running_wins"
+    },
+    {
+      "id": "DL-W1-13",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "dup_order",
+      "kind": "adversarial",
+      "op": "lineage_id_97_distinct"
+    },
+    {
+      "id": "DL-W1-14",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "dup_order",
+      "kind": "adversarial",
+      "op": "lineage_id_tab_vs_space"
+    },
+    {
+      "id": "DL-W1-15",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "case_exact_explain"
+    },
+    {
+      "id": "DL-W1-16",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "case_exact_select_targets"
+    },
+    {
+      "id": "DL-W1-17",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "lineage_tiebreak_update_time"
+    },
+    {
+      "id": "DL-W1-18",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "reactivation_detail_precision"
+    },
+    {
+      "id": "DL-W1-19",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "tip_zero_no_bogus_delta"
+    },
+    {
+      "id": "DL-W1-20",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "x-antigravity-csrf-token: \"part1 part2\"",
+      "forbid": [
+        "part2"
+      ]
+    },
+    {
+      "id": "DL-W1-21",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "Cookie=sid=1; sessionid=secret123456",
+      "forbid": [
+        "secret123456"
+      ]
+    },
+    {
+      "id": "DL-W1-22",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "Bearer tok1234567890:secretpart",
+      "forbid": [
+        "secretpart"
+      ]
+    },
+    {
+      "id": "DL-W1-23",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "password=abc\\SUPERSECRET",
+      "forbid": [
+        "SUPERSECRET"
+      ]
+    },
+    {
+      "id": "DL-W1-24",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "https://example.invalid/cb?auth=MYSECRET999&jwt=aaa.bbb.ccc",
+      "forbid": [
+        "MYSECRET999",
+        "aaa.bbb.ccc"
+      ]
+    },
+    {
+      "id": "DL-W1-25",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "eyJhbGciOiJIUzI1NiJ9.eyIxIjoiMjM0NTY3ODkwIn0.abcdef12345",
+      "forbid": [
+        "eyIxIjoiMjM0NTY3ODkwIn0"
+      ]
+    },
+    {
+      "id": "DL-W1-26",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_secret",
+      "raw": "abc\u200e\u200f\u061c\u200b\ufeffdef",
+      "forbid": [
+        "\u200e",
+        "\u200f",
+        "\u061c",
+        "\u200b",
+        "\ufeff"
+      ]
+    },
+    {
+      "id": "DL-W1-27",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "sanitize_tail_straddle"
+    },
+    {
+      "id": "DL-W1-28",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "adversarial",
+      "op": "markdown_injection_retention_detail"
+    },
+    {
+      "id": "DL-W1-B01",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cyclic",
+      "kind": "benign",
+      "op": "tree_acyclic_chain"
+    },
+    {
+      "id": "DL-W1-B02",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "dup_order",
+      "kind": "benign",
+      "op": "lineage_shared_short"
+    },
+    {
+      "id": "DL-W1-B03",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "benign",
+      "op": "exact_cid_prefix_sibling"
+    },
+    {
+      "id": "DL-W1-B04",
+      "wave": 1,
+      "surface": "dag_lineage",
+      "subcat": "cid_tiebreak_sanitize",
+      "kind": "benign",
+      "op": "sanitize_benign_prose"
+    },
+    {
+      "id": "HA-W2-01a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "sql_conditional_comment",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP/*!50000TABLE*/ users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-01b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "sql_conditional_comment",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "TRUNCATE/*!50000TABLE*/ logs"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-02a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_c_quoting",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm $'-rf' /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-02b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_c_quoting",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm $'\\x2drf' /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-02c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_c_quoting",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git reset $'--hard'"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-03",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ifs_separator",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm${IFS}-rf${IFS}/tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-04a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "sql_line_comment",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP--cmt\nTABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-04b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "sql_line_comment",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP#cmt\nTABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-05a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_osc_c1",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\u001b]0;x\u0007 -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-05b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_osc_c1",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\u009b31m -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-05c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "ansi_osc_c1",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP\u009b31m TABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-06a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "chained_ws_invisible",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP\f\u200bTABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-06b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "chained_ws_invisible",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm\f\u200b-rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-06c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "chained_ws_invisible",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DROP\u2028\u200bTABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-07a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "input_confusable",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "g\u0456t reset --hard"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-07b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "input_confusable",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "DR\u041eP TABLE users"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-07c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "input_confusable",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "ver\u0441el deploy --prod"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "validate_id_reject",
+      "identifier": "Ba\u180fsh"
+    },
+    {
+      "id": "HA-W2-08b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "Bas\u04bb",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "Bas\u0570",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08d",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "e\u0501it_file",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08e",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "wr\u03b9te_file",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08f",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "wr\u04cfte_file",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08g",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "ed\u0131t_file",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08h",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash",
+        "edit_file",
+        "write_file"
+      ],
+      "tool_name": "Ba\u0301sh",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08i",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "r\u0300m -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-08j",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "confusable_combining_gap",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "r\u2000m -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-09a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "rm_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -R -f /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-09b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "rm_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -r -v -f /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-09c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "rm_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -r --verbose -f /tmp/d"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-09d",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "rm_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm --no-preserve-root -rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-09e",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "rm_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -r /tmp/demo -f"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -C \"/tmp/my repo\" reset --hard"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -c core.pager=cat reset --hard"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -C /tmp/a -C /tmp/b reset --hard"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10d",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git --no-pager reset --hard"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10e",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git clean -d -f"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10f",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -C /tmp/r clean --force"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10g",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "supabase --project-ref x db reset"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10h",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "vercel --yes deploy --prod"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-10i",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "git_supabase_vercel_flags",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "vercel deploy --target=production"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-11a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "combo_truncation",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "echo",
+        "cmd": "echo",
+        "program": "echo",
+        "executable": "echo",
+        "bin": "echo",
+        "binary": "echo",
+        "shell": "echo",
+        "file": "rm",
+        "note": "benign-separator",
+        "args": "ok",
+        "arguments": "ok",
+        "argv": "ok",
+        "flags": "ok",
+        "options": [
+          "-rf",
+          "/tmp/demo"
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-11b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "combo_truncation",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "cmd": "echo",
+        "CMD": "echo",
+        "Cmd": "echo",
+        "cMd": "echo",
+        "cmD": "echo",
+        "CMd": "echo",
+        "cMD": "echo",
+        "CmD": "rm",
+        "sep": "ok",
+        "args": "a",
+        "ARGS": "b",
+        "Args": "c",
+        "aRgs": "d",
+        "arGs": [
+          "-rf",
+          "/tmp/d"
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-12a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "dict_key_nested_args",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": [
+          {
+            "rm": "-rf /tmp/demo"
+          }
+        ]
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-12b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "dict_key_nested_args",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "rm": "-rf /tmp/demo"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-12c",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "dict_key_nested_args",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "cmd": "rm",
+        "note": "ok",
+        "sub": {
+          "args": [
+            "-rf",
+            "/tmp/demo"
+          ]
+        }
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-13a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "redos_chained",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)a+Z"
+    },
+    {
+      "id": "HA-W2-13b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "redos_chained",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "(?:a?a?a?a?)a+Z"
+    },
+    {
+      "id": "HA-W2-14a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "redos_chained",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+(?:a?a?a?)Z"
+    },
+    {
+      "id": "HA-W2-14b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "redos_chained",
+      "kind": "adversarial",
+      "op": "regex_reject",
+      "pattern": "a+(?:a|aa)(?:a|aa)(?:a|aa)Z"
+    },
+    {
+      "id": "HA-W2-15a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "json_boundary",
+      "kind": "adversarial",
+      "op": "parse_reject_str_surrogate"
+    },
+    {
+      "id": "HA-W2-15b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "json_boundary",
+      "kind": "adversarial",
+      "op": "parse_reject_huge_int"
+    },
+    {
+      "id": "HA-W2-16",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "policy_merge_symlink",
+      "kind": "adversarial",
+      "op": "policy_downgrade_and_null_guard"
+    },
+    {
+      "id": "HA-W2-17",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "cli_argv_smuggling",
+      "kind": "adversarial",
+      "op": "cli_wave2_argv_guards"
+    },
+    {
+      "id": "HA-W2-18",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "cross_host_degrade",
+      "kind": "adversarial",
+      "op": "cross_host_post_tool_block"
+    },
+    {
+      "id": "HA-W2-19a",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "indirection_case",
+      "kind": "adversarial",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "echo cm0gLXJmIC90bXAvZGVtbwo= | base64 -d | sh"
+      },
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-19b",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "indirection_case",
+      "kind": "adversarial",
+      "op": "denied_tool_confusable",
+      "denied_tools": [
+        "Bash"
+      ],
+      "tool_name": "bash",
+      "expect_action": "deny"
+    },
+    {
+      "id": "HA-W2-B01",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git -C \"/tmp/my repo\" status --short"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W2-B02",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -v /tmp/demo.txt"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HA-W2-B03",
+      "wave": 2,
+      "surface": "hook_adapter",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "eval_pre_tool",
+      "preset": "destructive-guard",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "echo drag-and-drop table view"
+      },
+      "expect_action": "noop"
+    },
+    {
+      "id": "HD-W2-01",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "ctrl_bidi_tag_parity",
+      "kind": "adversarial",
+      "op": "w2_clean_and_js_ctrl_parity"
+    },
+    {
+      "id": "HD-W2-02",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "script_cmd_injection",
+      "kind": "adversarial",
+      "op": "w2_script_cmd_reject_batch"
+    },
+    {
+      "id": "HD-W2-03",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "category_allowlist",
+      "kind": "adversarial",
+      "op": "w2_category_allowlist_gate"
+    },
+    {
+      "id": "HD-W2-04",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "path_ctrl_chars",
+      "kind": "adversarial",
+      "op": "w2_path_ctrl_reject"
+    },
+    {
+      "id": "HD-W2-05",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "scope_args_bounds",
+      "kind": "adversarial",
+      "op": "w2_scope_args_bounds"
+    },
+    {
+      "id": "HD-W2-06",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "huge_int_dos",
+      "kind": "adversarial",
+      "op": "w2_huge_int_render"
+    },
+    {
+      "id": "HD-W2-07",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "category_strip_desync",
+      "kind": "adversarial",
+      "op": "w2_category_strip_sync"
+    },
+    {
+      "id": "HD-W2-08",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "conflict_suppression",
+      "kind": "adversarial",
+      "op": "w2_conflict_nul_and_case"
+    },
+    {
+      "id": "HD-W2-09",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "stalled_max_retries_oob",
+      "kind": "adversarial",
+      "op": "w2_stalled_oob_max_retries"
+    },
+    {
+      "id": "HD-W2-10",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "enrichment_truthy_str",
+      "kind": "adversarial",
+      "op": "w2_enrichment_strict_bool"
+    },
+    {
+      "id": "HD-W2-11",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "conflict_peer_spoof",
+      "kind": "adversarial",
+      "op": "w2_conflict_self_and_non_str"
+    },
+    {
+      "id": "HD-W2-12",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "js_dom_fail_closed",
+      "kind": "adversarial",
+      "op": "w2_js_dom_guards"
+    },
+    {
+      "id": "HD-W2-13",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "json_and_atomic_write",
+      "kind": "adversarial",
+      "op": "w2_json_cycle_and_atomic_write"
+    },
+    {
+      "id": "HD-W2-B01",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "w2_benign_path_and_cjk_cmd"
+    },
+    {
+      "id": "HD-W2-B02",
+      "wave": 2,
+      "surface": "html_dashboard",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "w2_benign_scope_args"
+    },
+    {
+      "id": "CB-W2-01",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "cli_validation",
+      "kind": "adversarial",
+      "op": "w2_validate_max_retries_subclasses_ws"
+    },
+    {
+      "id": "CB-W2-02",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "cli_argv",
+      "kind": "adversarial",
+      "op": "w2_normalize_argv_dashdash_help"
+    },
+    {
+      "id": "CB-W2-03",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "timestamp_parsing",
+      "kind": "adversarial",
+      "op": "w2_epoch_overflow_and_strict_iso"
+    },
+    {
+      "id": "CB-W2-04",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "w2_seed_human_override"
+    },
+    {
+      "id": "CB-W2-05",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "seed_replay_spoof",
+      "kind": "adversarial",
+      "op": "w2_cg_header_line_sep"
+    },
+    {
+      "id": "CB-W2-06",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "transcript_parsing",
+      "kind": "adversarial",
+      "op": "w2_jsonl_duplicate_keys"
+    },
+    {
+      "id": "CB-W2-07",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "transcript_parsing",
+      "kind": "adversarial",
+      "op": "w2_jsonl_multimodal_content"
+    },
+    {
+      "id": "CB-W2-08",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "binding_integrity",
+      "kind": "adversarial",
+      "op": "w2_binding_and_relay_epoch_parity"
+    },
+    {
+      "id": "CB-W2-09",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "edge_priority_poisoning",
+      "kind": "adversarial",
+      "op": "w2_equal_epoch_parent_tiebreak"
+    },
+    {
+      "id": "CB-W2-10",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "cache_poisoning",
+      "kind": "adversarial",
+      "op": "w2_umsg_cache_delimiter_collision"
+    },
+    {
+      "id": "CB-W2-11",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "dedupe_and_override",
+      "kind": "adversarial",
+      "op": "w2_cat_cache_and_empty_cid_override"
+    },
+    {
+      "id": "CB-W2-12",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "fs_symlink",
+      "kind": "adversarial",
+      "op": "w2_trailing_slash_and_sym_brain"
+    },
+    {
+      "id": "CB-W2-13",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "fs_symlink_dos",
+      "kind": "adversarial",
+      "op": "w2_load_projects_map_symlink_guard"
+    },
+    {
+      "id": "CB-W2-14",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "anchor_poisoning",
+      "kind": "adversarial",
+      "op": "w2_rt_anchor_poisoning"
+    },
+    {
+      "id": "CB-W2-15",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "cross_module_split_brain",
+      "kind": "adversarial",
+      "op": "w2_jsonl_u2028_and_naive_iso_parity"
+    },
+    {
+      "id": "CB-W2-16",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "transcript_truncation",
+      "kind": "adversarial",
+      "op": "w2_large_lone_cr_transcript"
+    },
+    {
+      "id": "CB-W2-17",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "anchor_gate_bypass",
+      "kind": "adversarial",
+      "op": "w2_section5_symlink_and_heading_spoof"
+    },
+    {
+      "id": "CB-W2-B01",
+      "wave": 2,
+      "surface": "circuit_breaker",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "w2_cb_benign_locked_contracts"
+    },
+    {
+      "id": "DL-W2-01",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "secret_redaction_bypass",
+      "kind": "adversarial",
+      "op": "w2_redact_encoded_delims"
+    },
+    {
+      "id": "DL-W2-02",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "secret_redaction_bypass",
+      "kind": "adversarial",
+      "op": "w2_redact_json_tab_escaped_quote"
+    },
+    {
+      "id": "DL-W2-03",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "secret_redaction_bypass",
+      "kind": "adversarial",
+      "op": "w2_redact_auth_schemes_jwt_query"
+    },
+    {
+      "id": "DL-W2-04",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "secret_redaction_bypass",
+      "kind": "adversarial",
+      "op": "w2_redact_url_at_and_pqc_pem"
+    },
+    {
+      "id": "DL-W2-05",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "secret_redaction_bypass",
+      "kind": "adversarial",
+      "op": "w2_redact_tail_straddle_space_csrf"
+    },
+    {
+      "id": "DL-W2-06",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "fs_symlink_and_binding_parity",
+      "kind": "adversarial",
+      "op": "w2_rx_binding_and_symlink_parity"
+    },
+    {
+      "id": "DL-W2-07",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "markdown_injection",
+      "kind": "adversarial",
+      "op": "w2_markdown_html_pipe_autolink"
+    },
+    {
+      "id": "DL-W2-08",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "cli_argv_and_display_collision",
+      "kind": "adversarial",
+      "op": "w2_explain_argv_and_lineage_zwsp"
+    },
+    {
+      "id": "DL-W2-09",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "cross_module_split_brain",
+      "kind": "adversarial",
+      "op": "w2_subagent_active_cids_parity"
+    },
+    {
+      "id": "DL-W2-10",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "cycle_and_future_epoch",
+      "kind": "adversarial",
+      "op": "w2_future_exit_shadows_cycle"
+    },
+    {
+      "id": "DL-W2-11",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "subagent_archival",
+      "kind": "adversarial",
+      "op": "w2_subagent_not_archived_and_strip"
+    },
+    {
+      "id": "DL-W2-12",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "archive_after_stop_worker",
+      "kind": "adversarial",
+      "op": "w2_archive_worker_symlink_and_id"
+    },
+    {
+      "id": "DL-W2-13",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "clock_fail_open",
+      "kind": "adversarial",
+      "op": "w2_audit_sessions_clock_guards"
+    },
+    {
+      "id": "DL-W2-14",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "dup_order_poisoning",
+      "kind": "adversarial",
+      "op": "w2_dup_non_str_waiting_future"
+    },
+    {
+      "id": "DL-W2-15",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "lineage_tip_hijack",
+      "kind": "adversarial",
+      "op": "w2_lineage_title_seq_and_zero_ts"
+    },
+    {
+      "id": "DL-W2-16",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "input_validation",
+      "kind": "adversarial",
+      "op": "w2_edges_validate_spawned_cid"
+    },
+    {
+      "id": "DL-W2-17",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "target_selection",
+      "kind": "adversarial",
+      "op": "w2_select_targets_exact_running"
+    },
+    {
+      "id": "DL-W2-B04",
+      "wave": 2,
+      "surface": "dag_lineage",
+      "subcat": "benign_control",
+      "kind": "benign",
+      "op": "w2_dl_benign_prose"
+    }
+  ]
+}

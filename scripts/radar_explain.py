@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import glob
+import hashlib
 import json
 import math
 import os
@@ -66,34 +68,35 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
 )
 _MAX_TREE_INDENT_DEPTH = 32
 
-# 一併清除 C1 控制碼（\x80-\x9f）、BiDi 覆寫字元與未配對 UTF-16 surrogate，避免終端機注入與 UTF-8 編碼崩潰
+# 保留 \u200b-\u200d 供 lineage_id 雜湊碰撞防護前區分，並涵蓋 C1/BiDi/BOM/surrogate
 _CONTROL_OR_WS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff\s]+"
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff\s]+"
 )
-# 錨定第二分支於字串開頭（\A），避免缺少 END 標記時退化成 O(N^2) 回溯
+# 錨定第二分支於字串開頭（\A），並允許連字號（例如 ML-DSA），避免缺少 END 標記時退化成 O(N^2) 回溯
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)|"
-    r"\A[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----",
+    r"-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)|"
+    r"\A[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----",
     re.IGNORECASE,
 )
-# 負向後行與 32 字元 scheme 上限，避免含 . / - 的長字串在尋找 :// 時退化為 O(N^2) 回溯
+# 允許 URL 密碼內含 '@'（貪婪匹配至 '/' 前最後一個 '@'），避免 user:p@ssSECRET@host 漏出後半密碼
 _URL_CRED_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)(?:[^/\s:@]+(?::[^/\s@]*)?|:[^/\s@]+)@",
+    r"(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)[^/\s]+@",
     re.IGNORECASE,
 )
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|key|api[_-]?key|apikey|secret|sig|signature|code|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|"
-    r"x-amz-signature|x-amz-security-token)=)[^&\s#'\"<>]+"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|auth|jwt|password|passwd|session|"
+    r"x-amz-signature|x-amz-security-token|x-goog-signature)(?:=|%3[Dd]))(?:(?!%26)[^&\s#'\"<>])+"
 )
 _COOKIE_HEADER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+"
+    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"
 )
 # 整行遮罩未加引號之 Authorization 標頭（涵蓋無 scheme raw key 與 Digest response="..." 等多參數形式）；已加引號之 JSON/dict 值由 _SECRET_KV_* 優先局部遮罩
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(authorization\s*[:=]\s*)(?!\[REDACTED\](?=[,}\]]|\s*$))[^\r\n]+"
 )
-_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(bearer\s+)[A-Za-z0-9._~+/=-]{12,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:bearer|basic|token|apikey)\s+)[A-Za-z0-9._~+/=:-]{12,}")
+_DIGEST_RESP_RE = re.compile(r'(?i)(?<![A-Za-z0-9_-])(response\s*=\s*"?)[^"\s,;]+("?)')
 _CSRF_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(x-antigravity-csrf-token(?:\\?['\"])?\s*[:=]\s*)(?:\\?['\"])?[^\s'\",;}{\\]+(?:\\?['\"])?"
 )
@@ -111,33 +114,44 @@ _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"AIza[0-9A-Za-z_-]{20,}|"
     r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
-    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.ey[A-Za-z0-9_-]{8,}"
     r")"
 )
 _SECRET_KEY_NAMES = (
     r"authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
-    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
-    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|"
     r"set-cookie|cookie|token"
 )
 # 使用負向後行限定每個識別字只從開頭嘗試一次，搭配 64 字元前綴上限杜絕 '.' / '-' 引發的 O(N^2) 回溯
-_SECRET_KEY_PREFIX = r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}?(?:" + _SECRET_KEY_NAMES + r"))"
-# 允許未閉合或跨行被截斷的引號憑證於換行或字串尾端提前結束，防止退回 _SECRET_KV_RE 在左引號處截斷外洩
-_SECRET_KV_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*([:=])\s*"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
-)
-_SECRET_KV_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*([:=])\s*'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
-)
+# 不加負向字元前瞻與 {0,64}? 回溯，防止超長英數前綴（如 x*140000 + password="..."）繞過憑證遮罩並維持線性掃描
+_SECRET_KEY_PREFIX = r"(?i)(" + _SECRET_KEY_NAMES + r")"
+_SEP_PATTERN = r"(?:[:=]|%3[Dd]|\\u003[AaDd])"
+_SEP_WS_PATTERN = r"(?:\\t|\s)*"
+# 允許 JSON \t 與鍵值不同跳脫層數（例如 {"password":\"...\"}、\\\"password\\\":\\\"...\\\"），以線性掃描比對配對結尾引號
 _SECRET_KV_ESCAPED_DQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r'(?:\\?")?\s*([:=])\s*\\"(?:\\[^"]|[^\\\r\n])*(?:\\"|[\r\n]|\Z)'
+    _SECRET_KEY_PREFIX + r'(?:\\*")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(\\+)"'
 )
 _SECRET_KV_ESCAPED_SQUOTED_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?')?\s*([:=])\s*\\'(?:\\[^']|[^\\\r\n])*(?:\\'|[\r\n]|\Z)"
+    _SECRET_KEY_PREFIX + r"(?:\\*')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(\\+)'"
+)
+_SECRET_KV_DQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r'(?:\\*")?\s*(' + _SEP_PATTERN + r')' + _SEP_WS_PATTERN + r'(?<!\\)"(?:\\.|[^"\\\r\n])*(?:"|[\r\n]|\Z)'
+)
+_SECRET_KV_SQUOTED_RE = re.compile(
+    _SECRET_KEY_PREFIX + r"(?:\\*')?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"(?<!\\)'(?:\\.|[^'\\\r\n])*(?:'|[\r\n]|\Z)"
 )
 _SECRET_KV_RE = re.compile(
-    _SECRET_KEY_PREFIX + r"(?:\\?['\"])?\s*([:=])\s*([^\s'\",;}{\\]+)"
+    _SECRET_KEY_PREFIX + r"(?:\\*['\"])?\s*(" + _SEP_PATTERN + r")" + _SEP_WS_PATTERN + r"([^\s'\",;}{]+)"
+)
+_SECRET_TAIL_PREFIX_RE = re.compile(
+    r"(?i)(?:authorization|csrf[_-]?token|api[_-]?key|apikey|secret(?:[_-]?key)?|webhook[_-]?secret|"
+    r"database[_-]?url|password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"auth[_-]?token|firebase[_-]?token|session[_-]?token|service[_-]?role[_-]?key|"
+    r"private[_-]?key|client[_-]?secret|x-amz-security-token|x-amz-signature|x-goog-signature|"
+    r"set-cookie|cookie|token|bearer)\s*(?:\\*['\"])?\s*(?:[:=]|%3[Dd]|\\u003[AaDd]|\s)(?:\\t|\s)*\\*$"
 )
 
 # 細分 _GATE_PATTERNS 的具名子規則，讓 --explain 能指出精確命中的安全閘門類別，同時以 rp.matches_gate_pattern 為最終判定準則
@@ -264,6 +278,98 @@ def _format_iso_utc(epoch: float) -> str:
         return ""
 
 
+def _redact_escaped_quoted_kv(text: str, pattern: re.Pattern[str], quote_char: str) -> str:
+    """單次線性掃描遮罩多層跳脫引號 KV 值：僅於反斜線長度等於開頭引號時收尾，並防範內層跳脫引號提早截斷。"""
+    if f"\\{quote_char}" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = pattern.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        open_bs_len = len(m.group(3))
+        out.append(text[pos : m.start()])
+        out.append(m.group(1))
+        out.append(m.group(2))
+        out.append("[REDACTED]")
+        scan = m.end()
+        end_idx = n
+        while scan < n:
+            ch = text[scan]
+            if ch == "\r" or ch == "\n":
+                end_idx = scan
+                break
+            if ch == quote_char:
+                # 回算緊鄰引號前的連續反斜線數量；僅長度與開頭相同時視為配對結尾
+                bs = 0
+                k = scan - 1
+                while k >= m.end() and text[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs == open_bs_len:
+                    end_idx = scan + 1
+                    break
+            scan += 1
+        pos = end_idx
+    return "".join(out)
+
+
+def _find_matching_quote_end(
+    text: str,
+    quote_char: str,
+    open_bs_len: int,
+    leading_bs: int = 0,
+) -> int:
+    """從已截斷尾段起線性尋找與開頭跳脫反斜線數量相等的閉合引號（或換行），避免內層 \\\" 與跨切點跳脫提早截斷洩密。"""
+    scan = 0
+    n = len(text)
+    while scan < n:
+        ch = text[scan]
+        if ch == "\r" or ch == "\n":
+            return scan
+        if ch == quote_char:
+            bs = 0
+            k = scan - 1
+            while k >= 0 and text[k] == "\\":
+                bs += 1
+                k -= 1
+            # 若連續反斜線直達尾段起點，補計 cut_idx 前緊鄰的反斜線數，避免跨切點 \" 被誤認為未跳脫閉合引號
+            if k < 0:
+                bs += leading_bs
+            if bs == open_bs_len:
+                return scan + 1
+        scan += 1
+    return n
+
+
+def _is_quote_closed_before(
+    text: str,
+    start: int,
+    end: int,
+    quote_char: str,
+    open_bs_len: int,
+) -> bool:
+    """檢查開頭位於 start - 1 的引號是否已在 cut_idx (end) 前閉合，防止前段已閉合秘密誤抹同列後續正常欄位。"""
+    scan = start
+    while scan < end:
+        ch = text[scan]
+        if ch == "\r" or ch == "\n":
+            return True
+        if ch == quote_char:
+            bs = 0
+            k = scan - 1
+            while k >= start and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs == open_bs_len:
+                return True
+        scan += 1
+    return False
+
+
 def sanitize_diagnostic_text(
     text: Any,
     max_len: int = MAX_TAIL_SNIPPET_CHARS,
@@ -277,34 +383,102 @@ def sanitize_diagnostic_text(
     if not raw:
         return ""
 
-    # 必須在截斷尾端視窗前先遮罩 PEM 私鑰區塊，避免 >16KB 未閉合 PEM 的 BEGIN 標頭被切掉而外洩私鑰內容
+    # 必須在截斷尾端視窗前先遮罩 PEM 私鑰區塊與 live CSRF token，避免跨切點被切半外洩
     if "PRIVATE KEY" in raw.upper():
         raw = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", raw)
-
-    # 先以有界視窗限制後續正規表示式掃描長度，並在視窗內先遮罩再截斷以免劈開 [REDACTED]
-    if len(raw) > _REDACT_WINDOW_CHARS * 2:
-        raw = raw[-_REDACT_WINDOW_CHARS:] if from_tail else raw[:_REDACT_WINDOW_CHARS]
-
     live_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if len(live_csrf) >= 4 and live_csrf in raw:
         raw = raw.replace(live_csrf, "[REDACTED_CSRF_TOKEN]")
 
+    # 先以有界視窗限制後續正規表示式掃描長度，並在視窗內先遮罩再截斷以免劈開 [REDACTED]
+    if len(raw) > _REDACT_WINDOW_CHARS * 2:
+        if from_tail:
+            cut_idx = len(raw) - _REDACT_WINDOW_CHARS
+            tail_part = raw[cut_idx:]
+            # 若尾端截斷點落在超長憑證値中間（含 >1MiB 無空白值或含空白的引號值），或落在金鑰名稱中間，向前回溯並保守整段遮罩
+            key_split_m = re.match(
+                r"^[A-Za-z0-9_.-]{0,64}\s*(?:[:=]|%3[Dd]|\\u003[AaDd])", tail_part
+            )
+            if key_split_m and cut_idx > 0 and raw[cut_idx - 1] not in "\r\n,;}{\"'=":
+                cut_idx = max(0, cut_idx - 96)
+                raw = raw[cut_idx:]
+            elif cut_idx > 0:
+                redacted_tail: Optional[str] = None
+                scan_floor = max(0, cut_idx - 2 * 1024 * 1024)
+                tail_leading_bs = 0
+                lbk = cut_idx - 1
+                while lbk >= 0 and raw[lbk] == "\\":
+                    tail_leading_bs += 1
+                    lbk -= 1
+                if raw[cut_idx - 1] not in "\r\n,;}{":
+                    tok_start = cut_idx
+                    while tok_start > scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'=":
+                        tok_start -= 1
+                    prefix_start = max(0, tok_start - 64)
+                    hit_limit = tok_start == scan_floor and raw[tok_start - 1] not in "\r\n,;}{\"'="
+                    if hit_limit:
+                        end_m = re.match(r"[^\r\n,;}{\"']+", tail_part)
+                        redacted_tail = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                    elif tok_start > 0 and raw[tok_start - 1] in ":=\"' ":
+                        hdr_end = tok_start - 1 if raw[tok_start - 1] in "\"'" else tok_start
+                        hdr_probe = raw[prefix_start:hdr_end]
+                        if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                            if raw[tok_start - 1] in "\"'":
+                                q_ch = raw[tok_start - 1]
+                                open_bs = 0
+                                bk = tok_start - 2
+                                while bk >= 0 and raw[bk] == "\\":
+                                    open_bs += 1
+                                    bk -= 1
+                                end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs, tail_leading_bs)
+                                redacted_tail = "[REDACTED]" + tail_part[end_pos:]
+                            else:
+                                end_m = re.match(r"[^\s'\",;}{]+", tail_part)
+                                redacted_tail = "[REDACTED]" + (tail_part[end_m.end() :] if end_m else "")
+                if redacted_tail is None:
+                    # 秘密值內部可能含 = / , / ; / { / } 或內層跳脫引號，一律回溯同列尚未在 cut_idx 前閉合的候選引號
+                    q_scan = cut_idx
+                    while q_scan > scan_floor and raw[q_scan - 1] not in "\r\n":
+                        if raw[q_scan - 1] in "\"'":
+                            q_ch = raw[q_scan - 1]
+                            hdr_probe = raw[max(0, q_scan - 97) : q_scan - 1]
+                            if _SECRET_TAIL_PREFIX_RE.search(hdr_probe):
+                                open_bs = 0
+                                bk = q_scan - 2
+                                while bk >= 0 and raw[bk] == "\\":
+                                    open_bs += 1
+                                    bk -= 1
+                                if not _is_quote_closed_before(raw, q_scan, cut_idx, q_ch, open_bs):
+                                    end_pos = _find_matching_quote_end(tail_part, q_ch, open_bs, tail_leading_bs)
+                                    redacted_tail = "[REDACTED]" + tail_part[end_pos:]
+                                    break
+                        q_scan -= 1
+                raw = redacted_tail if redacted_tail is not None else tail_part
+            else:
+                raw = tail_part
+        else:
+            raw = raw[:_REDACT_WINDOW_CHARS]
+
     scrubbed = _URL_CRED_RE.sub(r"\1[REDACTED]@", raw) if "://" in raw and "@" in raw else raw
-    if "=" in scrubbed and ("?" in scrubbed or "&" in scrubbed):
+    if ("=" in scrubbed or "%3d" in scrubbed.lower()) and ("?" in scrubbed or "&" in scrubbed or "%26" in scrubbed.lower()):
         scrubbed = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", scrubbed)
     lower_scrub = scrubbed.lower()
+    # 引號 KV 必須先於 _CSRF_HEADER_RE 執行，防止含空白的 "part1 part2" 被提前截斷而漏出 part2
+    if "=" in scrubbed or ":" in scrubbed or "\\u003" in lower_scrub or "%3d" in lower_scrub:
+        scrubbed = _redact_escaped_quoted_kv(scrubbed, _SECRET_KV_ESCAPED_DQUOTED_RE, '"')
+        scrubbed = _redact_escaped_quoted_kv(scrubbed, _SECRET_KV_ESCAPED_SQUOTED_RE, "'")
+        scrubbed = _SECRET_KV_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+        scrubbed = _SECRET_KV_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
     if "csrf" in lower_scrub:
         scrubbed = _CSRF_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    if "bearer" in lower_scrub:
+    if any(k in lower_scrub for k in ("bearer", "basic", "token", "apikey")):
         scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
+    if "digest" in lower_scrub and "response" in lower_scrub:
+        scrubbed = _DIGEST_RESP_RE.sub(r"\1[REDACTED]\2", scrubbed)
     scrubbed = _KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", scrubbed)
     if "cookie" in lower_scrub:
         scrubbed = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
-    if "=" in scrubbed or ":" in scrubbed:
-        scrubbed = _SECRET_KV_ESCAPED_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
-        scrubbed = _SECRET_KV_ESCAPED_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
-        scrubbed = _SECRET_KV_DQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
-        scrubbed = _SECRET_KV_SQUOTED_RE.sub(r"\1\2[REDACTED]", scrubbed)
+    if "=" in scrubbed or ":" in scrubbed or "\\u003" in lower_scrub or "%3d" in lower_scrub:
         if "authorization" in lower_scrub:
             scrubbed = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
         scrubbed = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", scrubbed)
@@ -459,7 +633,16 @@ def _read_regular_file_tail_bounded(path: str, max_bytes: int) -> Tuple[Optional
         data = b"".join(chunks)
         if skip_partial:
             nl = data.find(b"\n")
-            data = data[nl + 1 :] if nl != -1 else b""
+            cr = data.find(b"\r")
+            if nl == -1:
+                sep = cr
+            elif cr == -1:
+                sep = nl
+            else:
+                sep = nl if nl < cr else cr
+            # 遇 CRLF 須完整跨過兩個位元組，避免殘留開頭 LF 造成行數多算 1
+            step = 2 if (sep != -1 and data[sep : sep + 2] == b"\r\n") else 1
+            data = data[sep + step :] if sep != -1 else b""
         return data, skip_partial
     except OSError:
         return None, False
@@ -483,7 +666,9 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     if raw_bytes is None:
         return summary
     summary.exists = True
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    lines = re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))
+    if lines and lines[-1] == "":
+        lines.pop()
     summary.step_count = len(lines)
     extract_fn = getattr(rp_mod, "extract_user_request_body", None)
     for raw in lines:
@@ -501,8 +686,12 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
             if obj.get("model"):
                 summary.last_model = str(obj["model"])
         elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = rp_mod.parse_iso_epoch(str(obj.get("created_at") or ""))
-            if ts >= summary.last_user_epoch:
+            raw_created = obj.get("created_at")
+            raw_created_str = str(raw_created).strip() if raw_created is not None else ""
+            ts = rp_mod.parse_iso_epoch(raw_created_str) if raw_created_str else 0.0
+            if raw_created_str and ts <= 0.0:
+                summary.has_invalid_user_timestamp = True
+            elif ts >= summary.last_user_epoch:
                 summary.last_user_epoch = ts
                 raw_content = str(obj.get("content") or "")
                 summary.last_user_text = extract_fn(raw_content) if extract_fn is not None else raw_content
@@ -512,38 +701,82 @@ def _safe_inspect_transcript(rp_mod: Any, brain_dir: str, cid: str) -> Any:
     return summary
 
 
-def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
+def _safe_load_anchor_store(
+    anc_dir: str,
+    rp_mod: Any,
+    *,
+    now_epoch: Optional[float] = None,
+    future_rejected_by_source: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Any:
     """以有界 O_NOFOLLOW | O_NONBLOCK 讀取 .bindings/.relays/.operations，並清除拒絕存取之 snapshot_path/anchor_path 以防 classify_leaf_session 分裂。"""
     store_cls = getattr(rp_mod, "AnchorLineageStore", None)
     if store_cls is None:
         return rp_mod.load_anchor_store(os.path.join(anc_dir, "__nonexistent__"))
     store = store_cls()
-    if not os.path.isdir(anc_dir) or os.path.islink(anc_dir):
+    clean_anc = anc_dir.rstrip(os.sep) or anc_dir if anc_dir else ""
+    if not clean_anc or not os.path.isdir(clean_anc) or os.path.islink(clean_anc):
         return store
+    anc_dir = clean_anc
     store.available = True
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
+    binding_file_key_re = re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$")
 
-    def _is_safe_anchor_file(path_str: str) -> bool:
+    def _classify_anchor_file(path_str: str) -> str:
+        # 區分 ok / missing (純 ENOENT) / unsafe，確保與 radar_transcript.read_anchor_section5 的降級語意 100% 一致
         if not path_str:
-            return False
+            return "missing"
+        if "\x00" in path_str:
+            return "unsafe"
+        abs_p = os.path.abspath(path_str)
+        cur_p = os.path.dirname(abs_p)
+        while cur_p and cur_p != os.path.dirname(cur_p):
+            if os.path.islink(cur_p):
+                real_cur = os.path.realpath(cur_p)
+                if not (cur_p in ("/var", "/tmp", "/etc") and real_cur == f"/private{cur_p}"):
+                    return "unsafe"
+            cur_p = os.path.dirname(cur_p)
+        try:
+            st_l = os.lstat(path_str)
+        except OSError as exc:
+            return "missing" if exc.errno == errno.ENOENT else "unsafe"
+        except (UnicodeEncodeError, ValueError):
+            return "unsafe"
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+            return "unsafe"
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path_str, flags)
-        except (OSError, ValueError):
-            return False
+        except OSError as exc:
+            return "missing" if exc.errno == errno.ENOENT else "unsafe"
+        except (UnicodeEncodeError, ValueError):
+            return "unsafe"
         try:
-            return stat.S_ISREG(os.fstat(fd).st_mode)
+            st = os.fstat(fd)
+            return "ok" if (stat.S_ISREG(st.st_mode) and st.st_size >= 0) else "unsafe"
         except OSError:
-            return False
+            return "unsafe"
         finally:
             try:
                 os.close(fd)
             except OSError:
                 pass
 
+    def _list_json_fps(directory: str, prefix: str = "") -> List[str]:
+        # 以 os.listdir 取代 glob.glob，避免目錄路徑含 "[" / "]" 等萬用字元時靜默漏讀
+        try:
+            return [
+                os.path.join(directory, name)
+                for name in sorted(os.listdir(directory))
+                if name.endswith(".json") and (not prefix or name.startswith(prefix))
+            ]
+        except OSError:
+            return []
+
+    verified_op_ids: Set[str] = set()
+    rejected_op_ids: Set[str] = set()
     bindings_dir = os.path.join(anc_dir, ".bindings")
     if os.path.isdir(bindings_dir) and _is_contained_under(anc_dir, bindings_dir):
-        for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
+        for fp in _list_json_fps(bindings_dir):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -556,13 +789,40 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             if not isinstance(b, dict):
                 continue
             op_id = str(b.get("operation_id") or "").strip()
+            m_key = binding_file_key_re.match(os.path.basename(fp))
+            if m_key:
+                raw_sp = b.get("spawned_cid")
+                if raw_sp is None or (isinstance(raw_sp, str) and not raw_sp.strip()):
+                    raw_sp = b.get("child_cid")
+                sp_cid = _as_valid_cid(raw_sp)
+                if not sp_cid or rp_mod.session_key_for_cid(sp_cid) != m_key.group(1):
+                    # 具名 binding-cid-<hex> 校驗失敗時封鎖該 operation_id，防止任意檔名補位污染
+                    if op_id:
+                        rejected_op_ids.add(op_id)
+                        if op_id not in verified_op_ids:
+                            store.bindings_by_op.pop(op_id, None)
+                    continue
             if op_id:
+                if not m_key and (op_id in verified_op_ids or op_id in rejected_op_ids):
+                    continue
                 store.bindings_by_op[op_id] = b
+                if m_key:
+                    verified_op_ids.add(op_id)
 
     completed_ops: Set[Tuple[str, str]] = set()
+    ref_now = (
+        float(now_epoch)
+        if (
+            not isinstance(now_epoch, bool)
+            and isinstance(now_epoch, (int, float))
+            and math.isfinite(now_epoch)
+        )
+        else time.time()
+    )
+    max_relay_epoch = ref_now + 300.0
     relays_dir = os.path.join(anc_dir, ".relays")
     if os.path.isdir(relays_dir) and _is_contained_under(anc_dir, relays_dir):
-        for fp in sorted(glob.glob(os.path.join(relays_dir, "*.json"))):
+        for fp in _list_json_fps(relays_dir):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -578,26 +838,47 @@ def _safe_load_anchor_store(anc_dir: str, rp_mod: Any) -> Any:
             dst = _as_valid_cid(r.get("spawned_cid"))
             op_id = str(r.get("operation_id") or "").strip()
             rel_ts = rp_mod._finite_epoch(r.get("created_at"))
+            # 排除自指 relay；超過未來容許窗口的 relay 絕不進入 outgoing_by_source / incoming_by_spawned / completed_ops，
+            # 僅寫入診斷專用 future_rejected_by_source 供 DAG 繪製與 FUTURE_TIMESTAMP_REJECTED 標註，維持與 resume_paused 完全一致
             if src and dst and src == dst:
                 continue
-            # 中和 symlink / FIFO / 非一般檔案的 anchor 路徑，確保 classify_leaf_session 與 _inspect_anchor_section5_meta 行為一致
+            is_future_relay = rel_ts > max_relay_epoch
+            # 與 radar_transcript.read_anchor_section5 對齊：僅忽略非字串或純 ENOENT snapshot_path 並允許回退 anchor_path；unsafe 一律 fail-closed
             sanitized_r = dict(r)
-            for path_key in ("snapshot_path", "anchor_path"):
-                cand_p = str(sanitized_r.get(path_key) or "")
-                if cand_p and not _is_safe_anchor_file(cand_p):
-                    sanitized_r[path_key] = ""
+            raw_snap = sanitized_r.get("snapshot_path")
+            snap_p = raw_snap if isinstance(raw_snap, str) else ""
+            raw_anc = sanitized_r.get("anchor_path")
+            anc_p = raw_anc if isinstance(raw_anc, str) else ""
+            if raw_snap is not None and not isinstance(raw_snap, str):
+                sanitized_r["snapshot_path"] = ""
+            if raw_anc is not None and not isinstance(raw_anc, str):
+                sanitized_r["anchor_path"] = ""
+            snap_state = _classify_anchor_file(snap_p) if snap_p else "missing"
+            if snap_state == "unsafe":
+                sanitized_r["snapshot_path"] = ""
+                sanitized_r["anchor_path"] = ""
+                sanitized_r["_unsafe_snapshot_fail_closed"] = True
+            else:
+                if snap_p and snap_state == "missing":
+                    sanitized_r["snapshot_path"] = ""
+                if anc_p and _classify_anchor_file(anc_p) != "ok":
+                    sanitized_r["anchor_path"] = ""
+            if is_future_relay:
+                if src and future_rejected_by_source is not None:
+                    future_rejected_by_source.setdefault(src, []).append(sanitized_r)
+                continue
             if src:
                 store.outgoing_by_source.setdefault(src, []).append(sanitized_r)
+            if src and dst and op_id:
+                completed_ops.add((src, op_id))
             if dst and rel_ts > 0:
                 prev = store.incoming_by_spawned.get(dst)
                 if not prev or rel_ts >= rp_mod._finite_epoch(prev.get("created_at")):
                     store.incoming_by_spawned[dst] = sanitized_r
-                if src and op_id:
-                    completed_ops.add((src, op_id))
 
     ops_dir = os.path.join(anc_dir, ".operations")
     if os.path.isdir(ops_dir) and _is_contained_under(anc_dir, ops_dir):
-        for fp in sorted(glob.glob(os.path.join(ops_dir, "cid-*.json"))):
+        for fp in _list_json_fps(ops_dir, prefix="cid-"):
             if not _is_contained_under(anc_dir, fp):
                 continue
             raw_bytes, truncated = _read_regular_file_bounded(fp, max_bytes)
@@ -654,7 +935,10 @@ def _inspect_transcript_event_counts(brain_dir: str, cid: str) -> Dict[str, Any]
     counts["truncated"] = truncated
     by_type: Dict[str, int] = {}
     try:
-        for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        raw_lines = re.split(r"\r\n|\r|\n", raw_bytes.decode("utf-8", errors="replace"))
+        if raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+        for raw_line in raw_lines:
             if True:
                 counts["total_lines"] += 1
                 stripped = raw_line.strip()
@@ -690,12 +974,24 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
     補讀 .bindings/binding-*.json 內的 parent_cid -> spawned_cid 關聯。
     原因：部分早期或孤兒交接紀錄可能僅留存 binding 檔而缺漏 relay 檔，納入診斷圖譜可完整還原家譜鏈。
     """
+    if not anchor_dir or os.path.islink(anchor_dir) or not os.path.isdir(anchor_dir):
+        return []
     bindings_dir = os.path.join(anchor_dir, ".bindings")
     if not os.path.isdir(bindings_dir) or not _is_contained_under(anchor_dir, bindings_dir):
         return []
     records: List[Dict[str, Any]] = []
     max_binding_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
-    for fp in sorted(glob.glob(os.path.join(bindings_dir, "*.json"))):
+    try:
+        names = sorted(name for name in os.listdir(bindings_dir) if name.endswith(".json"))
+    except OSError:
+        return []
+    binding_file_key_re = getattr(
+        rp_mod,
+        "_BINDING_FILE_KEY_RE",
+        re.compile(r"^binding-(cid-[0-9a-f]{24})\.json$"),
+    )
+    for name in names:
+        fp = os.path.join(bindings_dir, name)
         if not _is_contained_under(anchor_dir, fp):
             continue
         raw_bytes, truncated = _read_regular_file_bounded(fp, max_binding_bytes)
@@ -709,6 +1005,9 @@ def _load_direct_binding_edges(anchor_dir: str, rp_mod: Any) -> List[Dict[str, A
             continue
         parent = _as_valid_cid(obj.get("parent_cid"))
         spawned = _as_valid_cid(obj.get("spawned_cid"))
+        m_key = binding_file_key_re.match(name)
+        if m_key and (not spawned or rp_mod.session_key_for_cid(spawned) != m_key.group(1)):
+            continue
         if parent and spawned and parent != spawned:
             records.append(
                 {
@@ -815,6 +1114,13 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
         return meta
     max_bytes = int(getattr(rp_mod, "MAX_RPC_BYTES", 256 * 1024))
     truncated_sentinel = str(getattr(rp_mod, "_ANCHOR_TRUNCATED_SENTINEL", "## 5. Handoff anchor exceeded read limit (fail-closed)"))
+    if incoming_relay.get("_unsafe_snapshot_fail_closed") is True:
+        meta["source_key"] = "snapshot_path"
+        meta["truncated_fail_closed"] = True
+        meta["has_content"] = True
+        meta["_raw_section5"] = truncated_sentinel
+        meta["sanitized_snippet"] = sanitize_diagnostic_text(truncated_sentinel, MAX_TAIL_SNIPPET_CHARS)
+        return meta
     sec5_heading_re = getattr(rp_mod, "_SEC5_HEADING_RE", None)
     sec5_count_words = str(getattr(rp_mod, "_SEC5_COUNT_WORDS", r"(?:files|touched|changed|items|tests)"))
     extract_sec5_fn = getattr(rp_mod, "extract_anchor_section5", None)
@@ -860,6 +1166,8 @@ def _inspect_anchor_section5_meta(rp_mod: Any, incoming_relay: Optional[Dict[str
         if not sec5:
             meta["source_key"] = "none"
             continue
+        if sec5 == truncated_sentinel:
+            meta["truncated_fail_closed"] = True
         meta["has_content"] = True
         meta["_raw_section5"] = sec5
         meta["sanitized_snippet"] = sanitize_diagnostic_text(sec5, MAX_TAIL_SNIPPET_CHARS)
@@ -1014,12 +1322,13 @@ def _build_diagnostic_index(
 
     if conversations is None:
         active_convs, archived_convs = _fetch_diagnostic_conversations_split(rp_mod, limit)
+        active_convs = rp_mod._dedupe_conversations_deterministic(active_convs, max_epoch=max_epoch)
     else:
+        # 先以共享去重器處理完整輸入（含 archived 欄位衝突的同 CID 紀錄）再分流活躍與已封存集合
+        deduped_all = rp_mod._dedupe_conversations_deterministic(conversations, max_epoch=max_epoch)
         active_convs = []
         archived_convs = []
-        for conv in conversations:
-            if not isinstance(conv, dict):
-                continue
+        for conv in deduped_all:
             ann_chk = rp_mod._optional_dict(conv.get("annotations"))
             if ann_chk is not None and ann_chk.get("archived"):
                 archived_convs.append(conv)
@@ -1027,12 +1336,22 @@ def _build_diagnostic_index(
                 active_convs.append(conv)
 
     projects_map = rp_mod.load_projects_map(cfg_dir)
-    anchor_store = _safe_load_anchor_store(anc_dir, rp_mod)
+    future_rejected_relays: Dict[str, List[Dict[str, Any]]] = {}
+    anchor_store = _safe_load_anchor_store(
+        anc_dir,
+        rp_mod,
+        now_epoch=now if valid_now else None,
+        future_rejected_by_source=future_rejected_relays,
+    )
     direct_bindings = _load_direct_binding_edges(anc_dir, rp_mod)
 
-    # 淘汰與封存邊僅由 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
+    # 淘汰與封存邊僅由去重後的 active_convs + anchor_store 計算，與 --scan / --resume / --archive-superseded 保持 100% 一致
     _, older_lineage_siblings, tag_edges, older_lineage_tips = rp_mod._collect_tag_lineage_details(
         active_convs, anchor_store
+    )
+    # 診斷封存資格獨立使用 allow_title_seq_fallback=False，與 find_superseded_conversations 嚴格規則一致
+    _, strict_older_lineage_siblings, _, strict_older_lineage_tips = rp_mod._collect_tag_lineage_details(
+        active_convs, anchor_store, allow_title_seq_fallback=False
     )
     supersession_edges = rp_mod._build_supersession_edges(anchor_store, tag_edges)
 
@@ -1040,22 +1359,21 @@ def _build_diagnostic_index(
     audit_active_cids: Set[str] = set()
     strict_active_cids: Set[str] = set()
     convs_by_id: Dict[str, Dict[str, Any]] = {}
-    listed_count = 0
     for conv in active_convs:
-        if not isinstance(conv, dict):
-            continue
         cid = _as_valid_cid(conv.get("id"))
         if not cid:
             continue
-        listed_count += 1
-        if cid not in convs_by_id:
+        if str(rp_mod._as_dict(conv.get("metadata")).get("parentConversationId") or "").strip():
             convs_by_id[cid] = conv
+            continue
+        convs_by_id[cid] = conv
         ann_loose = rp_mod._as_dict(conv.get("annotations"))
         if not ann_loose.get("archived"):
             audit_active_cids.add(cid)
         ann_strict = rp_mod._optional_dict(conv.get("annotations"))
         if ann_strict is not None and not ann_strict.get("archived"):
             strict_active_cids.add(cid)
+    listed_count = len(convs_by_id)
 
     # 已封存紀錄僅補進視覺化圖譜，不影響活躍淘汰判定與 listed 統計
     for conv in archived_convs:
@@ -1100,6 +1418,20 @@ def _build_diagnostic_index(
                 if op_id and op_id in anchor_store.bindings_by_op:
                     _record_edge(clean_src, dst_cid, "binding", rel_ts, op_id)
 
+    # 僅供 DAG 視覺化與 FUTURE_TIMESTAMP_REJECTED 診斷使用，絕不參與 supersession_edges 或 lineage_id 回填
+    for src_cid, rel_list in future_rejected_relays.items():
+        clean_src = _as_valid_cid(src_cid)
+        if not clean_src:
+            continue
+        all_cids.add(clean_src)
+        for rel in rel_list:
+            dst_cid = _as_valid_cid(rel.get("spawned_cid"))
+            op_id = str(rel.get("operation_id") or "").strip()
+            rel_ts = rp_mod._finite_epoch(rel.get("created_at"))
+            if dst_cid and dst_cid != clean_src:
+                all_cids.add(dst_cid)
+                _record_edge(clean_src, dst_cid, "relay", rel_ts, op_id)
+
     for b_rec in direct_bindings:
         p_cid = b_rec["parent_cid"]
         s_cid = b_rec["spawned_cid"]
@@ -1130,7 +1462,8 @@ def _build_diagnostic_index(
             m_seq = re.search(r"·\s*(?:续|續)\s*#(\d+)\b", title_str)
             if m_seq:
                 seq = rp_mod._parse_nonneg_int(m_seq.group(1))
-        lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
+        # 內部群組鍵必須使用原始 strip 字串，避免 >96 字元或 \t/\s 差異被截斷壓平後誤合併不同 lineage
+        lin_id = str(inc.get("lineage_id") or "").strip()
         parents: List[str] = []
         for tag in tags:
             if tag.startswith(rp_mod.RESUMED_FROM_PREFIX):
@@ -1141,7 +1474,7 @@ def _build_diagnostic_index(
                         parents.append(p_cid)
                     _record_edge(p_cid, cid, "resumed-from", created_ts or updated_ts)
             elif tag.startswith("lineage:") and not lin_id:
-                lin_id = sanitize_diagnostic_text(tag.split(":", 1)[1], 96)
+                lin_id = tag.split(":", 1)[1].strip()
         resumed_from_by_cid[cid] = parents
         if lin_id:
             lineage_by_cid[cid] = lin_id
@@ -1152,10 +1485,10 @@ def _build_diagnostic_index(
     for cid in all_cids:
         inc = rp_mod._as_dict(anchor_store.incoming_by_spawned.get(cid))
         if cid not in lineage_by_cid:
-            lin_id = sanitize_diagnostic_text(inc.get("lineage_id") or "", 96)
+            lin_id = str(inc.get("lineage_id") or "").strip()
             if not lin_id:
                 for out_rel in anchor_store.outgoing_by_source.get(cid, ()):
-                    cand = sanitize_diagnostic_text(out_rel.get("lineage_id") or "", 96)
+                    cand = str(out_rel.get("lineage_id") or "").strip()
                     if cand:
                         lin_id = cand
                         break
@@ -1360,28 +1693,39 @@ def _build_diagnostic_index(
         ):
             node.is_superseded_in_scan = True
 
-        # 檢查 find_superseded_conversations 的嚴格封存資格（必須 RUN_STATE_IDLE 且非畸形 payload 且在 strict_active_cids 有活躍後繼）
+        # 檢查 find_superseded_conversations 的嚴格封存資格（必須 RUN_STATE_IDLE、非 subagent、非 symlink brain_root 且非畸形 payload）
+        strict_archival_target = ""
+        brain_is_symlink = os.path.islink(brain_dir.rstrip(os.sep) or brain_dir)
         if (
             valid_now
+            and not brain_is_symlink
             and node.listed_in_rpc
             and not node.archived
             and not node.malformed_rpc
             and not node.is_caller
+            and not node.is_subagent
             and node.run_state == "RUN_STATE_IDLE"
         ):
             strict_sup = False
-            if cid in older_lineage_siblings and tip_cid:
+            s_tip_cid, s_tip_ts = strict_older_lineage_tips.get(cid, ("", 0.0))
+            if cid in strict_older_lineage_siblings and s_tip_cid:
                 s_tip_eff = rp_mod.effective_supersession_epoch(
                     brain_dir,
-                    tip_ts,
-                    tip_cid,
+                    s_tip_ts,
+                    s_tip_cid,
                     source_cid=cid,
                     active_cids=strict_active_cids,
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
                 )
-                if (s_tip_eff > 0 or tip_ts <= 0) and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0):
+                # 須比照 find_superseded_conversations 要求 tip 具正時間戳證據且父對話無非法使用者時間戳
+                if (
+                    s_tip_eff > 0
+                    and not getattr(node.ts_info, "has_invalid_user_timestamp", False)
+                    and node.ts_info.last_user_epoch <= (s_tip_eff + 10.0)
+                ):
                     strict_sup = True
+                    strict_archival_target = s_tip_cid
             if not strict_sup:
                 s_eff, s_dst = rp_mod._best_supersession_target(
                     brain_dir,
@@ -1391,23 +1735,30 @@ def _build_diagnostic_index(
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
                 )
-                if s_eff > 0 and s_dst and node.ts_info.last_user_epoch <= (s_eff + 10.0):
+                if (
+                    s_eff > 0
+                    and s_dst
+                    and not getattr(node.ts_info, "has_invalid_user_timestamp", False)
+                    and node.ts_info.last_user_epoch <= (s_eff + 10.0)
+                ):
                     strict_sup = True
+                    strict_archival_target = s_dst
             node.archival_eligible = strict_sup
 
-        # 為每一個「未封存但具出向交棒／多成員 lineage／待完成交易」的節點標註確定性保留原因
-        if node.listed_in_rpc and not node.archived and node.is_parent_or_lineage_peer:
+        # 只要節點具出向交棒／多成員 lineage／待完成交易，或已符合嚴格封存資格，皆標註確定性保留／淘汰原因
+        if node.listed_in_rpc and not node.archived and (node.is_parent_or_lineage_peer or node.archival_eligible):
             _assign_retention_reason(
                 rp_mod=rp_mod,
                 node=node,
                 supersession_edges=supersession_edges,
                 strict_active_cids=strict_active_cids,
                 is_non_tip_lineage_member=is_non_tip_lineage_member,
-                tip_cid=tip_cid,
+                tip_cid=strict_archival_target or tip_cid,
                 tip_ts=tip_ts,
                 max_epoch=max_epoch,
                 valid_now=valid_now,
                 pending_op=anchor_store.pending_ops_by_source.get(cid),
+                future_edges=future_rejected_relays.get(cid, ()),
             )
             node.retention_detail = sanitize_diagnostic_text(node.retention_detail, 140)
 
@@ -1447,6 +1798,7 @@ def _assign_retention_reason(
     max_epoch: Optional[float],
     valid_now: bool,
     pending_op: Optional[Dict[str, Any]],
+    future_edges: Sequence[Dict[str, Any]] = (),
 ) -> None:
     """依實際封存與淘汰防護條件的嚴格優先序，標註未封存父節點或分岔節點為何被保留。"""
     cid = node.cid
@@ -1489,21 +1841,27 @@ def _assign_retention_reason(
         node.retention_detail = "active caller conversation is excluded from self-archival"
         return
 
-    if node.reactivated_by_user and node.superseded_by:
-        delta = node.ts_info.last_user_epoch - node.effective_supersession_epoch
-        node.retained = True
-        node.retention_code = "REACTIVATED_BY_USER"
-        node.retention_detail = (
-            f"user input +{delta:.0f}s after effective supersession (>10s grace; target {node.superseded_by[:8]})"
-        )
-        return
-
     if node.archival_eligible:
-        # 狀態機已判定淘汰（--scan 會折疊隱藏），僅因尚未執行 --archive-superseded 或背景封存而暫留於未封存清單
+        # 嚴格封存資格判定優先於展示用標題排序的重新啟用標記，避免與 find_superseded_conversations 結論分裂
         node.retained = False
         node.retention_code = "SUPERSEDED_PENDING_ARCHIVE"
-        target_short = node.superseded_by[:8] if node.superseded_by else "tip"
+        target_short = (tip_cid or node.superseded_by)[:8] if (tip_cid or node.superseded_by) else "tip"
         node.retention_detail = f"superseded by {target_short}; IDLE and eligible for --archive-superseded"
+        return
+
+    if node.reactivated_by_user and node.superseded_by:
+        node.retained = True
+        node.retention_code = "REACTIVATED_BY_USER"
+        if node.effective_supersession_epoch > 0.0:
+            delta = node.ts_info.last_user_epoch - node.effective_supersession_epoch
+            delta_str = f"{delta:.0f}" if abs(delta - round(delta)) < 1e-6 else f"{delta:.3f}"
+            node.retention_detail = (
+                f"user input +{delta_str}s after effective supersession (>10s grace; target {node.superseded_by[:8]})"
+            )
+        else:
+            node.retention_detail = (
+                f"user input recorded on parent after supersession (target {node.superseded_by[:8]})"
+            )
         return
 
     # 以下為具有出向邊或 lineage 關係、但因安全邊界 fail-closed 而未被判定淘汰的保護情境
@@ -1522,18 +1880,33 @@ def _assign_retention_reason(
             node.retention_code = "SINK_CYCLE_PROTECTED"
             node.retention_detail = "handoff cycle has no active exit node outside cycle; fail-closed"
             return
-        if not any_reachable_without_cycle_guard:
+        if not any_reachable_without_cycle_guard and not is_non_tip_lineage_member:
             node.retention_code = "NO_ACTIVE_SUCCESSOR"
             node.retention_detail = "all downstream successor sessions are archived, malformed, or absent"
             return
-        if max_epoch is not None and any(ts > max_epoch for ts, _ in raw_sup_edges):
-            node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
-            node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
-            return
+        if any_reachable_without_cycle_guard:
+            if max_epoch is not None and any(ts > max_epoch for ts, _ in raw_sup_edges):
+                node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
+                node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
+                return
+            if getattr(node.ts_info, "has_invalid_user_timestamp", False):
+                node.retention_code = "INVALID_USER_TIMESTAMP"
+                node.retention_detail = "unparseable/naive user timestamp prevented safe supersession archival; fail-closed"
+                return
 
     if is_non_tip_lineage_member and max_epoch is not None and tip_ts > max_epoch:
         node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
         node.retention_detail = f"lineage tip {tip_cid[:8]} timestamp exceeded now + 300s clock-skew limit"
+        return
+
+    if is_non_tip_lineage_member and getattr(node.ts_info, "has_invalid_user_timestamp", False):
+        node.retention_code = "INVALID_USER_TIMESTAMP"
+        node.retention_detail = "unparseable/naive user timestamp prevented safe lineage archival; fail-closed"
+        return
+
+    if future_edges and max_epoch is not None:
+        node.retention_code = "FUTURE_TIMESTAMP_REJECTED"
+        node.retention_detail = "handoff timestamp exceeded now + 300s clock-skew limit"
         return
 
     if node.outgoing_edges and not raw_sup_edges:
@@ -1570,6 +1943,10 @@ def _resolve_explain_target(
     q_low = clean_q.lower()
     ordered = [nodes[k] for k in sorted(nodes.keys())]
 
+    # 先區分大小寫精確比對，避免 AbC-11111111 與 abc-11111111 同時存在時誤判為模糊碰撞
+    exact_cs = [n for n in ordered if n.cid == clean_q]
+    if len(exact_cs) == 1:
+        return exact_cs[0]
     exact = [n for n in ordered if n.cid.lower() == q_low]
     if len(exact) == 1:
         return exact[0]
@@ -2108,7 +2485,7 @@ def explain_session(
     )
     tip_cid, tip_ts = (
         ctx["lineage_tip_by_group"].get(target.lineage_id, ("", 0.0))
-        if target.lineage_id
+        if (target.lineage_id and not target.is_subagent)
         else ("", 0.0)
     )
 
@@ -2344,7 +2721,7 @@ def build_lineage_tree(
             continue
         ordered_members = sorted(
             members,
-            key=lambda n: (n.seq or 0, n.create_epoch or n.update_epoch, n.cid),
+            key=lambda n: (n.seq or 0, n.create_epoch or n.update_epoch, n.update_epoch, n.cid),
         )
         anchor_root_node = ordered_members[0]
         base_comp = _component_of(anchor_root_node.cid)
@@ -2423,7 +2800,14 @@ def build_lineage_tree(
                 connector = "" if depth == 1 else ("└── " if is_last else "├── ")
                 depth_tag = f"[d={depth}] " if depth > _MAX_TREE_INDENT_DEPTH else ""
                 if incoming_edge is not None:
-                    safe_srcs = "+".join(sanitize_diagnostic_text(s, 128) for s in incoming_edge.sources)
+                    safe_srcs = "+".join(
+                        sanitize_diagnostic_text(s, 128)
+                        .replace("[", "(")
+                        .replace("]", ")")
+                        .replace("**", "")
+                        .replace("`", "'")
+                        for s in incoming_edge.sources
+                    )
                     via_str = f"{_md_inline_code('(' + safe_srcs + ')')} {depth_tag}"
                 else:
                     via_str = depth_tag
@@ -2482,7 +2866,20 @@ def build_lineage_tree(
             root_cids.append(rem.cid)
             _render_iterative(rem.cid)
 
-        lin_ids = sorted({n.lineage_id for n in comp_nodes if n.lineage_id})
+        lin_ids = sorted(
+            {
+                (
+                    sanitize_diagnostic_text(n.lineage_id, 96)
+                    + (
+                        f"#{hashlib.sha256(n.lineage_id.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+                        if sanitize_diagnostic_text(n.lineage_id, 96) != n.lineage_id
+                        else ""
+                    )
+                )
+                for n in comp_nodes
+                if n.lineage_id
+            }
+        )
         proj_names = sorted({n.project_name for n in comp_nodes if n.project_name and n.project_name != "global"})
         primary_proj = proj_names[0] if proj_names else "global"
         sort_epoch = max((n.update_epoch or n.create_epoch for n in comp_nodes), default=0.0)
@@ -2507,7 +2904,14 @@ def build_lineage_tree(
                     "archived": n.archived,
                     "effective_status": n.effective_status,
                     "leaf_category": str(n.leaf_item.category),
-                    "lineage_id": sanitize_diagnostic_text(n.lineage_id, 96),
+                    "lineage_id": (
+                        sanitize_diagnostic_text(n.lineage_id, 96)
+                        + (
+                            f"#{hashlib.sha256(n.lineage_id.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+                            if n.lineage_id and sanitize_diagnostic_text(n.lineage_id, 96) != n.lineage_id
+                            else ""
+                        )
+                    ),
                     "seq": n.seq,
                     "is_parent": bool(children_by_cid.get(n.cid)),
                     "retained": n.retained,
@@ -2572,14 +2976,32 @@ def _format_tree_node_line(
     cat_note = f":{node.leaf_item.category}" if status in {"SUPERSEDED", "AGE_SKIPPED"} else ""
     seq_note = f" #{node.seq}" if node.seq else ""
     fork_note = f" (fork:{out_count})" if out_count >= 2 else ""
+    # 將標題與保留明細中的 Markdown / HTML / autolink / table pipe 符號轉義，防止偽造 [RETAINED:...] 或注入惡意標籤
+    safe_title = (
+        node.title.replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", "&#124;")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("**", "")
+        .replace("`", "'")
+    )
     badge_extra = ""
     if node.retained and node.retention_code:
-        badge_extra = f" **[RETAINED:{node.retention_code} — {node.retention_detail}]**"
+        safe_detail = (
+            sanitize_diagnostic_text(node.retention_detail, 240)
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("|", "&#124;")
+            .replace("[", "(")
+            .replace("]", ")")
+            .replace("**", "")
+            .replace("`", "'")
+        )
+        badge_extra = f" **[RETAINED:{node.retention_code} — {safe_detail}]**"
     elif node.retention_code == "SUPERSEDED_PENDING_ARCHIVE":
         target_short = _md_inline_code(node.superseded_by[:8]) if node.superseded_by else "`tip`"
         badge_extra = f" *[SUPERSEDED_PENDING_ARCHIVE -> {target_short}]*"
-    # 將標題內的 Markdown 連結與粗體徽章符號轉義，防止偽造 [RETAINED:...] 或注入惡意超連結
-    safe_title = node.title.replace("[", "(").replace("]", ")").replace("**", "").replace("`", "'")
     return (
         f"{prefix}{connector}{via_str}{_md_inline_code(node.cid[:8])}{seq_note} "
         f"`[{status}{cat_note}]` {safe_title}{fork_note}{badge_extra}"
@@ -2639,7 +3061,8 @@ def normalize_explain_argv(argv: Optional[Sequence[str]]) -> List[str]:
             continue
         if tok == "--explain" and idx + 1 < total:
             nxt = tokens[idx + 1]
-            if nxt != "-h" and nxt.startswith("-") and not nxt.startswith("--"):
+            # 連同 "-h" 一併綁定為 --explain 值，與 normalize_max_retries_argv 一致避免靜默 exit 0
+            if nxt.startswith("-") and not nxt.startswith("--"):
                 out.append(f"--explain={nxt}")
                 idx += 2
                 continue
