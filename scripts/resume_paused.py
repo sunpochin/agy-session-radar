@@ -112,6 +112,13 @@ AUTO_RESUMABLE_STATES = {
 MOBILE_BRIEF_MAX_LINES = 15
 DEFAULT_SCAN_LIMIT = 80
 DEFAULT_MAX_AGE_HOURS = 72.0
+# 沿用既有 fstat(st_size) 作為輕量上下文粗估代理（非精確 token 數）；達保守門檻（512 KiB）僅於唯讀掃描顯示交接建議，絕不阻擋續跑
+HIGH_CONTEXT_TRANSCRIPT_BYTES = 512 * 1024
+HIGH_CONTEXT_ADVISORY_STATES = AUTO_RESUMABLE_STATES | {"WAITING_USER", "BLOCKED_GATE"}
+HIGH_CONTEXT_ADVISORY_NOTE = (
+    "Rough transcript.jsonl byte-size proxy (not an exact token count); "
+    "if only waiting on CI or cooldown, hand off to a fresh low-context session before the next wait."
+)
 _MOBILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 _MOBILE_SPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f\x85\u2028\u2029]")
 _MOBILE_STATUS_TAGS = {
@@ -407,6 +414,45 @@ class SessionAuditItem:
     retry_depth: int = 0
     stalled_loop: bool = False
     state_source: str = ""
+    transcript_bytes: int = 0
+
+
+def get_transcript_bytes(item: SessionAuditItem) -> int:
+    """安全讀取 transcript.jsonl 檔長粗估位元組數（缺漏或非法型別一律回傳 0）。"""
+    raw = getattr(item, "transcript_bytes", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return raw
+
+
+def is_high_context_wait_advisory(
+    item: SessionAuditItem,
+    *,
+    threshold_bytes: int = HIGH_CONTEXT_TRANSCRIPT_BYTES,
+) -> bool:
+    """僅針對非 DONE／非 RUNNING 的暫停或等待葉節點，依既有 fstat 檔長粗估是否提示先交棒再等待。"""
+    if isinstance(threshold_bytes, bool) or not isinstance(threshold_bytes, int) or threshold_bytes <= 0:
+        return False
+    return (
+        item.category in HIGH_CONTEXT_ADVISORY_STATES
+        and get_transcript_bytes(item) >= threshold_bytes
+    )
+
+
+def _format_transcript_bytes_short(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f}MB"
+    return f"{max(1, round(size_bytes / 1024))}KB"
+
+
+def format_high_context_badge(
+    item: SessionAuditItem,
+    *,
+    threshold_bytes: int = HIGH_CONTEXT_TRANSCRIPT_BYTES,
+) -> str:
+    if not is_high_context_wait_advisory(item, threshold_bytes=threshold_bytes):
+        return ""
+    return f" 💡高上下文(~{_format_transcript_bytes_short(get_transcript_bytes(item))} 粗估，建議等待前交棒)"
 
 
 def _collect_tag_lineage_details(
@@ -598,6 +644,7 @@ def classify_leaf_session(
         raw_binding = anchor_store.bindings_by_op.get(op_id)
         incoming_binding = raw_binding if isinstance(raw_binding, dict) else None
 
+    transcript_bytes = _parse_nonneg_int(getattr(ts_info, "size_bytes", 0))
     model = (
         ts_info.last_model
         or str((incoming_relay or {}).get("model") or (incoming_relay or {}).get("requested_model") or "")
@@ -618,6 +665,7 @@ def classify_leaf_session(
             step_count=ts_info.step_count,
             model=model,
             incoming_relay=incoming_relay,
+            transcript_bytes=transcript_bytes,
             incoming_binding=incoming_binding,
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
@@ -644,6 +692,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="structural",
+            transcript_bytes=transcript_bytes,
         )
 
     # 2. 已建立 handoff 續集（如 --mode idle）但尚未啟動：先檢查第五節 EOF 契約或凍結之安全閘門／選擇題／已完工啟發式規則
@@ -676,6 +725,7 @@ def classify_leaf_session(
                 last_user_text=ts_info.last_user_text,
                 last_reply_tail=sec5_tail,
                 state_source=sec5_source,
+                transcript_bytes=transcript_bytes,
             )
         return SessionAuditItem(
             cid=cid,
@@ -694,6 +744,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="structural",
+            transcript_bytes=transcript_bytes,
         )
 
     # 3. 執行中途斷線：最後一步不是完成的文字回覆（例如停在工具輸出、錯誤、取消或空白回應）
@@ -719,6 +770,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="structural",
+            transcript_bytes=transcript_bytes,
         )
 
     # Tier-2 顯式 EOF 狀態契約：必須傳入未呼叫 .strip() 的原始文本，避免削去首行 4 空格／Tab 縮排而將縮排程式碼範例誤判為真實契約
@@ -741,6 +793,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="eof_contract",
+            transcript_bytes=transcript_bytes,
         )
 
     # 4. Tier-3（已凍結維護模式）：命中憲法安全閘門或審查上限，必須由人類決策
@@ -834,6 +887,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="heuristic_fallback",
+            transcript_bytes=transcript_bytes,
         )
 
     # 5. 結尾是詢問使用者的選擇題或確認問句（清掉圍欄／縮排／行內碼／URL 與句尾粗體標記，避免範例選項或 **問句？** 誤判）
@@ -860,6 +914,7 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="heuristic_fallback",
+            transcript_bytes=transcript_bytes,
         )
 
     # 6. 正常完成回覆
@@ -880,6 +935,7 @@ def classify_leaf_session(
         last_user_text=ts_info.last_user_text,
         last_reply_tail=tail_snippet,
         state_source="heuristic_fallback",
+        transcript_bytes=transcript_bytes,
     )
 
 
@@ -1455,6 +1511,7 @@ def format_markdown_report(
     lines.append("| ID | State | Project | Steps | Title | Reason |")
     lines.append("| --- | --- | --- | ---: | --- | --- |")
     conflicts_fallback = rg.annotate_worktree_conflicts(items, auto_resumable_states=AUTO_RESUMABLE_STATES)
+    high_ctx_any = False
     for it in visible:
         safe_title = re.sub(r"\s+", " ", it.title).strip().replace("|", "\\|")[:44]
         safe_reason = re.sub(r"\s+", " ", it.reason).strip().replace("|", "\\|")[:48]
@@ -1465,9 +1522,19 @@ def format_markdown_report(
         retry_badge = rcb.format_scan_retry_badge(it)
         if retry_badge:
             safe_reason = f"{safe_reason}{retry_badge}"
+        high_ctx_badge = format_high_context_badge(it)
+        if high_ctx_badge:
+            high_ctx_any = True
+            safe_reason = f"{safe_reason}{high_ctx_badge}"
         lines.append(
             f"| `{it.cid[:8]}` | `{it.category}` | `{it.project_name[:18]}` | "
             f"{it.step_count} | [{safe_title}](conversation://{it.cid}) | {safe_reason} |"
+        )
+    if high_ctx_any:
+        lines.append("")
+        lines.append(
+            "> 💡 **高上下文等待建議（唯讀粗估，不阻擋 `--resume`）**：`transcript.jsonl` 檔長僅為粗估代理（非精確 token 數）；"
+            "若大對話僅需等待 CI 或限流冷卻，建議改交棒至低上下文新對話再排程等待。"
         )
     return "\n".join(lines)
 
@@ -2132,6 +2199,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             for it in items:
                 if not (args.include_done or it.category != "DONE"):
                     continue
+                transcript_bytes = get_transcript_bytes(it)
+                high_ctx = is_high_context_wait_advisory(it)
                 entry: Dict[str, Any] = {
                     "cid": it.cid,
                     "title": it.title,
@@ -2142,12 +2211,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "state_source": getattr(it, "state_source", ""),
                     "reason": it.reason,
                     "step_count": it.step_count,
+                    "transcript_bytes": transcript_bytes,
+                    "high_context_advisory": high_ctx,
                     "model": it.model,
                     "retry_depth": rcb.get_retry_depth(it),
                     "stalled_loop": rcb.is_stalled_loop(it, max_retries=max_retries_val),
                     "circuit_breaker": "STALLED_LOOP" if rcb.is_stalled_loop(it, max_retries=max_retries_val) else "CLOSED",
                     "worktree_conflicts": it.worktree_conflicts or conflicts_fallback.get(it.cid, []),
                 }
+                if high_ctx:
+                    entry["high_context_advisory_note"] = HIGH_CONTEXT_ADVISORY_NOTE
                 if it.enrichment:
                     entry["enrichment"] = it.enrichment
                 sessions_payload.append(entry)
