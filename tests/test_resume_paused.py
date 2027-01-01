@@ -31,6 +31,40 @@ def _write_transcript(brain_root: str, cid: str, events: list) -> None:
 
 
 class ResumePausedTests(unittest.TestCase):
+    def test_doctor_install_modes_offline(self):
+        for mode in ("plugin", "standalone"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as home, mock.patch.dict(
+                os.environ, {"HOME": home}, clear=True
+            ):
+                subprocess.run(["sh", os.path.join(SCRIPT_DIR, "install.sh"), "--" + mode],
+                               check=True, stdout=subprocess.DEVNULL)
+                output = io.StringIO()
+                with mock.patch.object(rp, "audit_sessions") as audit, contextlib.redirect_stdout(output):
+                    self.assertEqual(rp.main(["--doctor", "--json"]), 0)
+                audit.assert_not_called()
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["missing_files"][mode], [])
+                self.assertEqual(report["address"], "unset")
+                self.assertFalse(report["anchor_present"])
+                self.assertFalse(report["csrf_token_set"])
+
+    def test_doctor_address_and_redaction(self):
+        with tempfile.TemporaryDirectory() as home:
+            for address, expected in [("127.0.0.1:80", 0), ("example.org", 1),
+                                      ("http://token@example.org", 1), ("[::1]:bad", 1)]:
+                env = {"HOME": home, "ANTIGRAVITY_LS_ADDRESS": address,
+                       "ANTIGRAVITY_CSRF_TOKEN": "synthetic-secret", "COMPACTION_GUARD_ANCHOR_ROOT": home}
+                with self.subTest(address=address), mock.patch.dict(os.environ, env, clear=True):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                        self.assertEqual(rp.main(["--doctor", "--json"]), expected)
+                    self.assertNotIn("synthetic-secret", output.getvalue())
+                    self.assertNotIn(address, output.getvalue())
+                    report = json.loads(output.getvalue())
+                    self.assertTrue(report["csrf_token_set"])
+                    self.assertTrue(report["anchor_present"])
+                    self.assertEqual(report["address"], "invalid" if expected else "loopback")
+
     def test_loopback_validation_rejects_external_hosts(self) -> None:
         self.assertEqual(rp.validate_loopback_url("localhost:5387"), "http://127.0.0.1:5387")
         self.assertEqual(rp.validate_loopback_url("127.0.0.1:9000"), "http://127.0.0.1:9000")
